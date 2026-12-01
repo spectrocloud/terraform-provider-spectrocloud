@@ -1,8 +1,10 @@
 package routes
 
 import (
+	"encoding/json"
 	"net/http"
 	"strconv"
+	"sync"
 
 	"github.com/spectrocloud/palette-sdk-go/api/models"
 )
@@ -166,14 +168,40 @@ func PlatformSettingRoutes() []Route {
 			},
 		},
 		{
-			Method: "POST",
-			Path:   "/v1/spectroclusters/upgrade/settings",
-			Response: ResponseData{
-				StatusCode: http.StatusNoContent,
-				Payload:    nil,
-			},
+			Method:  "POST",
+			Path:    "/v1/spectroclusters/upgrade/settings",
+			Handler: upgradeSettingsRecordingHandler,
 		},
 	}
+}
+
+var (
+	upgradeSettingsCallsMu sync.Mutex
+	upgradeSettingsCalls   []string
+)
+
+// ResetUpgradeSettingsCalls clears the recorded POST /v1/spectroclusters/upgrade/settings values.
+func ResetUpgradeSettingsCalls() {
+	upgradeSettingsCallsMu.Lock()
+	defer upgradeSettingsCallsMu.Unlock()
+	upgradeSettingsCalls = nil
+}
+
+// UpgradeSettingsCalls returns the spectroComponents value ("lock" or "unlock") of each recorded
+// POST /v1/spectroclusters/upgrade/settings call, in order (PLT-2543).
+func UpgradeSettingsCalls() []string {
+	upgradeSettingsCallsMu.Lock()
+	defer upgradeSettingsCallsMu.Unlock()
+	return append([]string(nil), upgradeSettingsCalls...)
+}
+
+func upgradeSettingsRecordingHandler(w http.ResponseWriter, r *http.Request) {
+	var body models.V1ClusterUpgradeSettingsEntity
+	_ = json.NewDecoder(r.Body).Decode(&body)
+	upgradeSettingsCallsMu.Lock()
+	upgradeSettingsCalls = append(upgradeSettingsCalls, body.SpectroComponents)
+	upgradeSettingsCallsMu.Unlock()
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // PlatformSettingNegativeRoutes returns errors on the PUT paths. Reads

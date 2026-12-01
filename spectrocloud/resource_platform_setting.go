@@ -2,6 +2,7 @@ package spectrocloud
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -51,6 +52,15 @@ func resourcePlatformSetting() *schema.Resource {
 				ValidateFunc: validation.StringInSlice([]string{"lock", "unlock"}, false),
 				Description: "Controls automatic upgrades for Palette components and agents in clusters deployed under a tenant or project. " +
 					"Setting it to `lock` disables automatic upgrades, while `unlock` (default) allows automatic upgrades.",
+			},
+			"pause_agent_upgrades_reapply_trigger": {
+				Type:         schema.TypeString,
+				Optional:     true,
+				ValidateFunc: validation.IsRFC3339Time,
+				Description: "Timestamp that re-applies `pause_agent_upgrades = \"lock\"` to every cluster in the tenant when its value changes, " +
+					"including clusters and projects that opted out of the pause. The pause is re-applied immediately; the timestamp does NOT schedule it. " +
+					"Set it to the current time each time you want to re-apply the pause. Changing it requires `pause_agent_upgrades = \"lock\"`. " +
+					"Format: RFC3339 (e.g., '2026-12-01T10:30:00Z'). Allowed only for `tenant` context.",
 			},
 			"enable_auto_remediation": {
 				Type:        schema.TypeBool,
@@ -115,13 +125,19 @@ func validateContextDependencies(ctx context.Context, d *schema.ResourceDiff, me
 	contextVal := d.Get("context").(string)
 
 	if contextVal == "project" {
-		disallowedFields := []string{"session_timeout", "login_banner", "non_fips_addon_pack", "non_fips_features", "non_fips_cluster_import"}
+		disallowedFields := []string{"session_timeout", "login_banner", "non_fips_addon_pack", "non_fips_features", "non_fips_cluster_import", "pause_agent_upgrades_reapply_trigger"}
 
 		for _, field := range disallowedFields {
 			if _, exists := d.GetOk(field); exists {
 				return fmt.Errorf("attribute %q is not allowed when context is set to 'project'", field)
 			}
 		}
+	}
+	// A changed trigger re-applies the pause, which only makes sense while it is "lock". An unchanged
+	// trigger left in the configuration is ignored, so switching to "unlock" doesn't require removing it.
+	if d.HasChange("pause_agent_upgrades_reapply_trigger") && d.Get("pause_agent_upgrades_reapply_trigger").(string) != "" &&
+		d.Get("pause_agent_upgrades").(string) != "lock" {
+		return errors.New(`pause_agent_upgrades_reapply_trigger can only be changed when pause_agent_upgrades is "lock"`)
 	}
 	return nil
 }
@@ -494,12 +510,18 @@ func resourcePlatformSettingUpdate(ctx context.Context, d *schema.ResourceData, 
 			}
 		}
 	}
-	// pause agent upgrade setting according to context
-	if d.HasChange("pause_agent_upgrades") {
+	// pause agent upgrade setting according to context. A changed pause_agent_upgrades_reapply_trigger sends
+	// "lock" again even when pause_agent_upgrades itself is unchanged: Palette applies the most recently written
+	// of the cluster, project and tenant settings, so a new tenant write overrides cluster and project opt-outs.
+	pauseAgentUpgrades := d.Get("pause_agent_upgrades").(string)
+	reapplyPause := platformSettingContext == tenantString && pauseAgentUpgrades == "lock" &&
+		d.HasChange("pause_agent_upgrades_reapply_trigger") && d.Get("pause_agent_upgrades_reapply_trigger").(string) != ""
+	if d.HasChange("pause_agent_upgrades") || reapplyPause {
 		err = c.UpdatePlatformClusterUpgradeSetting(&models.V1ClusterUpgradeSettingsEntity{
-			SpectroComponents: d.Get("pause_agent_upgrades").(string)})
+			SpectroComponents: pauseAgentUpgrades})
 		if err != nil {
-			return diag.FromErr(err)
+			// Keep the prior state so a rejected request doesn't record the new trigger as applied.
+			return updateFailedKeepPriorState(d, err)
 		}
 	}
 
