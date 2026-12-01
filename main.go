@@ -5,8 +5,6 @@ import (
 	"flag"
 	"log"
 
-	"github.com/hashicorp/terraform-plugin-framework/providerserver"
-	"github.com/hashicorp/terraform-plugin-go/tfprotov5"
 	"github.com/hashicorp/terraform-plugin-go/tfprotov5/tf5server"
 	"github.com/hashicorp/terraform-plugin-mux/tf5muxserver"
 
@@ -46,12 +44,7 @@ func main() {
 	// SDK v2 provider is still served, so it reports client configuration errors
 	// and the Framework provider stays quiet about them.
 	ctx := context.Background()
-	servers := []func() tfprotov5.ProviderServer{
-		providerserver.NewProtocol5(spectrocloud.NewFrameworkProvider(version, false)),
-		spectrocloud.New(version)().GRPCProvider,
-	}
-
-	muxServer, err := tf5muxserver.NewMuxServer(ctx, servers...)
+	muxServer, err := tf5muxserver.NewMuxServer(ctx, spectrocloud.ProviderServers(version, false)...)
 	if err != nil {
 		log.Fatal(err)
 	}

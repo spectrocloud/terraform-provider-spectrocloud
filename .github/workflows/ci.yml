@@ -28,6 +28,9 @@ jobs:
         with:
           terraform_wrapper: false
 
+      - name: Check provider schema snapshot
+        run: make schema-check
+
       - name: Ensure reviewable
         run: make check-diff
 
