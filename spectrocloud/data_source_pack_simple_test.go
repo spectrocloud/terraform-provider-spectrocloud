@@ -1,46 +1,44 @@
 package spectrocloud
 
 import (
-	"context"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-	"github.com/stretchr/testify/assert"
 	"testing"
+
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	"github.com/stretchr/testify/assert"
 )
 
-func prepareBaseDataSourceSimplePackResourceData() *schema.ResourceData {
-	d := dataSourcePackSimple().TestResourceData()
-	_ = d.Set("name", "k8")
-	return d
+func TestPackSimpleDataSourceReadManifestIsEmpty(t *testing.T) {
+	requireNoResult(t, readFrameworkDataSource(t, NewPackSimpleDataSource(), unitTestMockAPIClient,
+		map[string]tftypes.Value{"name": strVal("k8"), "type": strVal("manifest")}))
 }
 
-func TestDataSourceSimplePacksReadManifest(t *testing.T) {
-	d := prepareBaseDataSourceSimplePackResourceData()
-	_ = d.Set("type", "manifest")
-	diags := dataSourcePackReadSimple(context.Background(), d, unitTestMockAPIClient)
-	assert.Empty(t, diags)
+func TestPackSimpleDataSourceReadWithoutRegistry(t *testing.T) {
+	resp := readFrameworkDataSource(t, NewPackSimpleDataSource(), unitTestMockAPIClient,
+		map[string]tftypes.Value{"name": strVal("k8"), "type": strVal("helm")})
+	requireErrorSummary(t, resp, "No registry uid provided.")
 }
 
-func TestDataSourceSimplePacksReadManifestWithoutReg(t *testing.T) {
-	d := prepareBaseDataSourceSimplePackResourceData()
-	_ = d.Set("type", "other")
-	diags := dataSourcePackReadSimple(context.Background(), d, unitTestMockAPIClient)
-	assertFirstDiagMessage(t, diags, "No registry uid provided.")
+func TestPackSimpleDataSourceRead(t *testing.T) {
+	resp := readFrameworkDataSource(t, NewPackSimpleDataSource(), unitTestMockAPIClient, map[string]tftypes.Value{
+		"name": strVal("k8"), "type": strVal("helm"), "registry_uid": strVal("test-reg-uid"), "version": strVal("1.0"),
+	})
+
+	requireNoDiags(t, resp)
+	assert.NotEmpty(t, stateString(t, resp, "id"))
+	assert.NotEmpty(t, stateString(t, resp, "values"))
+	assert.Equal(t, "project", stateString(t, resp, "context"), "context defaults to project")
 }
 
-func TestDataSourceSimplePacksRead(t *testing.T) {
-	d := prepareBaseDataSourceSimplePackResourceData()
-	_ = d.Set("type", "other")
-	_ = d.Set("registry_uid", "test-reg-uid")
-	_ = d.Set("version", "1.0")
-	diags := dataSourcePackReadSimple(context.Background(), d, unitTestMockAPIClient)
-	assert.Empty(t, diags)
+func TestPackSimpleDataSourceReadNoPackFound(t *testing.T) {
+	resp := readFrameworkDataSource(t, NewPackSimpleDataSource(), unitTestMockAPINegativeClient, map[string]tftypes.Value{
+		"name": strVal("k8"), "type": strVal("helm"), "registry_uid": strVal("test-reg-uid"), "version": strVal("1.0"),
+	})
+	requireErrorSummary(t, resp, "No values for pack found.")
 }
 
-func TestDataSourceSimplePacksReadNoPackFound(t *testing.T) {
-	d := prepareBaseDataSourceSimplePackResourceData()
-	_ = d.Set("type", "other")
-	_ = d.Set("registry_uid", "test-reg-uid")
-	_ = d.Set("version", "1.0")
-	diags := dataSourcePackReadSimple(context.Background(), d, unitTestMockAPINegativeClient)
-	assertFirstDiagMessage(t, diags, "No values for pack found.")
+func TestPackSimpleDataSourceReadUnknownVersion(t *testing.T) {
+	resp := readFrameworkDataSource(t, NewPackSimpleDataSource(), unitTestMockAPIClient, map[string]tftypes.Value{
+		"name": strVal("k8"), "type": strVal("helm"), "registry_uid": strVal("test-reg-uid"), "version": strVal("99.0.0"),
+	})
+	requireErrorSummary(t, resp, "No version for pack found.")
 }

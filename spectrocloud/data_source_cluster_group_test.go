@@ -1,53 +1,42 @@
 package spectrocloud
 
 import (
-	"context"
-	"github.com/stretchr/testify/assert"
 	"testing"
+
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	"github.com/stretchr/testify/assert"
 )
 
-func TestDataSourceClusterGroupRead_SystemContext(t *testing.T) {
-	resourceData := dataSourceClusterGroup().TestResourceData()
-	_ = resourceData.Set("name", "test-cluster-group")
-	_ = resourceData.Set("context", "system")
-	diags := dataSourceClusterGroupRead(context.Background(), resourceData, unitTestMockAPIClient)
+func TestClusterGroupDataSourceRead(t *testing.T) {
+	// Without a context the group is looked up in the tenant context.
+	for _, groupContext := range []string{"", "system", "tenant", "project"} {
+		t.Run("context "+groupContext, func(t *testing.T) {
+			config := map[string]tftypes.Value{"name": strVal("test-cluster-group")}
+			want := groupContext
+			if groupContext == "" {
+				want = "tenant"
+			} else {
+				config["context"] = strVal(groupContext)
+			}
+			resp := readFrameworkDataSource(t, NewClusterGroupDataSource(), unitTestMockAPIClient, config)
 
-	assert.Len(t, diags, 0)
-	assert.Equal(t, "test-cluster-group", resourceData.Get("name").(string))
-	assert.NotEmpty(t, resourceData.Id())
+			requireNoDiags(t, resp)
+			assert.Equal(t, "test-cluster-group", stateString(t, resp, "name"))
+			assert.NotEmpty(t, stateString(t, resp, "id"))
+			assert.Equal(t, want, stateString(t, resp, "context"))
+		})
+	}
 }
 
-func TestDataSourceClusterGroupRead_TenantContext(t *testing.T) {
-	resourceData := dataSourceClusterGroup().TestResourceData()
-	_ = resourceData.Set("name", "test-cluster-group")
-	_ = resourceData.Set("context", "tenant")
-
-	diags := dataSourceClusterGroupRead(context.Background(), resourceData, unitTestMockAPIClient)
-
-	assert.Len(t, diags, 0)
-	assert.Equal(t, "test-cluster-group", resourceData.Get("name").(string))
-	assert.NotEmpty(t, resourceData.Id())
+// An empty or unknown context looks nothing up.
+func TestClusterGroupDataSourceReadOtherContextIsEmpty(t *testing.T) {
+	for _, groupContext := range []string{"", "other"} {
+		resp := readFrameworkDataSource(t, NewClusterGroupDataSource(), unitTestMockAPIClient,
+			map[string]tftypes.Value{"name": strVal("test-cluster-group"), "context": strVal(groupContext)})
+		requireNoResult(t, resp)
+	}
 }
 
-func TestDataSourceClusterGroupRead_ProjectContext(t *testing.T) {
-	resourceData := dataSourceClusterGroup().TestResourceData()
-	_ = resourceData.Set("name", "test-cluster-group")
-	_ = resourceData.Set("context", "project")
-
-	diags := dataSourceClusterGroupRead(context.Background(), resourceData, unitTestMockAPIClient)
-
-	assert.Len(t, diags, 0)
-	assert.Equal(t, "test-cluster-group", resourceData.Get("name").(string))
-	assert.NotEmpty(t, resourceData.Id())
-}
-
-func TestDataSourceClusterGroupRead_InvalidContext(t *testing.T) {
-	resourceData := dataSourceClusterGroup().TestResourceData()
-	_ = resourceData.Set("name", "test-cluster-group")
-	_ = resourceData.Set("context", "other")
-
-	diags := dataSourceClusterGroupRead(context.Background(), resourceData, unitTestMockAPIClient)
-
-	assert.Len(t, diags, 0)
-	assert.Equal(t, "", resourceData.Id())
+func TestClusterGroupDataSourceReadWithoutNameIsEmpty(t *testing.T) {
+	requireNoResult(t, readFrameworkDataSource(t, NewClusterGroupDataSource(), unitTestMockAPIClient, nil))
 }

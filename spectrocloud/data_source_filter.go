@@ -3,129 +3,110 @@ package spectrocloud
 import (
 	"context"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
-func dataSourceFilter() *schema.Resource {
-	return &schema.Resource{
-		ReadContext: dataSourceFilterRead,
+var (
+	_ datasource.DataSource              = &filterDataSource{}
+	_ datasource.DataSourceWithConfigure = &filterDataSource{}
+)
+
+var (
+	filterMetadataType = types.ObjectType{AttrTypes: map[string]attr.Type{
+		"name":        types.StringType,
+		"annotations": types.MapType{ElemType: types.StringType},
+		"labels":      types.MapType{ElemType: types.StringType},
+	}}
+	filterConditionType = types.ObjectType{AttrTypes: map[string]attr.Type{
+		"key":      types.StringType,
+		"negation": types.BoolType,
+		"operator": types.StringType,
+		"values":   types.ListType{ElemType: types.StringType},
+	}}
+	filterGroupType = types.ObjectType{AttrTypes: map[string]attr.Type{
+		"conjunction": types.StringType,
+		"filters":     types.ListType{ElemType: filterConditionType},
+	}}
+	filterSpecType = types.ObjectType{AttrTypes: map[string]attr.Type{
+		"filter_group": types.ListType{ElemType: filterGroupType},
+	}}
+)
+
+// NewFilterDataSource returns the spectrocloud_filter data source.
+func NewFilterDataSource() datasource.DataSource {
+	return &filterDataSource{}
+}
+
+type filterDataSource struct {
+	frameworkDataSource
+}
+
+func (d *filterDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_filter"
+}
+
+func (d *filterDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	resp.Schema = schema.Schema{
 		Description: "Data source for looking up filter definitions by name.",
-		Schema: map[string]*schema.Schema{
-			"name": {
-				Type:        schema.TypeString,
+		Attributes: map[string]schema.Attribute{
+			// The SDK v2 provider added `id` to every schema, as optional and computed.
+			"id": schema.StringAttribute{
+				Optional: true,
+				Computed: true,
+			},
+			"name": schema.StringAttribute{
 				Required:    true,
 				Description: "The name of the filter.",
 			},
-			"metadata": {
-				Type:     schema.TypeList,
-				Computed: true,
-				Elem: &schema.Resource{
-					Schema: map[string]*schema.Schema{
-						"name": {
-							Type:        schema.TypeString,
-							Computed:    true,
-							Description: "The name of the filter.",
-						},
-						"annotations": {
-							Type:        schema.TypeMap,
-							Computed:    true,
-							Elem:        &schema.Schema{Type: schema.TypeString},
-							Description: "Annotations related to the filter, represented as key-value pairs.",
-						},
-						"labels": {
-							Type:        schema.TypeMap,
-							Computed:    true,
-							Elem:        &schema.Schema{Type: schema.TypeString},
-							Description: "Labels associated with the filter, represented as key-value pairs.",
-						},
-					},
-				},
+			"metadata": schema.ListAttribute{
+				Computed:    true,
+				ElementType: filterMetadataType,
 			},
-			"spec": {
-				Type:     schema.TypeList,
-				Computed: true,
-				Elem: &schema.Resource{
-					Schema: map[string]*schema.Schema{
-						"filter_group": {
-							Type:     schema.TypeList,
-							Computed: true,
-							Elem: &schema.Resource{
-								Schema: map[string]*schema.Schema{
-									"conjunction": {
-										Type:        schema.TypeString,
-										Computed:    true,
-										Description: "The conjunction used to combine filter groups. Common values: `AND`, `OR`.",
-									},
-									"filters": {
-										Type:     schema.TypeList,
-										Computed: true,
-										Elem: &schema.Resource{
-											Schema: map[string]*schema.Schema{
-												"key": {
-													Type:        schema.TypeString,
-													Computed:    true,
-													Description: "The key for the filter condition.",
-												},
-												"negation": {
-													Type:        schema.TypeBool,
-													Computed:    true,
-													Description: "A flag indicating whether the filter is negated.",
-												},
-												"operator": {
-													Type:        schema.TypeString,
-													Computed:    true,
-													Description: "The operator used in the filter condition. Examples: `=`, `!=`.",
-												},
-												"values": {
-													Type:        schema.TypeList,
-													Computed:    true,
-													Elem:        &schema.Schema{Type: schema.TypeString},
-													Description: "A list of values to compare against in the filter condition.",
-												},
-											},
-										},
-									},
-								},
-							},
-						},
-					},
-				},
+			"spec": schema.ListAttribute{
+				Computed:    true,
+				ElementType: filterSpecType,
 			},
 		},
 	}
 }
 
-func dataSourceFilterRead(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	c := getV1ClientWithResourceContext(m, "")
-	var diags diag.Diagnostics
+func (d *filterDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
+	d.configure(req, resp)
+}
 
-	name := d.Get("name").(string)
-	filter, err := c.GetTagFilterByName(name)
-	if err != nil {
-		return handleReadError(d, err, diags)
+func (d *filterDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	var name types.String
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("name"), &name)...)
+	if resp.Diagnostics.HasError() || !d.providerConfigured(&resp.Diagnostics) {
+		return
 	}
 
-	FilterSummary, err := c.GetTagFilter(filter.Metadata.UID)
+	c := d.client("")
+	filter, err := c.GetTagFilterByName(name.ValueString())
 	if err != nil {
-		return handleReadError(d, err, diags)
+		readFailed(ctx, resp, err)
+		return
+	}
+	summary, err := c.GetTagFilter(filter.Metadata.UID)
+	if err != nil {
+		readFailed(ctx, resp, err)
+		return
 	}
 
-	d.SetId(FilterSummary.Metadata.UID)
-	err = d.Set("metadata", []interface{}{map[string]interface{}{
-		"name":        FilterSummary.Metadata.Name,
-		"annotations": FilterSummary.Metadata.Annotations,
-		"labels":      FilterSummary.Metadata.Labels,
-	}})
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	err = d.Set("spec", []interface{}{map[string]interface{}{
-		"filter_group": flattenFilterGroup(FilterSummary.Spec.FilterGroup),
-	}})
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	return diags
+	resp.Diagnostics.Append(setStateFromMap(ctx, &resp.State, map[string]interface{}{
+		"id":   summary.Metadata.UID,
+		"name": name.ValueString(),
+		"metadata": []interface{}{map[string]interface{}{
+			"name":        summary.Metadata.Name,
+			"annotations": summary.Metadata.Annotations,
+			"labels":      summary.Metadata.Labels,
+		}},
+		"spec": []interface{}{map[string]interface{}{
+			"filter_group": flattenFilterGroup(summary.Spec.FilterGroup),
+		}},
+	})...)
 }

@@ -2,68 +2,103 @@ package spectrocloud
 
 import (
 	"context"
-	"github.com/spectrocloud/palette-sdk-go/api/models"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/spectrocloud/palette-sdk-go/api/models"
 )
 
-func dataSourceRole() *schema.Resource {
-	return &schema.Resource{
-		ReadContext: dataSourceRoleRead,
-		Description: "Data source for looking up a Spectro Cloud role by ID or name.",
+var (
+	_ datasource.DataSource              = &roleDataSource{}
+	_ datasource.DataSourceWithConfigure = &roleDataSource{}
+)
 
-		Schema: map[string]*schema.Schema{
-			"id": {
-				Type:          schema.TypeString,
-				Computed:      true,
-				Optional:      true,
-				ConflictsWith: []string{"name"},
+// NewRoleDataSource returns the spectrocloud_role data source.
+func NewRoleDataSource() datasource.DataSource {
+	return &roleDataSource{}
+}
+
+type roleDataSource struct {
+	frameworkDataSource
+}
+
+type roleDataSourceModel struct {
+	ID          types.String `tfsdk:"id"`
+	Name        types.String `tfsdk:"name"`
+	Permissions types.Set    `tfsdk:"permissions"`
+}
+
+func (d *roleDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_role"
+}
+
+func (d *roleDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		Description: "Data source for looking up a Spectro Cloud role by ID or name.",
+		Attributes: map[string]schema.Attribute{
+			"id": schema.StringAttribute{
+				Computed:   true,
+				Optional:   true,
+				Validators: []validator.String{stringvalidator.ConflictsWith(path.MatchRoot("name"))},
 			},
-			"name": {
-				Type:        schema.TypeString,
+			"name": schema.StringAttribute{
 				Computed:    true,
 				Optional:    true,
 				Description: "Name of the role to look up.",
 			},
-			"permissions": {
-				Type:     schema.TypeSet,
-				Computed: true,
-				Set:      schema.HashString,
-				Elem: &schema.Schema{
-					Type: schema.TypeString,
-				},
+			"permissions": schema.SetAttribute{
+				Computed:    true,
+				ElementType: types.StringType,
 				Description: "List of permissions associated with the role. ",
 			},
 		},
 	}
 }
 
-func dataSourceRoleRead(_ context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	c := getV1ClientWithResourceContext(m, "")
-	var diags diag.Diagnostics
+func (d *roleDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
+	d.configure(req, resp)
+}
+
+func (d *roleDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	var cfg roleDataSourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() || !d.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+
+	c := d.client("")
 	var role *models.V1Role
 	var err error
-	if i, ok := d.GetOk("id"); ok {
-		role, err = c.GetRoleByID(i.(string))
-		if err != nil {
-			return handleReadError(d, err, diags)
+	if id := cfg.ID.ValueString(); id != "" {
+		if role, err = c.GetRoleByID(id); err != nil {
+			readFailed(ctx, resp, err)
+			return
 		}
 	}
-	if v, ok := d.GetOk("name"); ok {
-		role, err = c.GetRole(v.(string))
-		if err != nil {
-			return handleReadError(d, err, diags)
+	// `id` and `name` conflict, so at most one is set; if both were, name would win.
+	if name := cfg.Name.ValueString(); name != "" {
+		if role, err = c.GetRole(name); err != nil {
+			readFailed(ctx, resp, err)
+			return
 		}
 	}
-	if role != nil {
-		d.SetId(role.Metadata.UID)
-		if err := d.Set("name", role.Metadata.Name); err != nil {
-			return diag.FromErr(err)
-		}
-		if err := d.Set("permissions", role.Spec.Permissions); err != nil {
-			return diag.FromErr(err)
-		}
+	if role == nil {
+		noResult(ctx, resp)
+		return
 	}
-	return diags
+
+	permissions, diags := stringSet(ctx, role.Spec.Permissions)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &roleDataSourceModel{
+		ID:          types.StringValue(role.Metadata.UID),
+		Name:        types.StringValue(role.Metadata.Name),
+		Permissions: permissions,
+	})...)
 }

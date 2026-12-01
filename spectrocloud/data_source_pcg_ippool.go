@@ -3,23 +3,49 @@ package spectrocloud
 import (
 	"context"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
-func dataSourcePrivateCloudGatewayIpPool() *schema.Resource {
-	return &schema.Resource{
-		ReadContext: dataSourceIpPoolRead,
-		Description: "Data source for looking up a private cloud gateway IP pool by name.",
+var (
+	_ datasource.DataSource              = &pcgIPPoolDataSource{}
+	_ datasource.DataSourceWithConfigure = &pcgIPPoolDataSource{}
+)
 
-		Schema: map[string]*schema.Schema{
-			"name": {
-				Type:        schema.TypeString,
+// NewPCGIPPoolDataSource returns the spectrocloud_ippool data source.
+func NewPCGIPPoolDataSource() datasource.DataSource {
+	return &pcgIPPoolDataSource{}
+}
+
+type pcgIPPoolDataSource struct {
+	frameworkDataSource
+}
+
+type pcgIPPoolDataSourceModel struct {
+	ID                    types.String `tfsdk:"id"`
+	Name                  types.String `tfsdk:"name"`
+	PrivateCloudGatewayID types.String `tfsdk:"private_cloud_gateway_id"`
+}
+
+func (d *pcgIPPoolDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_ippool"
+}
+
+func (d *pcgIPPoolDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		Description: "Data source for looking up a private cloud gateway IP pool by name.",
+		Attributes: map[string]schema.Attribute{
+			// The SDK v2 provider added `id` to every schema, as optional and computed.
+			"id": schema.StringAttribute{
+				Computed: true,
+				Optional: true,
+			},
+			"name": schema.StringAttribute{
 				Required:    true,
 				Description: "The name of the IP pool.",
 			},
-			"private_cloud_gateway_id": {
-				Type:        schema.TypeString,
+			"private_cloud_gateway_id": schema.StringAttribute{
 				Required:    true,
 				Description: "The ID of the private cloud gateway.",
 			},
@@ -27,26 +53,26 @@ func dataSourcePrivateCloudGatewayIpPool() *schema.Resource {
 	}
 }
 
-func dataSourceIpPoolRead(_ context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	var diags diag.Diagnostics
+func (d *pcgIPPoolDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
+	d.configure(req, resp)
+}
 
-	c := getV1ClientWithResourceContext(m, "")
-	pcgUID := d.Get("private_cloud_gateway_id").(string)
-	name := d.Get("name").(string)
-
-	pool, err := c.GetIPPoolByName(pcgUID, name)
-	if err != nil {
-		return handleReadError(d, err, diags)
+func (d *pcgIPPoolDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	var cfg pcgIPPoolDataSourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() || !d.providerConfigured(&resp.Diagnostics) {
+		return
 	}
 
-	d.SetId(pool.Metadata.UID)
-	err = d.Set("private_cloud_gateway_id", pcgUID)
+	pcgUID := cfg.PrivateCloudGatewayID.ValueString()
+	pool, err := d.client("").GetIPPoolByName(pcgUID, cfg.Name.ValueString())
 	if err != nil {
-		return diag.FromErr(err)
+		readFailed(ctx, resp, err)
+		return
 	}
-	err = d.Set("name", pool.Metadata.Name)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	return diags
+	resp.Diagnostics.Append(resp.State.Set(ctx, &pcgIPPoolDataSourceModel{
+		ID:                    types.StringValue(pool.Metadata.UID),
+		Name:                  types.StringValue(pool.Metadata.Name),
+		PrivateCloudGatewayID: types.StringValue(pcgUID),
+	})...)
 }

@@ -1,66 +1,37 @@
 package spectrocloud
 
 import (
-	"context"
 	"testing"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/stretchr/testify/assert"
 )
 
-// Shared schema for cluster datasource tests (match data_source_cluster schema)
-var testDataSourceClusterSchema = map[string]*schema.Schema{
-	"name":              {Type: schema.TypeString, Required: true},
-	"context":           {Type: schema.TypeString, Optional: true, Default: "project"},
-	"virtual":           {Type: schema.TypeBool, Optional: true},
-	"kube_config":       {Type: schema.TypeString, Computed: true},
-	"admin_kube_config": {Type: schema.TypeString, Computed: true},
-	"state":             {Type: schema.TypeString, Computed: true},
-	"health":            {Type: schema.TypeString, Computed: true},
-	"cluster_timezone":  {Type: schema.TypeString, Computed: true},
+func TestClusterDataSourceRead(t *testing.T) {
+	resp := readFrameworkDataSource(t, NewClusterDataSource(), unitTestMockAPIClient, map[string]tftypes.Value{
+		"name": strVal("test-cluster"), "context": strVal("project"), "virtual": tftypes.NewValue(tftypes.Bool, false),
+	})
+
+	requireNoDiags(t, resp)
+	assert.Equal(t, "test-cluster-id", stateString(t, resp, "id"))
+	assert.Equal(t, "test-cluster", stateString(t, resp, "name"))
+	assert.Equal(t, "UTC", stateString(t, resp, "cluster_timezone"))
+	assert.Equal(t, "project", stateString(t, resp, "context"))
 }
 
-func TestDataSourceClusterRead(t *testing.T) {
-	tests := []struct {
-		name          string
-		resourceData  *schema.ResourceData
-		mockClient    interface{}
-		expectedError bool
-	}{
-		{
-			name: "Successful read",
-			resourceData: schema.TestResourceDataRaw(t, testDataSourceClusterSchema, map[string]interface{}{
-				"name":    "test-cluster",
-				"context": "project",
-				"virtual": false,
-			}),
-			mockClient:    unitTestMockAPIClient,
-			expectedError: false,
-		},
-		{
-			name: "Cluster not found",
-			resourceData: schema.TestResourceDataRaw(t, testDataSourceClusterSchema, map[string]interface{}{
-				"name":    "missing-cluster",
-				"context": "project",
-				"virtual": false,
-			}),
-			mockClient:    unitTestMockAPINegativeClient,
-			expectedError: true,
-		},
-	}
+func TestClusterDataSourceReadDefaultContext(t *testing.T) {
+	resp := readFrameworkDataSource(t, NewClusterDataSource(), unitTestMockAPIClient,
+		map[string]tftypes.Value{"name": strVal("test-cluster")})
+	requireNoDiags(t, resp)
+	assert.Equal(t, "project", stateString(t, resp, "context"))
+}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			d := tt.resourceData
-			diags := dataSourceClusterRead(context.Background(), d, tt.mockClient)
+func TestClusterDataSourceReadNotFound(t *testing.T) {
+	resp := readFrameworkDataSource(t, NewClusterDataSource(), unitTestMockAPINegativeClient,
+		map[string]tftypes.Value{"name": strVal("missing-cluster"), "context": strVal("project")})
+	assert.True(t, resp.Diagnostics.HasError())
+}
 
-			if tt.expectedError {
-				assert.NotEmpty(t, diags)
-				return
-			}
-			assert.Empty(t, diags)
-			assert.Equal(t, "test-cluster-id", d.Id())
-			assert.Equal(t, "UTC", d.Get("cluster_timezone"))
-		})
-	}
+func TestClusterDataSourceReadWithoutNameIsEmpty(t *testing.T) {
+	requireNoResult(t, readFrameworkDataSource(t, NewClusterDataSource(), unitTestMockAPIClient, nil))
 }

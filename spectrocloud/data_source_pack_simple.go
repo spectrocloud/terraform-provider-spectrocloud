@@ -5,49 +5,81 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
-
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
-func dataSourcePackSimple() *schema.Resource {
-	return &schema.Resource{
-		ReadContext: dataSourcePackReadSimple,
-		Description: "This data resource provides a simpler user experience for searching for a pack in Palette registries.",
+var (
+	_ datasource.DataSource              = &packSimpleDataSource{}
+	_ datasource.DataSourceWithConfigure = &packSimpleDataSource{}
+)
 
-		Schema: map[string]*schema.Schema{
-			"name": {
-				Type:        schema.TypeString,
+// defaultPackContext is the context used when none is configured. Data source
+// schemas in the Framework have no Default, so it is applied in Read.
+const defaultPackContext = "project"
+
+// defaultPackVersion is the version looked up when none is given.
+const defaultPackVersion = "1.0.0"
+
+// NewPackSimpleDataSource returns the spectrocloud_pack_simple data source.
+func NewPackSimpleDataSource() datasource.DataSource {
+	return &packSimpleDataSource{}
+}
+
+type packSimpleDataSource struct {
+	frameworkDataSource
+}
+
+type packSimpleDataSourceModel struct {
+	ID          types.String `tfsdk:"id"`
+	Name        types.String `tfsdk:"name"`
+	Version     types.String `tfsdk:"version"`
+	Context     types.String `tfsdk:"context"`
+	RegistryUID types.String `tfsdk:"registry_uid"`
+	Type        types.String `tfsdk:"type"`
+	Values      types.String `tfsdk:"values"`
+}
+
+func (d *packSimpleDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_pack_simple"
+}
+
+func (d *packSimpleDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		Description: "This data resource provides a simpler user experience for searching for a pack in Palette registries.",
+		Attributes: map[string]schema.Attribute{
+			// The SDK v2 provider added `id` to every schema, as optional and computed.
+			"id": schema.StringAttribute{
+				Optional: true,
+				Computed: true,
+			},
+			"name": schema.StringAttribute{
 				Required:    true,
 				Description: "The name of the pack.",
 			},
-			"version": {
-				Type:        schema.TypeString,
+			"version": schema.StringAttribute{
 				Optional:    true,
 				Description: "The version of the pack.",
 			},
-			"context": {
-				Type:         schema.TypeString,
-				Optional:     true,
-				Default:      "project",
-				ValidateFunc: validation.StringInSlice([]string{"system", "project", "tenant"}, false),
+			"context": schema.StringAttribute{
+				Optional:   true,
+				Validators: []validator.String{stringvalidator.OneOf("system", "project", "tenant")},
 				Description: "Indicates in which context registry should be searched for the pack values. " +
 					"Allowed values are `system`, `project` or `tenant`. Defaults to `project`." + PROJECT_NAME_NUANCE,
 			},
-			"registry_uid": {
-				Type:        schema.TypeString,
+			"registry_uid": schema.StringAttribute{
 				Optional:    true,
 				Description: "The unique identifier (UID) of the registry where the pack is located. Specify `registry_uid` to search within a specific registry.",
 			},
-			"type": {
-				Type:         schema.TypeString,
-				Required:     true,
-				ValidateFunc: validation.StringInSlice([]string{"helm", "manifest", "container", "operator-instance"}, false),
-				Description:  "The type of Pack. Allowed values are `helm`, `manifest`, `container` or `operator-instance`.",
+			"type": schema.StringAttribute{
+				Required:    true,
+				Validators:  []validator.String{stringvalidator.OneOf("helm", "manifest", "container", "operator-instance")},
+				Description: "The type of Pack. Allowed values are `helm`, `manifest`, `container` or `operator-instance`.",
 			},
-			"values": {
-				Type:        schema.TypeString,
+			"values": schema.StringAttribute{
 				Computed:    true,
 				Description: "This is a stringified YAML object containing the pack configuration details. ",
 			},
@@ -55,98 +87,90 @@ func dataSourcePackSimple() *schema.Resource {
 	}
 }
 
-func dataSourcePackReadSimple(_ context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	resourceContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, resourceContext)
+func (d *packSimpleDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
+	d.configure(req, resp)
+}
 
-	// Warning or errors can be collected in a slice type
-	var diags diag.Diagnostics
+func (d *packSimpleDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	var cfg packSimpleDataSourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() || !d.providerConfigured(&resp.Diagnostics) {
+		return
+	}
 
-	//packContext := d.Get("context").(string)
-	packName := ""
+	packContext := defaultPackContext
+	if !cfg.Context.IsNull() {
+		packContext = cfg.Context.ValueString()
+	}
+	c := d.client(packContext)
+
 	registryUID := ""
-	if v, ok := d.GetOk("type"); ok {
-		if v.(string) == "manifest" {
-			return diags
-		} else {
-			if regUID, ok := d.GetOk("registry_uid"); ok {
-				registryUID = regUID.(string)
-				registry, err := c.GetHelmRegistry(regUID.(string))
-				if err != nil {
-					return handleReadError(d, err, diags)
-				}
-				if registry.Spec.IsPrivate {
-					return diags
-				}
-			} else {
-				diags = append(diags, diag.Diagnostic{
-					Severity: diag.Error,
-					Summary:  "No registry uid provided.",
-					Detail:   fmt.Sprintf("Registry uid is required for pack name:%s, type:%s ", d.Get("name").(string), d.Get("type").(string)),
-				})
-				return diags
-			}
+	if packType := cfg.Type.ValueString(); packType != "" {
+		if packType == "manifest" {
+			noResult(ctx, resp) // manifest packs have no registry to look in
+			return
+		}
+		regUID := cfg.RegistryUID.ValueString()
+		if regUID == "" {
+			resp.Diagnostics.AddError("No registry uid provided.",
+				fmt.Sprintf("Registry uid is required for pack name:%s, type:%s ", cfg.Name.ValueString(), packType))
+			return
+		}
+		registryUID = regUID
+		registry, err := c.GetHelmRegistry(regUID)
+		if err != nil {
+			readFailed(ctx, resp, err)
+			return
+		}
+		if registry.Spec.IsPrivate {
+			noResult(ctx, resp)
+			return
 		}
 	}
 
-	if v, ok := d.GetOk("name"); ok {
-		/*
-			Cluster profile now supports packs duplication, but pack name has to be unique and will be double dashed
-			and first part would be any random name to make overall pack name unique and 2nd part is actual pack name.
-			Thus, splitting pack name with '--' to get the correct pack name to find pack uuid
-		*/
-		if strings.Contains(v.(string), "--") {
-			v = strings.Split(v.(string), "--")[1]
+	// Cluster profiles allow duplicate packs; their names have the form
+	// "<random>--<pack name>", so the pack is looked up by the part after the "--".
+	packName := ""
+	if name := cfg.Name.ValueString(); name != "" {
+		if strings.Contains(name, "--") {
+			name = strings.Split(name, "--")[1]
 		}
-		packName = v.(string)
+		packName = name
 	}
 
 	pack, err := c.GetPacksByNameAndRegistry(packName, registryUID)
 	if err != nil {
-		return handleReadError(d, err, diags)
+		readFailed(ctx, resp, err)
+		return
 	}
 
-	version := "1.0.0"
-	if v, ok := d.GetOk("version"); ok {
-		version = v.(string)
+	version := defaultPackVersion
+	if v := cfg.Version.ValueString(); v != "" {
+		version = v
 	}
 	for _, tag := range pack.Tags {
-		if tag.Version == version {
-			d.SetId(tag.PackUID)
-			err = d.Set("name", pack.Name)
-			if err != nil {
-				return diag.FromErr(err)
-			}
-			err = d.Set("version", tag.Version)
-			if err != nil {
-				return diag.FromErr(err)
-			}
-			err = d.Set("registry_uid", pack.RegistryUID)
-			if err != nil {
-				return diag.FromErr(err)
-			}
-			for _, value := range pack.PackValues {
-				if value.PackUID == tag.PackUID {
-					err = d.Set("values", value.Values)
-					if err != nil {
-						return diag.FromErr(err)
-					}
-					return diags
-				}
-			}
-			diags = append(diags, diag.Diagnostic{
-				Severity: diag.Error,
-				Summary:  "No values for pack found.",
-				Detail:   fmt.Sprintf("Values not found for pack name:%s, version:%s ", d.Get("name").(string), d.Get("version").(string)),
-			})
-			return diags
+		if tag.Version != version {
+			continue
 		}
+		for _, value := range pack.PackValues {
+			if value.PackUID == tag.PackUID {
+				resp.Diagnostics.Append(resp.State.Set(ctx, &packSimpleDataSourceModel{
+					ID:          types.StringValue(tag.PackUID),
+					Name:        types.StringValue(pack.Name),
+					Version:     types.StringValue(tag.Version),
+					Context:     types.StringValue(packContext),
+					RegistryUID: types.StringValue(pack.RegistryUID),
+					Type:        cfg.Type,
+					Values:      types.StringValue(value.Values),
+				})...)
+				return
+			}
+		}
+		resp.Diagnostics.AddError("No values for pack found.",
+			fmt.Sprintf("Values not found for pack name:%s, version:%s ", pack.Name, tag.Version))
+		return
 	}
 
-	diags = append(diags, diag.Diagnostic{
-		Severity: diag.Error,
-		Summary:  "No version for pack found.",
-		Detail:   fmt.Sprintf("Version not found for pack name:%s, version:%s ", d.Get("name").(string), d.Get("version").(string)),
-	})
-	return diags
+	resp.Diagnostics.AddError("No version for pack found.",
+		fmt.Sprintf("Version not found for pack name:%s, version:%s ", cfg.Name.ValueString(), cfg.Version.ValueString()))
 }

@@ -150,8 +150,48 @@ func (p *frameworkProvider) Configure(ctx context.Context, req provider.Configur
 	resp.ResourceData = pm
 }
 
+// DataSources lists the data sources served by the Framework provider. Move a
+// data source here and remove it from the SDK v2 DataSourcesMap in the same change.
 func (p *frameworkProvider) DataSources(context.Context) []func() datasource.DataSource {
-	return nil
+	return []func() datasource.DataSource{
+		NewApplianceDataSource,
+		NewAppliancesDataSource,
+		NewApplicationProfileDataSource,
+		NewBackupStorageLocationDataSource,
+		NewCloudAccountApacheCloudStackDataSource,
+		NewCloudAccountAwsDataSource,
+		NewCloudAccountAzureDataSource,
+		NewCloudAccountCustomDataSource,
+		NewCloudAccountGcpDataSource,
+		NewCloudAccountMaasDataSource,
+		NewCloudAccountVsphereDataSource,
+		NewClusterConfigPolicyDataSource,
+		NewClusterConfigTemplateDataSource,
+		NewClusterDataSource,
+		NewClusterGroupDataSource,
+		NewClusterProfileDataSource,
+		NewFilterDataSource,
+		NewHardenedImagesDataSource,
+		NewMacrosDataSource,
+		NewPCGDNSMapDataSource,
+		NewPCGDataSource,
+		NewPCGIPPoolDataSource,
+		NewPackDataSource,
+		NewPackSimpleDataSource,
+		NewPermissionDataSource,
+		NewProjectDataSource,
+		NewRateConfigDataSource,
+		NewRegistrationTokenDataSource,
+		NewRegistryDataSource,
+		NewRegistryHelmDataSource,
+		NewRegistryOciDataSource,
+		NewRegistryPackDataSource,
+		NewRoleDataSource,
+		NewSSHKeyDataSource,
+		NewTeamDataSource,
+		NewUserDataSource,
+		NewWorkspaceDataSource,
+	}
 }
 
 func (p *frameworkProvider) Resources(context.Context) []func() resource.Resource {

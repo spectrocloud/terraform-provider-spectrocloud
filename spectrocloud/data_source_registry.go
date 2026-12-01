@@ -3,37 +3,56 @@ package spectrocloud
 import (
 	"context"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
-func dataSourceRegistry() *schema.Resource {
-	return &schema.Resource{
-		ReadContext: dataSourceRegistryRead,
-		Description: "Data source for looking up an OCI, Helm, or Spectro registry by name.",
+var (
+	_ datasource.DataSource              = &registryDataSource{}
+	_ datasource.DataSourceWithConfigure = &registryDataSource{}
+)
 
-		Schema: map[string]*schema.Schema{
-			"id": {
-				Type:     schema.TypeString,
+// NewRegistryDataSource returns the spectrocloud_registry data source.
+func NewRegistryDataSource() datasource.DataSource {
+	return &registryDataSource{}
+}
+
+type registryDataSource struct {
+	frameworkDataSource
+}
+
+type registryDataSourceModel struct {
+	ID         types.String `tfsdk:"id"`
+	Name       types.String `tfsdk:"name"`
+	Type       types.String `tfsdk:"type"`
+	SyncStatus types.String `tfsdk:"sync_status"`
+}
+
+func (d *registryDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_registry"
+}
+
+func (d *registryDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		Description: "Data source for looking up an OCI, Helm, or Spectro registry by name.",
+		Attributes: map[string]schema.Attribute{
+			"id": schema.StringAttribute{
 				Computed: true,
 				Optional: true,
 			},
-			"name": {
-				Type:        schema.TypeString,
+			"name": schema.StringAttribute{
 				Required:    true,
-				ForceNew:    true,
 				Description: "Name of the registry to look up.",
 			},
-			"type": {
-				Type:         schema.TypeString,
-				Default:      "",
-				Optional:     true,
-				Description:  "The type of the registry. Possible values are 'oci', 'helm', or 'spectro'. If not provided, the registry type will be inferred from the registry name.",
-				ValidateFunc: validation.StringInSlice([]string{"", "oci", "helm", "spectro"}, false),
+			"type": schema.StringAttribute{
+				Optional:    true,
+				Description: "The type of the registry. Possible values are 'oci', 'helm', or 'spectro'. If not provided, the registry type will be inferred from the registry name.",
+				Validators:  []validator.String{stringvalidator.OneOf("", "oci", "helm", "spectro")},
 			},
-			"sync_status": {
-				Type:        schema.TypeString,
+			"sync_status": schema.StringAttribute{
 				Computed:    true,
 				Description: "The synchronization status of the registry. Possible values: 'Completed', 'InProgress', 'Failed', 'Error', etc. Available for Helm registries only.",
 			},
@@ -41,56 +60,60 @@ func dataSourceRegistry() *schema.Resource {
 	}
 }
 
-func dataSourceRegistryRead(_ context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	c := getV1ClientWithResourceContext(m, "")
-	var diags diag.Diagnostics
+func (d *registryDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
+	d.configure(req, resp)
+}
 
-	name, ok := d.GetOk("name")
-	if !ok {
-		return diags
+func (d *registryDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	var cfg registryDataSourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() || !d.providerConfigured(&resp.Diagnostics) {
+		return
 	}
 
-	registryType := d.Get("type").(string)
+	name := cfg.Name.ValueString()
+	if name == "" {
+		noResult(ctx, resp)
+		return
+	}
 
+	c := d.client("")
 	var uid, registryName string
-	var err error
+	syncStatus := types.StringNull()
 
-	switch registryType {
+	switch cfg.Type.ValueString() {
 	case "oci":
-		registry, e := c.GetOciRegistryByName(name.(string))
-		if e != nil {
-			return diag.FromErr(e)
+		registry, err := c.GetOciRegistryByName(name)
+		if err != nil {
+			// Unlike the default case, a registry that is not found is an error here.
+			addAPIError(&resp.Diagnostics, err)
+			return
 		}
-		uid = registry.Metadata.UID
-		registryName = registry.Metadata.Name
+		uid, registryName = registry.Metadata.UID, registry.Metadata.Name
 	case "helm":
-		registry, e := c.GetHelmRegistryByName(name.(string))
-		if e != nil {
-			return diag.FromErr(e)
+		registry, err := c.GetHelmRegistryByName(name)
+		if err != nil {
+			addAPIError(&resp.Diagnostics, err)
+			return
 		}
-		uid = registry.Metadata.UID
-		registryName = registry.Metadata.Name
-
-		// Fetch sync status for Helm registries
-		syncStatus, syncErr := c.GetHelmRegistrySyncStatus(uid)
-		if syncErr == nil && syncStatus != nil {
-			if err = d.Set("sync_status", syncStatus.Status); err != nil {
-				return diag.FromErr(err)
-			}
+		uid, registryName = registry.Metadata.UID, registry.Metadata.Name
+		// The sync status is optional: a failure to read it leaves it null.
+		if status, statusErr := c.GetHelmRegistrySyncStatus(uid); statusErr == nil && status != nil {
+			syncStatus = types.StringValue(status.Status)
 		}
 	default: // "" or "spectro"
-		registry, e := c.GetPackRegistryCommonByName(name.(string))
-		if e != nil {
-			return handleReadError(d, e, diags)
+		registry, err := c.GetPackRegistryCommonByName(name)
+		if err != nil {
+			readFailed(ctx, resp, err)
+			return
 		}
-		uid = registry.UID
-		registryName = registry.Name
+		uid, registryName = registry.UID, registry.Name
 	}
 
-	d.SetId(uid)
-	if err = d.Set("name", registryName); err != nil {
-		return diag.FromErr(err)
-	}
-
-	return diags
+	resp.Diagnostics.Append(resp.State.Set(ctx, &registryDataSourceModel{
+		ID:         types.StringValue(uid),
+		Name:       types.StringValue(registryName),
+		Type:       nullIfEmpty(cfg.Type),
+		SyncStatus: syncStatus,
+	})...)
 }
