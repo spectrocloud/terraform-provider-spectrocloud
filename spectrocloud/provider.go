@@ -2,16 +2,13 @@ package spectrocloud
 
 import (
 	"context"
-	"crypto/tls"
-	"net/http"
+	"errors"
 	"os"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
-
-	"github.com/spectrocloud/palette-sdk-go/client"
 )
 
 // make a constant string describing which project will be specified.
@@ -305,93 +302,47 @@ func providerTimeouts(d *schema.ResourceData) (request, responseIdle time.Durati
 	return request, responseIdle
 }
 
-func providerConfigure(ctx context.Context, d *schema.ResourceData, version string) (interface{}, diag.Diagnostics) {
-	var diags diag.Diagnostics
-
+func providerConfigure(_ context.Context, d *schema.ResourceData, version string) (interface{}, diag.Diagnostics) {
 	configureFeatureFlags(d)
 
-	host := d.Get("host").(string)
-	projectName := d.Get("project_name").(string)
-
-	insecure := d.Get("ignore_insecure_tls_error").(bool)
-
-	if insecure {
-		// #nosec G402
-		http.DefaultTransport.(*http.Transport).TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	settings := providerSettings{
+		Host:        d.Get("host").(string),
+		ProjectName: d.Get("project_name").(string),
+		Insecure:    d.Get("ignore_insecure_tls_error").(bool),
 	}
-
-	apiKey := ""
-	if d.Get("api_key") != nil {
-		apiKey = d.Get("api_key").(string)
+	if v, ok := d.Get("api_key").(string); ok {
+		settings.APIKey = v
 	}
-	if apiKey == "" {
-		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Error,
-			Summary:  "Unable to create Spectro Cloud client",
-			Detail:   "Unable to authenticate user for authenticated Spectro Cloud client",
-		})
-		return nil, diags
+	settings.RetryAttempts = 10
+	if v, ok := d.Get("retry_attempts").(int); ok {
+		settings.RetryAttempts = v
 	}
-
-	retryAttempts := 10
-	if d.Get("retry_attempts") != nil {
-		retryAttempts = d.Get("retry_attempts").(int)
+	if v, ok := d.Get("trace").(bool); ok {
+		settings.Trace = v
 	}
-
-	transportDebug := false
-	if d.Get("trace") != nil {
-		transportDebug = d.Get("trace").(bool)
-	}
-
-	clientOpts := []func(*client.V1Client){
-		client.WithPaletteURI(host),
-		client.WithAPIKey(apiKey),
-		client.WithInsecureSkipVerify(insecure),
-		client.WithRetries(retryAttempts),
-		client.WithClientHeader(resolveClientHeader(version)),
-	}
-	requestTimeout, responseIdleTimeout := providerTimeouts(d)
-	clientOpts = append(clientOpts,
-		client.WithRequestTimeout(requestTimeout),
-		client.WithResponseIdleTimeout(responseIdleTimeout),
-	)
-	if transportDebug {
-		clientOpts = append(clientOpts, client.WithTransportDebug())
-	}
-
-	// Build the tenant-scoped client first and resolve the project UID off
-	// it; the project-scoped client (if any) is a second, independent
-	// client built from the same options, never derived by mutating the
-	// tenant one. Both are fully scoped here, once, before any resource
-	// CRUD runs - see ProviderMeta and getV1ClientWithResourceContext.
-	tenantClient := client.New(clientOpts...)
-
-	uid, err := tenantClient.GetProjectUID(projectName)
-	if err != nil {
-		return nil, diag.FromErr(err)
-	}
-
-	projectClient := tenantClient
-	if uid != "" {
-		projectClient = client.New(clientOpts...)
-		client.WithScopeProject(uid)(projectClient)
-	}
-
+	settings.RequestTimeout, settings.ResponseIdleTimeout = providerTimeouts(d)
 	if v, ok := d.GetOk("feature_preview"); ok {
-		fp := v.(map[string]interface{})
-		for key, val := range fp {
+		settings.FeaturePreview = map[string]bool{}
+		for key, val := range v.(map[string]interface{}) {
 			switch b := val.(type) {
 			case bool:
-				ProviderFeaturePreview[key] = b
+				settings.FeaturePreview[key] = b
 			case string:
-				ProviderFeaturePreview[key] = b == "true"
+				settings.FeaturePreview[key] = b == "true"
 			}
 		}
 	}
 
-	return &ProviderMeta{
-		Project:    projectClient,
-		Tenant:     tenantClient,
-		ProjectUID: uid,
-	}, diags
+	pm, err := newProviderMeta(settings, version)
+	if err != nil {
+		if errors.Is(err, errMissingAPIKey) {
+			return nil, diag.Diagnostics{{
+				Severity: diag.Error,
+				Summary:  "Unable to create Spectro Cloud client",
+				Detail:   "Unable to authenticate user for authenticated Spectro Cloud client",
+			}}
+		}
+		return nil, diag.FromErr(err)
+	}
+	return pm, nil
 }
