@@ -8,6 +8,9 @@ resource "spectrocloud_platform_setting" "platform_settings" {
   non_fips_features              = true
   non_fips_cluster_import        = true
   pause_agent_upgrades           = "lock"
+  # Optional: change this to the current time to re-apply the pause to all clusters in the tenant,
+  # including clusters and projects that opted out.
+  # pause_agent_upgrades_reapply_trigger = "2026-12-01T10:30:00Z"
   login_banner {
     title   = "test"
     message = "test"
