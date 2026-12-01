@@ -10,7 +10,6 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
 	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
-	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
 	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
 	"github.com/hashicorp/terraform-plugin-framework/diag"
@@ -45,16 +44,6 @@ var (
 	_ datasource.DataSource              = &packDataSource{}
 	_ datasource.DataSourceWithConfigure = &packDataSource{}
 )
-
-// advanceFiltersType is the type of one `advance_filters` block.
-var advanceFiltersType = types.ObjectType{AttrTypes: map[string]attr.Type{
-	"pack_type":   types.SetType{ElemType: types.StringType},
-	"addon_type":  types.SetType{ElemType: types.StringType},
-	"pack_layer":  types.SetType{ElemType: types.StringType},
-	"environment": types.SetType{ElemType: types.StringType},
-	"is_fips":     types.BoolType,
-	"pack_source": types.SetType{ElemType: types.StringType},
-}}
 
 // NewPackDataSource returns the spectrocloud_pack data source.
 func NewPackDataSource() datasource.DataSource {
