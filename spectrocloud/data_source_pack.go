@@ -7,12 +7,19 @@ import (
 	"strings"
 
 	"github.com/Masterminds/semver/v3"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
+	"github.com/hashicorp/terraform-plugin-framework-validators/listvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/setvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
 	"github.com/spectrocloud/palette-sdk-go/client"
-	"github.com/spectrocloud/terraform-provider-spectrocloud/types"
+	pkgtypes "github.com/spectrocloud/terraform-provider-spectrocloud/types"
 )
 
 var AllowedPackLayers = []string{
@@ -34,376 +41,411 @@ var AllowedEnvs = []string{
 
 var AllowedPackType = []string{string(models.V1PackTypeSpectro), string(models.V1PackTypeHelm), string(models.V1PackTypeManifest), string(models.V1PackTypeOci)}
 
-func dataSourcePack() *schema.Resource {
-	return &schema.Resource{
-		ReadContext: dataSourcePackRead,
-		Description: "This data resource provides the ability to search for a pack in the Palette registries. It supports more advanced search criteria than the `pack_simple` data source.",
+var (
+	_ datasource.DataSource              = &packDataSource{}
+	_ datasource.DataSourceWithConfigure = &packDataSource{}
+)
 
-		Schema: map[string]*schema.Schema{
-			"filters": {
-				Type:          schema.TypeString,
-				Optional:      true,
-				Description:   "Filters to apply when searching for a pack. This is a string of the form 'key1=value1' with 'AND', 'OR` operators. Refer to the Palette API [pack search API endpoint documentation](https://docs.spectrocloud.com/api/v1/v-1-packs-search/) for filter examples. The filter attribute will be deprecated soon; use `advance_filter` instead.",
-				ConflictsWith: []string{"id", "cloud", "name", "version", "registry_uid"},
+// advanceFiltersType is the type of one `advance_filters` block.
+var advanceFiltersType = types.ObjectType{AttrTypes: map[string]attr.Type{
+	"pack_type":   types.SetType{ElemType: types.StringType},
+	"addon_type":  types.SetType{ElemType: types.StringType},
+	"pack_layer":  types.SetType{ElemType: types.StringType},
+	"environment": types.SetType{ElemType: types.StringType},
+	"is_fips":     types.BoolType,
+	"pack_source": types.SetType{ElemType: types.StringType},
+}}
+
+// NewPackDataSource returns the spectrocloud_pack data source.
+func NewPackDataSource() datasource.DataSource {
+	return &packDataSource{}
+}
+
+type packDataSource struct {
+	frameworkDataSource
+}
+
+type packDataSourceModel struct {
+	Filters        types.String `tfsdk:"filters"`
+	AdvanceFilters types.List   `tfsdk:"advance_filters"`
+	ID             types.String `tfsdk:"id"`
+	Name           types.String `tfsdk:"name"`
+	Cloud          types.Set    `tfsdk:"cloud"`
+	Version        types.String `tfsdk:"version"`
+	RegistryUID    types.String `tfsdk:"registry_uid"`
+	Type           types.String `tfsdk:"type"`
+	Values         types.String `tfsdk:"values"`
+}
+
+func (d *packDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_pack"
+}
+
+func (d *packDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	stringSetOf := func(allowed []string) []validator.Set {
+		return []validator.Set{setvalidator.ValueStringsAre(stringvalidator.OneOf(allowed...))}
+	}
+	resp.Schema = schema.Schema{
+		Description: "This data resource provides the ability to search for a pack in the Palette registries. It supports more advanced search criteria than the `pack_simple` data source.",
+		Attributes: map[string]schema.Attribute{
+			"filters": schema.StringAttribute{
+				Optional:    true,
+				Description: "Filters to apply when searching for a pack. This is a string of the form 'key1=value1' with 'AND', 'OR` operators. Refer to the Palette API [pack search API endpoint documentation](https://docs.spectrocloud.com/api/v1/v-1-packs-search/) for filter examples. The filter attribute will be deprecated soon; use `advance_filter` instead.",
+				Validators: []validator.String{stringvalidator.ConflictsWith(
+					path.MatchRoot("id"), path.MatchRoot("cloud"), path.MatchRoot("name"), path.MatchRoot("version"), path.MatchRoot("registry_uid"))},
 			},
-			"advance_filters": {
-				Type:          schema.TypeList,
-				Optional:      true,
-				MaxItems:      1,
-				Description:   "A set of advanced filters to refine the selection of packs. These filters allow users to specify criteria such as pack type, add-on type, pack layer, and environment.",
-				ConflictsWith: []string{"id", "cloud", "filters"},
-				Elem: &schema.Resource{
-					Schema: map[string]*schema.Schema{
-						"pack_type": {
-							Type:        schema.TypeSet,
-							Optional:    true,
-							Description: "Specify the type of pack. Allowed values are `helm`, `spectro`, `oci`, and `manifest`. If not specified, all options will be set by default.",
-							Elem: &schema.Schema{
-								Type:         schema.TypeString,
-								ValidateFunc: validation.StringInSlice(AllowedPackType, false),
-							},
-						},
-						"addon_type": {
-							Type:        schema.TypeSet,
-							Optional:    true,
-							Description: "Set of add-on type strings to filter by. Allowed values are `load balancer`, `ingress`, `logging`, `monitoring`, `security`, `authentication`, `servicemesh`, `system app`, `app services`, `registry`, and `integration`. If not specified, all options are included. For `storage` and `network`, set `pack_layer` to `csi` or `cni` respectively.",
-							Elem: &schema.Schema{
-								Type:         schema.TypeString,
-								ValidateFunc: validation.StringInSlice(AllowedAddonType, false),
-							},
-						},
-						"pack_layer": {
-							Type:        schema.TypeSet,
-							Optional:    true,
-							Description: "Indicates the pack layer, such as `kernel`, `os`, `k8s`, `cni`, `csi`, or `addon`. If not specified, all options will be set by default.",
-							Elem: &schema.Schema{
-								Type:         schema.TypeString,
-								ValidateFunc: validation.StringInSlice(AllowedPackLayers, false),
-							},
-						},
-						"environment": {
-							Type:        schema.TypeSet,
-							Optional:    true,
-							Description: "Defines the environment where the pack will be deployed. Options include `all`, `aws`, `eks`, `azure`, `aks`, `gcp`, `gke`, `vsphere`, `maas` and `edge-native`. If not specified, all options will be set by default.",
-							Elem: &schema.Schema{
-								Type:         schema.TypeString,
-								ValidateFunc: validation.StringInSlice(AllowedEnvs, false),
-							},
-						},
-						"is_fips": {
-							Type:        schema.TypeBool,
-							Optional:    true,
-							Default:     false,
-							Description: "Indicates whether the pack is FIPS-compliant. If `true`, only FIPS-compliant components will be used.",
-						},
-						"pack_source": {
-							Type:        schema.TypeSet,
-							Optional:    true,
-							Description: "Specify the source of the pack. Allowed values are `spectrocloud` and `community`. If not specified, all options will be set by default.",
-							Elem: &schema.Schema{
-								Type:         schema.TypeString,
-								ValidateFunc: validation.StringInSlice([]string{"spectrocloud", "community"}, false),
-							},
-						},
-					},
-				},
+			"id": schema.StringAttribute{
+				Computed:    true,
+				Optional:    true,
+				Description: "The UID of the pack returned.",
+				Validators: []validator.String{stringvalidator.ConflictsWith(
+					path.MatchRoot("filters"), path.MatchRoot("cloud"), path.MatchRoot("name"), path.MatchRoot("version"), path.MatchRoot("registry_uid"))},
 			},
-			"id": {
-				Type:          schema.TypeString,
-				Computed:      true,
-				Optional:      true,
-				Description:   "The UID of the pack returned.",
-				ConflictsWith: []string{"filters", "cloud", "name", "version", "registry_uid"},
-			},
-			"name": {
-				Type:        schema.TypeString,
+			"name": schema.StringAttribute{
 				Description: "The name of the pack to search for.",
 				Computed:    true,
 				Optional:    true,
 			},
-			"cloud": {
-				Type:        schema.TypeSet,
+			"cloud": schema.SetAttribute{
 				Optional:    true,
 				Computed:    true,
+				ElementType: types.StringType,
 				Description: "Set of cloud type strings used to filter results. If not provided, all cloud types are returned.",
-				Set:         schema.HashString,
-				Elem: &schema.Schema{
-					Type: schema.TypeString,
-				},
 			},
-			"version": {
-				Type:        schema.TypeString,
+			"version": schema.StringAttribute{
 				Description: "Specify the version of the pack to search for. If not set, the latest available version from the specified registry will be used.",
 				Computed:    true,
 				Optional:    true,
 			},
-			"registry_uid": {
-				Type:        schema.TypeString,
+			"registry_uid": schema.StringAttribute{
 				Description: "The unique identifier (UID) of the registry where the pack is located. Specify `registry_uid` to search within a specific registry.",
 				Computed:    true,
 				Optional:    true,
 			},
-			"type": {
-				Type:        schema.TypeString,
+			"type": schema.StringAttribute{
 				Description: "The type of pack to search for. Supported values are `helm`, `manifest`, `container`, `operator-instance`.",
 				Computed:    true,
 				Optional:    true,
 			},
-			"values": {
-				Type:        schema.TypeString,
+			"values": schema.StringAttribute{
 				Description: "The YAML values of the pack returned as string.",
 				Computed:    true,
+			},
+		},
+		Blocks: map[string]schema.Block{
+			"advance_filters": schema.ListNestedBlock{
+				Description: "A set of advanced filters to refine the selection of packs. These filters allow users to specify criteria such as pack type, add-on type, pack layer, and environment.",
+				Validators: []validator.List{
+					listvalidator.SizeAtMost(1),
+					listvalidator.ConflictsWith(path.MatchRoot("id"), path.MatchRoot("cloud"), path.MatchRoot("filters")),
+				},
+				NestedObject: schema.NestedBlockObject{
+					Attributes: map[string]schema.Attribute{
+						"pack_type": schema.SetAttribute{
+							Optional:    true,
+							ElementType: types.StringType,
+							Description: "Specify the type of pack. Allowed values are `helm`, `spectro`, `oci`, and `manifest`. If not specified, all options will be set by default.",
+							Validators:  stringSetOf(AllowedPackType),
+						},
+						"addon_type": schema.SetAttribute{
+							Optional:    true,
+							ElementType: types.StringType,
+							Description: "Set of add-on type strings to filter by. Allowed values are `load balancer`, `ingress`, `logging`, `monitoring`, `security`, `authentication`, `servicemesh`, `system app`, `app services`, `registry`, and `integration`. If not specified, all options are included. For `storage` and `network`, set `pack_layer` to `csi` or `cni` respectively.",
+							Validators:  stringSetOf(AllowedAddonType),
+						},
+						"pack_layer": schema.SetAttribute{
+							Optional:    true,
+							ElementType: types.StringType,
+							Description: "Indicates the pack layer, such as `kernel`, `os`, `k8s`, `cni`, `csi`, or `addon`. If not specified, all options will be set by default.",
+							Validators:  stringSetOf(AllowedPackLayers),
+						},
+						"environment": schema.SetAttribute{
+							Optional:    true,
+							ElementType: types.StringType,
+							Description: "Defines the environment where the pack will be deployed. Options include `all`, `aws`, `eks`, `azure`, `aks`, `gcp`, `gke`, `vsphere`, `maas` and `edge-native`. If not specified, all options will be set by default.",
+							Validators:  stringSetOf(AllowedEnvs),
+						},
+						"is_fips": schema.BoolAttribute{
+							Optional:    true,
+							Description: "Indicates whether the pack is FIPS-compliant. If `true`, only FIPS-compliant components will be used.",
+						},
+						"pack_source": schema.SetAttribute{
+							Optional:    true,
+							ElementType: types.StringType,
+							Description: "Specify the source of the pack. Allowed values are `spectrocloud` and `community`. If not specified, all options will be set by default.",
+							Validators:  stringSetOf([]string{"spectrocloud", "community"}),
+						},
+					},
+				},
 			},
 		},
 	}
 }
 
-func dataSourcePackRead(_ context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	c := getV1ClientWithResourceContext(m, "")
-	var packName = ""
-	var err error
-	var advancePacksResult []*models.V1PackMetadata
-	var packs []*models.V1PackSummary
-	// Warning or errors can be collected in a slice type
+func (d *packDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
+	d.configure(req, resp)
+}
+
+// packFilters are the criteria of an `advance_filters` block.
+type packFilters struct {
+	packTypes, addonTypes, packLayers, environments, packSources []string
+	isFips                                                       bool
+}
+
+// readAdvanceFilters extracts the first `advance_filters` block, if there is one.
+func readAdvanceFilters(ctx context.Context, blocks types.List) (*packFilters, diag.Diagnostics) {
 	var diags diag.Diagnostics
-	var advanceFilterSpec *models.V1PackFilterSpec
-	if v, ok := d.GetOk("type"); ok {
-		if v.(string) == "manifest" {
-			return diags
+	if blocks.IsNull() || len(blocks.Elements()) == 0 {
+		return nil, diags
+	}
+	attrs := blocks.Elements()[0].(types.Object).Attributes()
+	setStrings := func(name string) []string {
+		set, ok := attrs[name].(types.Set)
+		if !ok || set.IsNull() {
+			return nil
 		}
-		if v.(string) == "helm" {
-			if regUID, ok := d.GetOk("registry_uid"); ok {
-				registry, err := c.GetHelmRegistry(regUID.(string))
-				if err != nil {
-					return handleReadError(d, err, diags)
-				}
-				if registry.Spec.IsPrivate {
-					return diags
-				}
-			}
-		}
-		if v.(string) == "oci" {
-			if _, ok := d.GetOk("registry_uid"); ok {
-				// we don't have provision to get all helm chart/packs from oci basic type registry, hence skipping validation
-				// we will move registry validation in profile creation (TBU)
-				return diags
-			}
+		var values []string
+		diags.Append(set.ElementsAs(ctx, &values, false)...)
+		sort.Strings(values)
+		return values
+	}
+	f := &packFilters{
+		packTypes:    setStrings("pack_type"),
+		addonTypes:   setStrings("addon_type"),
+		packLayers:   setStrings("pack_layer"),
+		environments: setStrings("environment"),
+		packSources:  setStrings("pack_source"),
+	}
+	if b, ok := attrs["is_fips"].(types.Bool); ok {
+		f.isFips = b.ValueBool()
+	}
+	return f, diags
+}
+
+// spec builds the search criteria for a pack.
+func (f *packFilters) spec(packName, registryUID string) *models.V1PackFilterSpec {
+	var registryList []string
+	if registryUID != "" {
+		registryList = []string{registryUID}
+	}
+	var packTypes []*models.V1PackType
+	for _, v := range f.packTypes {
+		packType := models.V1PackType(v)
+		packTypes = append(packTypes, &packType)
+	}
+	var layers []models.V1PackLayer
+	addonLayer := false
+	for _, v := range f.packLayers {
+		layers = append(layers, models.V1PackLayer(v))
+		if v == "addon" {
+			addonLayer = true
 		}
 	}
+	addonTypes := append([]string{}, f.addonTypes...)
+	if len(addonTypes) == 0 && addonLayer {
+		addonTypes = AllowedAddonType
+	}
+	return &models.V1PackFilterSpec{
+		Name:        &models.V1FilterString{Eq: StringPtr(packName)},
+		Type:        packTypes,
+		Layer:       layers,
+		Environment: append([]string{}, f.environments...),
+		AddOnType:   addonTypes,
+		RegistryUID: registryList,
+		IsFips:      f.isFips,
+		Source:      append([]string{}, f.packSources...),
+	}
+}
 
-	filters := make([]string, 0)
-	registryUID := ""
-	if v, ok := d.GetOk("filters"); ok {
-		filters = append(filters, v.(string))
-	} else if v, ok := d.GetOk("id"); ok {
-		filters = append(filters, fmt.Sprintf("metadata.uid=%s", v.(string)))
-	} else if v, ok := d.GetOk("advance_filters"); ok {
-		if v, ok := d.GetOk("name"); ok {
-			packName = v.(string)
-		}
-		if v, ok := d.GetOk("registry_uid"); ok {
-			registryUID = v.(string)
-		}
-		advanceFilter := v.([]interface{})[0].(map[string]interface{})
-		var registryList []string
+func (d *packDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	var cfg packDataSourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() || !d.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+	c := d.client("")
+
+	// Some pack types have no registry to look in: nothing is returned for them.
+	registryUID := cfg.RegistryUID.ValueString()
+	switch cfg.Type.ValueString() {
+	case "manifest":
+		noResult(ctx, resp)
+		return
+	case "helm":
 		if registryUID != "" {
-			registryList = []string{registryUID}
-		}
-		packTypeValues := convertToV1PackType(advanceFilter["pack_type"].(*schema.Set)) // returns []models.V1PackType
-		var packTypePtr []*models.V1PackType
-		for i := range packTypeValues {
-			packTypePtr = append(packTypePtr, &packTypeValues[i])
-		}
-		advanceFilterSpec = &models.V1PackFilterSpec{
-			Name: &models.V1FilterString{
-				Eq: StringPtr(packName),
-			},
-			Type:        packTypePtr,
-			Layer:       convertToV1PackLayer(advanceFilter["pack_layer"].(*schema.Set)),
-			Environment: convertToStringSlice(advanceFilter["environment"].(*schema.Set).List()),
-			AddOnType:   convertToAddOnType(advanceFilter["addon_type"].(*schema.Set).List(), advanceFilter["pack_layer"].(*schema.Set)),
-			RegistryUID: registryList,
-			IsFips:      advanceFilter["is_fips"].(bool),
-			Source:      convertToStringSlice(advanceFilter["pack_source"].(*schema.Set).List()),
-		}
-	} else {
-		if v, ok := d.GetOk("name"); ok {
-			/*
-				Cluster profile now supports packs duplication, but pack name has to be unique and will be double dashed
-				and first part would be any random name to make overall pack name unique and 2nd part is actual pack name.
-				Thus, splitting pack name with '--' to get the correct pack name to find pack uuid
-			*/
-
-			if strings.Contains(v.(string), "--") {
-				v = strings.Split(v.(string), "--")[1]
+			registry, err := c.GetHelmRegistry(registryUID)
+			if err != nil {
+				readFailed(ctx, resp, err)
+				return
 			}
-			packName = v.(string)
-			filters = append(filters, fmt.Sprintf("spec.name=%s", v.(string)))
-		}
-		if v, ok := d.GetOk("registry_uid"); ok {
-			registryUID = v.(string)
-		}
-		if v, ok := d.GetOk("version"); ok {
-			filters = append(filters, fmt.Sprintf("spec.version=%s", v.(string)))
-		} else {
-			latestVersion := setLatestPackVersionToFilters(packName, registryUID, c)
-			if latestVersion != "" {
-				filters = append(filters, fmt.Sprintf("spec.version=%s", latestVersion))
+			if registry.Spec.IsPrivate {
+				noResult(ctx, resp)
+				return
 			}
 		}
-		if v, ok := d.GetOk("cloud"); ok {
-			clouds := expandStringList(v.(*schema.Set).List())
-			if !stringContains(clouds, "all") {
-				clouds = append(clouds, "all")
-			}
-			filters = append(filters, fmt.Sprintf("spec.cloudTypes_in_%s", strings.Join(clouds, ",")))
+	case "oci":
+		// There is no way to list the charts of an OCI basic registry, so the registry
+		// is not validated here; that is left to profile creation.
+		if registryUID != "" {
+			noResult(ctx, resp)
+			return
 		}
 	}
 
-	if _, ok := d.GetOk("advance_filters"); ok {
-		advancePacksResult, err = c.SearchPacks(advanceFilterSpec, nil)
+	packName := ""
+	filters := make([]string, 0)
+	advance, diags := readAdvanceFilters(ctx, cfg.AdvanceFilters)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	var advanceFilterSpec *models.V1PackFilterSpec
+
+	switch {
+	case cfg.Filters.ValueString() != "":
+		filters = append(filters, cfg.Filters.ValueString())
+	case cfg.ID.ValueString() != "":
+		filters = append(filters, fmt.Sprintf("metadata.uid=%s", cfg.ID.ValueString()))
+	case advance != nil:
+		packName = cfg.Name.ValueString()
+		advanceFilterSpec = advance.spec(packName, registryUID)
+	default:
+		if name := cfg.Name.ValueString(); name != "" {
+			// Cluster profiles allow duplicate packs; their names have the form
+			// "<random>--<pack name>", so the pack is looked up by the part after the "--".
+			if strings.Contains(name, "--") {
+				name = strings.Split(name, "--")[1]
+			}
+			packName = name
+			filters = append(filters, fmt.Sprintf("spec.name=%s", name))
+		}
+		if version := cfg.Version.ValueString(); version != "" {
+			filters = append(filters, fmt.Sprintf("spec.version=%s", version))
+		} else if latest := setLatestPackVersionToFilters(packName, registryUID, c); latest != "" {
+			filters = append(filters, fmt.Sprintf("spec.version=%s", latest))
+		}
+		if !cfg.Cloud.IsNull() {
+			var clouds []string
+			resp.Diagnostics.Append(cfg.Cloud.ElementsAs(ctx, &clouds, false)...)
+			sort.Strings(clouds)
+			if len(clouds) > 0 {
+				if !stringContains(clouds, "all") {
+					clouds = append(clouds, "all")
+				}
+				filters = append(filters, fmt.Sprintf("spec.cloudTypes_in_%s", strings.Join(clouds, ",")))
+			}
+		}
+	}
+
+	if advance != nil {
+		found, err := c.SearchPacks(advanceFilterSpec, nil)
 		if err != nil {
-			return diag.FromErr(err)
+			addAPIError(&resp.Diagnostics, err)
+			return
+		}
+		if len(found) == 0 {
+			resp.Diagnostics.AddError("no matching packs for advance_filters", "No packs matching criteria found")
+			return
+		}
+		if len(found) > 1 {
+			resp.Diagnostics.AddError("multiple packs returned for specified advance_filter",
+				fmt.Sprintf("Found %d matching packs. Restrict packs criteria to a single match.", len(found)))
+			return
+		}
+		switch registries := len(found[0].Spec.Registries); {
+		case registries == 0:
+			resp.Diagnostics.AddError("no matching packs for advance_filters", "No packs matching criteria found")
+			return
+		case registries > 1:
+			resp.Diagnostics.AddError("packs available in multiple registries for given advance_filter",
+				fmt.Sprintf("Packs found in %d registries. Restrict packs criteria to a single match.", registries))
+			return
 		}
 
-		resultCount := len(advancePacksResult)
-		if resultCount == 0 {
-			return diag.Diagnostics{{
-				Severity: diag.Error,
-				Summary:  "no matching packs for advance_filters",
-				Detail:   "No packs matching criteria found",
-			}}
-		}
-
-		if resultCount > 1 {
-			return diag.Diagnostics{{
-				Severity: diag.Error,
-				Summary:  "multiple packs returned for specified advance_filter",
-				Detail:   fmt.Sprintf("Found %d matching packs. Restrict packs criteria to a single match.", resultCount),
-			}}
-		}
-
-		registries := advancePacksResult[0].Spec.Registries
-		registryCount := len(registries)
-
-		if registryCount == 0 {
-			return diag.Diagnostics{{
-				Severity: diag.Error,
-				Summary:  "no matching packs for advance_filters",
-				Detail:   "No packs matching criteria found",
-			}}
-		}
-
-		if registryCount > 1 {
-			return diag.Diagnostics{{
-				Severity: diag.Error,
-				Summary:  "packs available in multiple registries for given advance_filter",
-				Detail:   fmt.Sprintf("Packs found in %d registries. Restrict packs criteria to a single match.", registryCount),
-			}}
-		}
-
-		// Exactly one registry
-		//if ver, ok := d.GetOk("version"); ok {
-		supportedVersionList, err := c.GetPacksByNameAndRegistry(packName, registryUID)
+		supported, err := c.GetPacksByNameAndRegistry(packName, registryUID)
 		if err != nil {
-			return diag.FromErr(err)
+			addAPIError(&resp.Diagnostics, err)
+			return
 		}
-		if ver, ok := d.GetOk("version"); ok {
-			for _, v := range supportedVersionList.Tags {
-				if ver == v.Version {
-					filters = []string{fmt.Sprintf("metadata.uid=%s", v.PackUID)}
+		if version := cfg.Version.ValueString(); version != "" {
+			for _, tag := range supported.Tags {
+				if tag.Version == version {
+					filters = []string{fmt.Sprintf("metadata.uid=%s", tag.PackUID)}
 					break
 				}
 			}
 			if len(filters) == 0 {
-				return diag.Diagnostics{{
-					Severity: diag.Error,
-					Summary:  "no matching packs for advance_filters",
-					Detail:   "No packs matching criteria found",
-				}}
+				resp.Diagnostics.AddError("no matching packs for advance_filters", "No packs matching criteria found")
+				return
 			}
-		} else {
-			if supportedVersionList != nil {
-				latest, _ := GetLatestPackTag(supportedVersionList.Tags)
-				if latest != nil {
-					filters = []string{fmt.Sprintf("metadata.uid=%s", latest.PackUID)}
-				} else {
-					filters = []string{fmt.Sprintf("metadata.uid=%s", supportedVersionList.Tags[len(supportedVersionList.Tags)-1].PackUID)}
-				}
+		} else if supported != nil {
+			if latest, _ := GetLatestPackTag(supported.Tags); latest != nil {
+				filters = []string{fmt.Sprintf("metadata.uid=%s", latest.PackUID)}
+			} else {
+				filters = []string{fmt.Sprintf("metadata.uid=%s", supported.Tags[len(supported.Tags)-1].PackUID)}
 			}
 		}
 	}
 
-	packs, err = c.GetPacks(filters, registryUID)
+	packs, err := c.GetPacks(filters, registryUID)
 	if err != nil {
-		return diag.FromErr(err)
+		addAPIError(&resp.Diagnostics, err)
+		return
 	}
 
-	packName = "unknown"
-	if v, ok := d.GetOk("name"); ok {
-		packName = v.(string)
+	name := "unknown"
+	if v := cfg.Name.ValueString(); v != "" {
+		name = v
 	}
-
-	if len(packs) == 0 {
-		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Error,
-			Summary:  fmt.Sprintf("%s: no matching packs", packName),
-			Detail:   "No packs matching criteria found",
-		})
-		return diags
-	} else if len(packs) > 1 {
-		packs_map := make(map[string]string, 0)
+	switch {
+	case len(packs) == 0:
+		resp.Diagnostics.AddError(fmt.Sprintf("%s: no matching packs", name), "No packs matching criteria found")
+		return
+	case len(packs) > 1:
+		byRegistry := make(map[string]string, len(packs))
 		for _, pack := range packs {
-			packs_map[pack.Spec.RegistryUID] = pack.Spec.Name
+			byRegistry[pack.Spec.RegistryUID] = pack.Spec.Name
 		}
-		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Error,
-			Summary:  fmt.Sprintf("%s: Multiple packs returned", packName),
-			Detail:   fmt.Sprintf("Found %d matching packs. Restrict packs criteria to a single match. %s", len(packs), packs_map),
-		})
-		return diags
+		resp.Diagnostics.AddError(fmt.Sprintf("%s: Multiple packs returned", name),
+			fmt.Sprintf("Found %d matching packs. Restrict packs criteria to a single match. %s", len(packs), byRegistry))
+		return
 	}
 
 	pack := packs[0]
-
-	clouds := make([]string, 0)
+	clouds := make([]string, 0, len(pack.Spec.CloudTypes))
 	for _, cloudType := range pack.Spec.CloudTypes {
 		clouds = append(clouds, string(cloudType))
 	}
-
-	d.SetId(pack.Metadata.UID)
-	err = d.Set("name", pack.Spec.Name)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	err = d.Set("cloud", clouds)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	err = d.Set("version", pack.Spec.Version)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	err = d.Set("registry_uid", pack.Spec.RegistryUID)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	err = d.Set("values", pack.Spec.Values)
-	if err != nil {
-		return diag.FromErr(err)
+	cloud, diags := stringSet(ctx, clouds)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
 	}
 
-	return diags
+	// Known difference from SDK v2: without an advance_filters block the state holds
+	// an empty list, where SDK v2 held null. The Framework turns a null block list into
+	// an empty one when it sends the state to Terraform.
+	resp.Diagnostics.Append(resp.State.Set(ctx, &packDataSourceModel{
+		Filters:        cfg.Filters,
+		AdvanceFilters: cfg.AdvanceFilters,
+		ID:             types.StringValue(pack.Metadata.UID),
+		Name:           types.StringValue(pack.Spec.Name),
+		Cloud:          cloud,
+		Version:        types.StringValue(pack.Spec.Version),
+		RegistryUID:    types.StringValue(pack.Spec.RegistryUID),
+		Type:           cfg.Type,
+		Values:         types.StringValue(pack.Spec.Values),
+	})...)
 }
 
 func setLatestPackVersionToFilters(packName string, registryUID string, c *client.V1Client) string {
 	var packLayers = []models.V1PackLayer{models.V1PackLayerKernel, models.V1PackLayerOs, models.V1PackLayerK8s, models.V1PackLayerCni, models.V1PackLayerCsi, models.V1PackLayerAddon}
 
 	var packTypes = []*models.V1PackType{
-		types.Ptr(models.V1PackTypeSpectro),
-		types.Ptr(models.V1PackTypeHelm),
-		types.Ptr(models.V1PackTypeManifest),
-		types.Ptr(models.V1PackTypeOci),
+		pkgtypes.Ptr(models.V1PackTypeSpectro),
+		pkgtypes.Ptr(models.V1PackTypeHelm),
+		pkgtypes.Ptr(models.V1PackTypeManifest),
+		pkgtypes.Ptr(models.V1PackTypeOci),
 	}
 
 	newFilter := &models.V1PackFilterSpec{
@@ -444,54 +486,6 @@ func getLatestVersion(versions []*models.V1RegistryPackMetadata) (string, error)
 	sort.Sort(semver.Collection(semverVersions))
 
 	return semverVersions[len(semverVersions)-1].Original(), nil
-}
-
-func convertToV1PackType(set *schema.Set) []models.V1PackType {
-	var result []models.V1PackType
-	for _, v := range set.List() {
-		if str, ok := v.(string); ok {
-			result = append(result, models.V1PackType(str))
-		}
-	}
-	return result
-}
-
-func convertToV1PackLayer(set *schema.Set) []models.V1PackLayer {
-	var result []models.V1PackLayer
-	for _, v := range set.List() {
-		if str, ok := v.(string); ok {
-			result = append(result, models.V1PackLayer(str))
-		}
-	}
-	return result
-}
-
-func convertToAddOnType(input []interface{}, packLayer *schema.Set) []string {
-	result := make([]string, len(input))
-	for i, v := range input {
-		if str, ok := v.(string); ok {
-			result[i] = str
-		}
-	}
-	if len(result) == 0 {
-		pl := convertToV1PackLayer(packLayer)
-		for _, v := range pl {
-			if v == "addon" {
-				result = AllowedAddonType
-			}
-		}
-	}
-	return result
-}
-
-func convertToStringSlice(input []interface{}) []string {
-	result := make([]string, len(input))
-	for i, v := range input {
-		if str, ok := v.(string); ok {
-			result[i] = str
-		}
-	}
-	return result
 }
 
 func GetLatestPackTag(tags []*models.V1PackTags) (*models.V1PackTags, error) {

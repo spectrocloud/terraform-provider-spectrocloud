@@ -210,59 +210,8 @@ func New(version string) func() *schema.Provider {
 				"spectrocloud_rate_config":        resourceRateConfig(),
 				"spectrocloud_hardened_images":    resourceHardenedImages(),
 			},
-			DataSourcesMap: map[string]*schema.Resource{
-				"spectrocloud_permission": dataSourcePermission(),
-
-				"spectrocloud_rate_config": dataSourceRateConfig(),
-
-				"spectrocloud_hardened_images": dataSourceHardenedImages(),
-
-				"spectrocloud_team": dataSourceTeam(),
-
-				"spectrocloud_user":    dataSourceUser(),
-				"spectrocloud_project": dataSourceProject(),
-
-				"spectrocloud_filter": dataSourceFilter(),
-
-				"spectrocloud_cluster_config_template": dataSourceClusterConfigTemplate(),
-				"spectrocloud_cluster_config_policy":   dataSourceClusterConfigPolicy(),
-
-				"spectrocloud_role": dataSourceRole(),
-
-				"spectrocloud_pack":        dataSourcePack(),
-				"spectrocloud_pack_simple": dataSourcePackSimple(),
-
-				"spectrocloud_cluster_profile": dataSourceClusterProfile(),
-
-				"spectrocloud_cloudaccount_aws": dataSourceCloudAccountAws(),
-
-				"spectrocloud_cloudaccount_azure":             dataSourceCloudAccountAzure(),
-				"spectrocloud_cloudaccount_gcp":               dataSourceCloudAccountGcp(),
-				"spectrocloud_cloudaccount_vsphere":           dataSourceCloudAccountVsphere(),
-				"spectrocloud_cloudaccount_apache_cloudstack": dataSourceCloudAccountApacheCloudStack(),
-				"spectrocloud_cloudaccount_maas":              dataSourceCloudAccountMaas(),
-				"spectrocloud_cloudaccount_custom":            dataSourceCloudAccountCustom(),
-
-				"spectrocloud_backup_storage_location": dataSourceBackupStorageLocation(),
-
-				"spectrocloud_registry_pack": dataSourceRegistryPack(),
-				"spectrocloud_registry_helm": dataSourceRegistryHelm(),
-				"spectrocloud_registry_oci":  dataSourceRegistryOci(),
-				"spectrocloud_registry":      dataSourceRegistry(), // registry datasource for all types.
-
-				"spectrocloud_appliance":                   dataSourceAppliance(),
-				"spectrocloud_appliances":                  dataSourceAppliances(),
-				"spectrocloud_cluster":                     dataSourceCluster(),
-				"spectrocloud_cluster_group":               dataSourceClusterGroup(),
-				"spectrocloud_application_profile":         dataSourceApplicationProfile(),
-				"spectrocloud_workspace":                   dataSourceWorkspace(),
-				"spectrocloud_private_cloud_gateway":       dataSourcePCG(),
-				"spectrocloud_ippool":                      dataSourcePrivateCloudGatewayIpPool(),
-				"spectrocloud_privatecloudgateway_dns_map": dataSourcePrivateCloudGatewayDNSMap(),
-				"spectrocloud_ssh_key":                     dataSourceSSHKey(),
-				"spectrocloud_registration_token":          dataSourceRegistrationToken(),
-				"spectrocloud_macros":                      dataSourceMacros(),
-			},
+			// Every data source is served by the Plugin Framework provider (NewFrameworkProvider).
+			DataSourcesMap:       map[string]*schema.Resource{},
 			ConfigureContextFunc: providerConfigureFunc(version),
 		}
 

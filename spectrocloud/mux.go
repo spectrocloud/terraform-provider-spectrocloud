@@ -16,7 +16,7 @@ import (
 // client configuration errors.
 func ProviderServers(version string, reportClientErrors bool) []func() tfprotov5.ProviderServer {
 	return []func() tfprotov5.ProviderServer{
-		providerserver.NewProtocol5(NewFrameworkProvider(version, reportClientErrors)),
+		withBlockLimits(providerserver.NewProtocol5(NewFrameworkProvider(version, reportClientErrors)), frameworkBlockLimits),
 		New(version)().GRPCProvider,
 	}
 }

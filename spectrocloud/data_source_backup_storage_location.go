@@ -2,73 +2,93 @@ package spectrocloud
 
 import (
 	"context"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
 )
 
-func dataSourceBackupStorageLocation() *schema.Resource {
-	return &schema.Resource{
-		ReadContext: dataSourceBackupStorageLocationRead,
-		Description: "Data source for looking up a backup storage location by ID or name.",
+var (
+	_ datasource.DataSource                     = &backupStorageLocationDataSource{}
+	_ datasource.DataSourceWithConfigure        = &backupStorageLocationDataSource{}
+	_ datasource.DataSourceWithConfigValidators = &backupStorageLocationDataSource{}
+)
 
-		Schema: map[string]*schema.Schema{
-			"id": {
-				Type:         schema.TypeString,
-				Optional:     true,
-				Computed:     true,
-				ExactlyOneOf: []string{"id", "name"},
-				Description:  "The unique ID of the backup storage location. This is an optional field, but if provided, it will be used to retrieve the specific backup storage location.",
+// NewBackupStorageLocationDataSource returns the spectrocloud_backup_storage_location data source.
+func NewBackupStorageLocationDataSource() datasource.DataSource {
+	return &backupStorageLocationDataSource{}
+}
+
+type backupStorageLocationDataSource struct {
+	frameworkDataSource
+}
+
+type backupStorageLocationDataSourceModel struct {
+	ID   types.String `tfsdk:"id"`
+	Name types.String `tfsdk:"name"`
+}
+
+func (d *backupStorageLocationDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_backup_storage_location"
+}
+
+func (d *backupStorageLocationDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		Description: "Data source for looking up a backup storage location by ID or name.",
+		Attributes: map[string]schema.Attribute{
+			"id": schema.StringAttribute{
+				Optional:    true,
+				Computed:    true,
+				Description: "The unique ID of the backup storage location. This is an optional field, but if provided, it will be used to retrieve the specific backup storage location.",
 			},
-			"name": {
-				Type:         schema.TypeString,
-				Optional:     true,
-				Computed:     true,
-				ExactlyOneOf: []string{"id", "name"},
-				Description:  "The name of the backup storage location. This is an optional field, but if provided, it will be used to retrieve the specific backup storage location.",
+			"name": schema.StringAttribute{
+				Optional:    true,
+				Computed:    true,
+				Description: "The name of the backup storage location. This is an optional field, but if provided, it will be used to retrieve the specific backup storage location.",
 			},
 		},
 	}
 }
 
-func dataSourceBackupStorageLocationRead(_ context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	c := getV1ClientWithResourceContext(m, "project")
+func (d *backupStorageLocationDataSource) ConfigValidators(context.Context) []datasource.ConfigValidator {
+	return cloudAccountConfigValidators() // exactly one of id and name
+}
 
-	// Warning or errors can be collected in a slice type
-	var diags diag.Diagnostics
+func (d *backupStorageLocationDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
+	d.configure(req, resp)
+}
 
-	//projectScope := true
-
-	bsls, err := c.ListBackupStorageLocation()
-	if err != nil {
-		return handleReadError(d, err, diags)
+func (d *backupStorageLocationDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	var cfg backupStorageLocationDataSourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() || !d.providerConfigured(&resp.Diagnostics) {
+		return
 	}
 
-	var bsl *models.V1UserAssetsLocation
-	for _, a := range bsls {
-		if v, ok := d.GetOk("id"); ok && v.(string) == a.Metadata.UID {
-			bsl = a
+	locations, err := d.client("project").ListBackupStorageLocation()
+	if err != nil {
+		readFailed(ctx, resp, err)
+		return
+	}
+
+	id, name := cfg.ID.ValueString(), cfg.Name.ValueString()
+	var location *models.V1UserAssetsLocation
+	for _, l := range locations {
+		if id != "" && id == l.Metadata.UID {
+			location = l
 			break
-		} else if v, ok := d.GetOk("name"); ok && v.(string) == a.Metadata.Name {
-			bsl = a
+		} else if name != "" && name == l.Metadata.Name {
+			location = l
 			break
 		}
 	}
-
-	if bsl == nil {
-		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Error,
-			Summary:  "Unable to find backup storage location",
-			Detail:   "Unable to find the specified backup storage location",
-		})
-		return diags
+	if location == nil {
+		resp.Diagnostics.AddError("Unable to find backup storage location", "Unable to find the specified backup storage location")
+		return
 	}
-
-	d.SetId(bsl.Metadata.UID)
-	err = d.Set("name", bsl.Metadata.Name)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	return diags
+	resp.Diagnostics.Append(resp.State.Set(ctx, &backupStorageLocationDataSourceModel{
+		ID:   types.StringValue(location.Metadata.UID),
+		Name: types.StringValue(location.Metadata.Name),
+	})...)
 }

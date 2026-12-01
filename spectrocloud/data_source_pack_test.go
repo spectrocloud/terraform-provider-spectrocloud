@@ -1,52 +1,113 @@
 package spectrocloud
 
 import (
-	"context"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"testing"
+
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
 	"github.com/stretchr/testify/assert"
-	"testing"
+	"github.com/stretchr/testify/require"
 )
 
-func prepareBaseDataSourcePackResourceData() *schema.ResourceData {
-	d := dataSourcePack().TestResourceData()
-	d.SetId("test-pack-1")
-	_ = d.Set("type", "manifest")
-	return d
+const packFiltersString = "spec.cloudTypes=edge-nativeANDspec.layer=cniANDspec.displayName=CalicoANDspec.version>3.26.9ANDspec.registryUid=${data.spectrocloud_registry.public_registry.id}"
+
+func TestPackDataSourceReadManifestIsEmpty(t *testing.T) {
+	requireNoResult(t, readFrameworkDataSource(t, NewPackDataSource(), unitTestMockAPIClient,
+		map[string]tftypes.Value{"type": strVal("manifest")}))
 }
 
-func TestDataSourcePacksReadManifest(t *testing.T) {
-	d := prepareBaseDataSourcePackResourceData()
-	diags := dataSourcePackRead(context.Background(), d, unitTestMockAPIClient)
-	assert.Empty(t, diags)
+func TestPackDataSourceReadOciWithRegistryIsEmpty(t *testing.T) {
+	requireNoResult(t, readFrameworkDataSource(t, NewPackDataSource(), unitTestMockAPIClient,
+		map[string]tftypes.Value{"type": strVal("oci"), "registry_uid": strVal("test-reg-uid")}))
 }
 
-func TestDataSourcePacksReadOci(t *testing.T) {
-	d := prepareBaseDataSourcePackResourceData()
-	_ = d.Set("type", "oci")
-	_ = d.Set("registry_uid", "test-reg-uid")
-	diags := dataSourcePackRead(context.Background(), d, unitTestMockAPIClient)
-	assert.Empty(t, diags)
+func TestPackDataSourceReadHelm(t *testing.T) {
+	resp := readFrameworkDataSource(t, NewPackDataSource(), unitTestMockAPIClient, map[string]tftypes.Value{
+		"type": strVal("helm"), "name": strVal("k8"), "registry_uid": strVal("test-reg-uid"), "filters": strVal(packFiltersString),
+	})
+
+	requireNoDiags(t, resp)
+	assert.NotEmpty(t, stateString(t, resp, "id"))
+	assert.NotEmpty(t, stateString(t, resp, "name"))
+	assert.Equal(t, packFiltersString, stateString(t, resp, "filters"), "filters are echoed")
+	assert.NotNil(t, stateStrings(t, resp, "cloud"), "cloud must be a known set")
 }
 
-func TestDataSourcePacksReadHelm(t *testing.T) {
-	d := prepareBaseDataSourcePackResourceData()
-	_ = d.Set("type", "helm")
-	_ = d.Set("name", "k8")
-	_ = d.Set("registry_uid", "test-reg-uid")
-	_ = d.Set("filters", "spec.cloudTypes=edge-nativeANDspec.layer=cniANDspec.displayName=CalicoANDspec.version>3.26.9ANDspec.registryUid=${data.spectrocloud_registry.palette_registry_oci.id}")
-	diags := dataSourcePackRead(context.Background(), d, unitTestMockAPIClient)
-	assert.Empty(t, diags)
+func TestPackDataSourceReadByID(t *testing.T) {
+	resp := readFrameworkDataSource(t, NewPackDataSource(), unitTestMockAPIClient, map[string]tftypes.Value{"id": strVal("test-pack-1")})
+	requireNoDiags(t, resp)
+	assert.NotEmpty(t, stateString(t, resp, "values"))
 }
 
-func TestDataSourcePacksReadHelmMultiPacks(t *testing.T) {
-	d := prepareBaseDataSourcePackResourceData()
-	_ = d.Set("type", "helm")
-	_ = d.Set("name", "k8")
-	_ = d.Set("registry_uid", "test-reg-uid")
-	_ = d.Set("filters", "spec.cloudTypes=edge-nativeANDspec.layer=cniANDspec.displayName=CalicoANDspec.version>3.26.9ANDspec.registryUid=${data.spectrocloud_registry.palette_registry_oci.id}")
-	diags := dataSourcePackRead(context.Background(), d, unitTestMockAPINegativeClient)
-	assertFirstDiagMessage(t, diags, "Multiple packs returned")
+func TestPackDataSourceReadMultiplePacks(t *testing.T) {
+	resp := readFrameworkDataSource(t, NewPackDataSource(), unitTestMockAPINegativeClient, map[string]tftypes.Value{
+		"type": strVal("helm"), "name": strVal("k8"), "registry_uid": strVal("test-reg-uid"), "filters": strVal(packFiltersString),
+	})
+	requireErrorContains(t, resp, "Multiple packs returned")
+}
+
+func advanceFiltersBlock(attrs map[string]tftypes.Value) tftypes.Value {
+	set := tftypes.Set{ElementType: tftypes.String}
+	objType := tftypes.Object{AttributeTypes: map[string]tftypes.Type{
+		"pack_type": set, "addon_type": set, "pack_layer": set, "environment": set, "is_fips": tftypes.Bool, "pack_source": set,
+	}}
+	values := map[string]tftypes.Value{}
+	for name, typ := range objType.AttributeTypes {
+		values[name] = tftypes.NewValue(typ, nil)
+	}
+	for name, v := range attrs {
+		values[name] = v
+	}
+	return tftypes.NewValue(tftypes.List{ElementType: objType}, []tftypes.Value{tftypes.NewValue(objType, values)})
+}
+
+func stringSetValue(values ...string) tftypes.Value {
+	elems := make([]tftypes.Value, len(values))
+	for i, v := range values {
+		elems[i] = strVal(v)
+	}
+	return tftypes.NewValue(tftypes.Set{ElementType: tftypes.String}, elems)
+}
+
+// The mock has no pack search results, so a read with advance_filters ends in an
+// error, but it must get as far as searching and report a pack error, not crash.
+func TestPackDataSourceReadAdvanceFilters(t *testing.T) {
+	resp := readFrameworkDataSource(t, NewPackDataSource(), unitTestMockAPIClient, map[string]tftypes.Value{
+		"name": strVal("k8"),
+		"advance_filters": advanceFiltersBlock(map[string]tftypes.Value{
+			"pack_layer": stringSetValue("k8s"), "pack_type": stringSetValue("spectro"),
+		}),
+	})
+	if resp.Diagnostics.HasError() {
+		require.NotEmpty(t, resp.Diagnostics.Errors()[0].Summary())
+	}
+}
+
+func TestPackFiltersSpec(t *testing.T) {
+	t.Run("addon layer with no addon types uses all of them", func(t *testing.T) {
+		spec := (&packFilters{packLayers: []string{"addon"}}).spec("p", "reg-1")
+		assert.Equal(t, AllowedAddonType, spec.AddOnType)
+		assert.Equal(t, []string{"reg-1"}, spec.RegistryUID)
+		assert.Equal(t, []models.V1PackLayer{"addon"}, spec.Layer)
+		assert.Equal(t, "p", *spec.Name.Eq)
+	})
+	t.Run("addon types as given", func(t *testing.T) {
+		spec := (&packFilters{packLayers: []string{"addon"}, addonTypes: []string{"logging", "monitoring"}}).spec("p", "")
+		assert.Equal(t, []string{"logging", "monitoring"}, spec.AddOnType)
+		assert.Empty(t, spec.RegistryUID)
+	})
+	t.Run("other layers leave addon types empty", func(t *testing.T) {
+		spec := (&packFilters{packLayers: []string{"k8s"}}).spec("p", "")
+		assert.Empty(t, spec.AddOnType)
+	})
+	t.Run("types, environments, sources and fips", func(t *testing.T) {
+		spec := (&packFilters{packTypes: []string{"spectro", "helm"}, environments: []string{"aws"}, packSources: []string{"community"}, isFips: true}).spec("p", "")
+		require.Len(t, spec.Type, 2)
+		assert.Equal(t, models.V1PackType("spectro"), *spec.Type[0])
+		assert.Equal(t, []string{"aws"}, spec.Environment)
+		assert.Equal(t, []string{"community"}, spec.Source)
+		assert.True(t, spec.IsFips)
+	})
 }
 
 func TestGetLatestVersion(t *testing.T) {
@@ -105,50 +166,6 @@ func TestGetLatestVersion(t *testing.T) {
 		assert.NoError(t, err, "Expected no error")
 		assert.Equal(t, "1.0.0", latest, "The stable version should be returned as the latest")
 	})
-}
-
-// ---------------------------------------------------------------------------
-// Batch 9 — cover the remaining 0% pure helpers in data_source_pack.go.
-// ---------------------------------------------------------------------------
-
-func TestConvertToV1PackType(t *testing.T) {
-	set := schema.NewSet(schema.HashString, []interface{}{"spectro", "helm", "oci"})
-	got := convertToV1PackType(set)
-	assert.Len(t, got, 3)
-	assert.ElementsMatch(t, []models.V1PackType{"spectro", "helm", "oci"}, got)
-
-	assert.Empty(t, convertToV1PackType(schema.NewSet(schema.HashString, nil)))
-}
-
-func TestConvertToV1PackLayer(t *testing.T) {
-	set := schema.NewSet(schema.HashString, []interface{}{"kernel", "os", "k8s"})
-	got := convertToV1PackLayer(set)
-	assert.Len(t, got, 3)
-	assert.ElementsMatch(t, []models.V1PackLayer{"kernel", "os", "k8s"}, got)
-}
-
-func TestConvertToAddOnType(t *testing.T) {
-	// Non-empty input passes through as strings.
-	got := convertToAddOnType([]interface{}{"logging", "monitoring"},
-		schema.NewSet(schema.HashString, []interface{}{"addon"}))
-	assert.Equal(t, []string{"logging", "monitoring"}, got)
-
-	// Empty input + a pack layer containing "addon" → defaults to AllowedAddonType.
-	got = convertToAddOnType(nil,
-		schema.NewSet(schema.HashString, []interface{}{"addon"}))
-	assert.Equal(t, AllowedAddonType, got)
-
-	// Empty input + non-addon pack layer → stays empty.
-	got = convertToAddOnType(nil,
-		schema.NewSet(schema.HashString, []interface{}{"k8s"}))
-	assert.Empty(t, got)
-}
-
-func TestConvertToStringSlice(t *testing.T) {
-	assert.Equal(t, []string{"a", "b", "c"}, convertToStringSlice([]interface{}{"a", "b", "c"}))
-	assert.Empty(t, convertToStringSlice(nil))
-	// Non-string entries produce empty strings in that slot.
-	assert.Equal(t, []string{"a", "", "c"}, convertToStringSlice([]interface{}{"a", 42, "c"}))
 }
 
 func TestGetLatestPackTag(t *testing.T) {

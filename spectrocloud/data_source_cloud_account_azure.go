@@ -2,126 +2,126 @@ package spectrocloud
 
 import (
 	"context"
-	"fmt"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
-
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
 )
 
-func dataSourceCloudAccountAzure() *schema.Resource {
-	return &schema.Resource{
-		ReadContext: dataSourceCloudAccountAzureRead,
-		Description: "A data source for retrieving information about an Azure cloud account registered in Palette.",
+var (
+	_ datasource.DataSource                     = &cloudAccountAzureDataSource{}
+	_ datasource.DataSourceWithConfigure        = &cloudAccountAzureDataSource{}
+	_ datasource.DataSourceWithConfigValidators = &cloudAccountAzureDataSource{}
+)
 
-		Schema: map[string]*schema.Schema{
-			"azure_tenant_id": {
-				Type:        schema.TypeString,
+// NewCloudAccountAzureDataSource returns the spectrocloud_cloudaccount_azure data source.
+func NewCloudAccountAzureDataSource() datasource.DataSource {
+	return &cloudAccountAzureDataSource{}
+}
+
+type cloudAccountAzureDataSource struct {
+	frameworkDataSource
+}
+
+type cloudAccountAzureDataSourceModel struct {
+	ID                       types.String `tfsdk:"id"`
+	Name                     types.String `tfsdk:"name"`
+	Context                  types.String `tfsdk:"context"`
+	AzureTenantID            types.String `tfsdk:"azure_tenant_id"`
+	AzureClientID            types.String `tfsdk:"azure_client_id"`
+	TenantName               types.String `tfsdk:"tenant_name"`
+	DisablePropertiesRequest types.Bool   `tfsdk:"disable_properties_request"`
+}
+
+var cloudAccountAzureLookup = cloudAccountLookup[*models.V1AzureAccount]{
+	meta:            func(a *models.V1AzureAccount) *models.V1ObjectMeta { return a.Metadata },
+	multipleSummary: "Found multiple cloud accounts",
+	multipleDetail:  "more than 1 account found for name - '%s'. Kindly re-try with `context` set, Allowed value `project` or `tenant`",
+	notFoundSummary: "Unable to find azure cloud account",
+	notFoundDetail:  "Unable to find the specified azure cloud account",
+}
+
+func (d *cloudAccountAzureDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_cloudaccount_azure"
+}
+
+func (d *cloudAccountAzureDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		Description: "A data source for retrieving information about an Azure cloud account registered in Palette.",
+		Attributes: map[string]schema.Attribute{
+			"id": schema.StringAttribute{
+				Optional:    true,
+				Computed:    true,
+				Description: "ID of the Azure cloud account registered in Palette.",
+			},
+			"name": schema.StringAttribute{
+				Optional:    true,
+				Computed:    true,
+				Description: "Name of the Azure cloud account registered in Palette.",
+			},
+			"context": schema.StringAttribute{
+				Optional:    true,
+				Validators:  cloudAccountContextValidators(),
+				Description: "The context of the cluster. Allowed values are `project` or `tenant` or ``. ",
+			},
+			"azure_tenant_id": schema.StringAttribute{
+				Computed:    true,
 				Description: "The tenant ID of the Azure cloud account registered in Palette.",
-				Computed:    true,
 			},
-			"azure_client_id": {
-				Type:        schema.TypeString,
+			"azure_client_id": schema.StringAttribute{
+				Computed:    true,
 				Description: "The unique client ID from Azure Management Portal.",
+			},
+			"tenant_name": schema.StringAttribute{
 				Computed:    true,
-			},
-			"id": {
-				Type:         schema.TypeString,
-				Description:  "ID of the Azure cloud account registered in Palette.",
-				Optional:     true,
-				Computed:     true,
-				ExactlyOneOf: []string{"id", "name"},
-			},
-			"name": {
-				Type:         schema.TypeString,
-				Description:  "Name of the Azure cloud account registered in Palette.",
-				Optional:     true,
-				Computed:     true,
-				ExactlyOneOf: []string{"id", "name"},
-			},
-			"tenant_name": {
 				Description: "The name of the Azure tenant.",
-				Type:        schema.TypeString,
-				Computed:    true,
 			},
-			"disable_properties_request": {
-				Type:        schema.TypeBool,
+			"disable_properties_request": schema.BoolAttribute{
+				Computed:    true,
 				Description: "The status of the disable properties option.",
-				Computed:    true,
-			},
-			"context": {
-				Type:         schema.TypeString,
-				Optional:     true,
-				Default:      "",
-				ValidateFunc: validation.StringInSlice([]string{"", "project", "tenant"}, false),
-				Description:  "The context of the cluster. Allowed values are `project` or `tenant` or ``. ",
 			},
 		},
 	}
 }
 
-func dataSourceCloudAccountAzureRead(_ context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	c := getV1ClientWithResourceContext(m, "")
+func (d *cloudAccountAzureDataSource) ConfigValidators(context.Context) []datasource.ConfigValidator {
+	return cloudAccountConfigValidators()
+}
 
-	// Warning or errors can be collected in a slice type
-	var diags diag.Diagnostics
+func (d *cloudAccountAzureDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
+	d.configure(req, resp)
+}
 
-	accounts, err := c.GetCloudAccountsAzure()
+func (d *cloudAccountAzureDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	var cfg cloudAccountAzureDataSourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() || !d.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+
+	accounts, err := d.client("").GetCloudAccountsAzure()
 	if err != nil {
-		return handleReadError(d, err, diags)
+		readFailed(ctx, resp, err)
+		return
+	}
+	account, ok := cloudAccountAzureLookup.find(accounts, cfg.ID.ValueString(), cfg.Name.ValueString(), cfg.Context.ValueString(), &resp.Diagnostics)
+	if !ok {
+		return
 	}
 
-	var account *models.V1AzureAccount
-	filteredAccounts := make([]*models.V1AzureAccount, 0)
-	for _, a := range accounts {
-		if v, ok := d.GetOk("id"); ok && v.(string) == a.Metadata.UID {
-			account = a
-			break
-		} else if v, ok := d.GetOk("name"); ok && v.(string) == a.Metadata.Name {
-			filteredAccounts = append(filteredAccounts, a)
-		}
+	var tenantID, clientID string
+	if account.Spec != nil {
+		tenantID, clientID = derefString(account.Spec.TenantID), derefString(account.Spec.ClientID)
 	}
-
-	if len(filteredAccounts) > 1 {
-		if accContext, ok := d.GetOk("context"); ok && accContext != "" {
-			for _, ac := range filteredAccounts {
-				if ac.Metadata.Annotations["scope"] == accContext {
-					account = ac
-					break
-				}
-			}
-		} else {
-			diags = append(diags, diag.Diagnostic{
-				Severity: diag.Error,
-				Summary:  "Found multiple cloud accounts",
-				Detail:   fmt.Sprintf("more than 1 account found for name - '%s'. Kindly re-try with `context` set, Allowed value `project` or `tenant`", d.Get("name").(string)),
-			})
-			return diags
-		}
-	} else if len(filteredAccounts) == 1 {
-		account = filteredAccounts[0]
-	}
-
-	if account == nil {
-		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Error,
-			Summary:  "Unable to find azure cloud account",
-			Detail:   "Unable to find the specified azure cloud account",
-		})
-		return diags
-	}
-
-	d.SetId(account.Metadata.UID)
-	if err := d.Set("name", account.Metadata.Name); err != nil {
-		return diag.FromErr(err)
-	}
-	if err := d.Set("azure_tenant_id", *account.Spec.TenantID); err != nil {
-		return diag.FromErr(err)
-	}
-	if err := d.Set("azure_client_id", *account.Spec.ClientID); err != nil {
-		return diag.FromErr(err)
-	}
-	return diags
+	// context is null when not set or empty (the SDK v2 provider stored "" as null).
+	resp.Diagnostics.Append(resp.State.Set(ctx, &cloudAccountAzureDataSourceModel{
+		ID:                       types.StringValue(account.Metadata.UID),
+		Name:                     types.StringValue(account.Metadata.Name),
+		Context:                  cloudAccountContextState(cfg.Context),
+		AzureTenantID:            types.StringValue(tenantID),
+		AzureClientID:            types.StringValue(clientID),
+		TenantName:               types.StringNull(),
+		DisablePropertiesRequest: types.BoolNull(),
+	})...)
 }
