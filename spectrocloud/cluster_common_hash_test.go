@@ -599,6 +599,133 @@ func TestResourceMachinePoolAwsHash(t *testing.T) {
 	}
 }
 
+// PLT-2566: disk_size_gb and additional_security_groups must be part of the AWS pool hash,
+// otherwise a Day-2 change to either field produces "No changes" and is never sent to Palette.
+func TestResourceMachinePoolAwsHash_DiskSizeAndSecurityGroups(t *testing.T) {
+	pool := func(diskSize interface{}, sgs []interface{}) map[string]interface{} {
+		m := map[string]interface{}{
+			"name":          "worker",
+			"count":         1,
+			"instance_type": "t3.large",
+			"capacity_type": "on-demand",
+			"max_price":     "",
+			"azs":           schema.NewSet(schema.HashString, []interface{}{"us-gov-west-1a"}),
+			"az_subnets":    map[string]interface{}{},
+		}
+		if diskSize != nil {
+			m["disk_size_gb"] = diskSize
+		}
+		if sgs != nil {
+			m["additional_security_groups"] = schema.NewSet(schema.HashString, sgs)
+		}
+		return m
+	}
+
+	base := resourceMachinePoolAwsHash(pool(65, nil))
+
+	assert.NotEqual(t, base, resourceMachinePoolAwsHash(pool(120, nil)), "disk_size_gb change must change the hash")
+
+	withSG := resourceMachinePoolAwsHash(pool(65, []interface{}{"sg-1"}))
+	assert.NotEqual(t, base, withSG, "adding a security group must change the hash")
+	assert.NotEqual(t, withSG, resourceMachinePoolAwsHash(pool(65, []interface{}{"sg-2"})), "changing a security group must change the hash")
+	assert.NotEqual(t, withSG, resourceMachinePoolAwsHash(pool(65, []interface{}{"sg-1", "sg-2"})), "adding a second security group must change the hash")
+
+	assert.Equal(t,
+		resourceMachinePoolAwsHash(pool(65, []interface{}{"sg-1", "sg-2"})),
+		resourceMachinePoolAwsHash(pool(65, []interface{}{"sg-2", "sg-1"})),
+		"security group order must not change the hash")
+	assert.Equal(t, base, resourceMachinePoolAwsHash(pool(65, []interface{}{})), "an empty security group set must hash like an unset one")
+}
+
+// The edge-native pool hash inlines edge_host fields; vlan_id, secondary_ips and per-host
+// taints/additional_labels must be among them or a Day-2 change to them gives "No changes".
+func TestResourceMachinePoolEdgeNativeHash_HostNetworkLabelsTaints(t *testing.T) {
+	pool := func(host map[string]interface{}) map[string]interface{} {
+		h := map[string]interface{}{"host_uid": "uid1", "host_name": "", "static_ip": "", "nic_name": "eno1",
+			"default_gateway": "", "subnet_mask": "", "dns_servers": schema.NewSet(schema.HashString, nil), "two_node_role": ""}
+		for k, v := range host {
+			h[k] = v
+		}
+		return map[string]interface{}{
+			"name":      "worker",
+			"edge_host": schema.NewSet(resourceEdgeHostHash, []interface{}{h}),
+		}
+	}
+	taint := func(v string) []interface{} {
+		return []interface{}{map[string]interface{}{"key": "k", "value": v, "effect": "NoSchedule"}}
+	}
+
+	base := resourceMachinePoolEdgeNativeHash(pool(nil))
+
+	assert.NotEqual(t, base, resourceMachinePoolEdgeNativeHash(pool(map[string]interface{}{"vlan_id": 100})), "vlan_id")
+	assert.NotEqual(t,
+		resourceMachinePoolEdgeNativeHash(pool(map[string]interface{}{"vlan_id": 100})),
+		resourceMachinePoolEdgeNativeHash(pool(map[string]interface{}{"vlan_id": 200})), "vlan_id change")
+	assert.NotEqual(t, base, resourceMachinePoolEdgeNativeHash(pool(map[string]interface{}{
+		"secondary_ips": schema.NewSet(schema.HashString, []interface{}{"10.0.0.2/24"})})), "secondary_ips")
+	assert.NotEqual(t, base, resourceMachinePoolEdgeNativeHash(pool(map[string]interface{}{
+		"additional_labels": map[string]interface{}{"role": "gpu"}})), "host additional_labels")
+	assert.NotEqual(t,
+		resourceMachinePoolEdgeNativeHash(pool(map[string]interface{}{"taints": taint("a")})),
+		resourceMachinePoolEdgeNativeHash(pool(map[string]interface{}{"taints": taint("b")})), "host taints")
+
+	// Unset and empty must hash the same so existing pools see no diff after upgrade.
+	assert.Equal(t, base, resourceMachinePoolEdgeNativeHash(pool(map[string]interface{}{
+		"vlan_id":           0,
+		"secondary_ips":     schema.NewSet(schema.HashString, nil),
+		"additional_labels": map[string]interface{}{},
+		"taints":            []interface{}{},
+	})))
+	assert.Equal(t,
+		resourceMachinePoolEdgeNativeHash(pool(map[string]interface{}{
+			"secondary_ips": schema.NewSet(schema.HashString, []interface{}{"10.0.0.2/24", "10.0.0.3/24"})})),
+		resourceMachinePoolEdgeNativeHash(pool(map[string]interface{}{
+			"secondary_ips": schema.NewSet(schema.HashString, []interface{}{"10.0.0.3/24", "10.0.0.2/24"})})),
+		"secondary_ips order")
+}
+
+// Azure pool disk and azs must be hashed, with the schema defaults (azs [""], disk 60/Standard_LRS)
+// hashing like unset so pools that omit them do not see a perpetual diff.
+func TestResourceMachinePoolAzureHash_DiskAndAzs(t *testing.T) {
+	pool := func(extra map[string]interface{}) map[string]interface{} {
+		m := map[string]interface{}{
+			"name":             "worker",
+			"count":            1,
+			"control_plane":    false,
+			"instance_type":    "Standard_D2s_v3",
+			"os_type":          "Linux",
+			"skip_k8s_upgrade": "disabled",
+		}
+		for k, v := range extra {
+			m[k] = v
+		}
+		return m
+	}
+	disk := func(size int, typ string) []interface{} {
+		return []interface{}{map[string]interface{}{"size_gb": size, "type": typ}}
+	}
+	azs := func(v ...interface{}) *schema.Set { return schema.NewSet(schema.HashString, v) }
+
+	base := resourceMachinePoolAzureHash(pool(nil))
+
+	// Defaults hash like unset.
+	assert.Equal(t, base, resourceMachinePoolAzureHash(pool(map[string]interface{}{"azs": azs("")})), `azs [""]`)
+	assert.Equal(t, base, resourceMachinePoolAzureHash(pool(map[string]interface{}{"azs": azs()})), "azs []")
+	assert.Equal(t, base, resourceMachinePoolAzureHash(pool(map[string]interface{}{"disk": []interface{}{}})), "disk []")
+	assert.Equal(t, base, resourceMachinePoolAzureHash(pool(map[string]interface{}{"disk": disk(DefaultDiskSize, DefaultDiskType)})), "default disk")
+
+	// Real changes move the hash.
+	assert.NotEqual(t, base, resourceMachinePoolAzureHash(pool(map[string]interface{}{"disk": disk(120, DefaultDiskType)})), "disk size")
+	assert.NotEqual(t, base, resourceMachinePoolAzureHash(pool(map[string]interface{}{"disk": disk(DefaultDiskSize, "Premium_LRS")})), "disk type")
+	assert.NotEqual(t,
+		resourceMachinePoolAzureHash(pool(map[string]interface{}{"disk": disk(120, "Premium_LRS")})),
+		resourceMachinePoolAzureHash(pool(map[string]interface{}{"disk": disk(200, "Premium_LRS")})), "disk size change")
+	assert.NotEqual(t, base, resourceMachinePoolAzureHash(pool(map[string]interface{}{"azs": azs("1")})), "azs set")
+	assert.NotEqual(t,
+		resourceMachinePoolAzureHash(pool(map[string]interface{}{"azs": azs("1")})),
+		resourceMachinePoolAzureHash(pool(map[string]interface{}{"azs": azs("1", "2")})), "azs added")
+}
+
 func TestResourceMachinePoolEksHash(t *testing.T) {
 	testCases := []struct {
 		name     string
