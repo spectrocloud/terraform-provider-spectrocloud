@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -129,20 +130,53 @@ func TestFlattenClusterConfigsEdgeNative_UpdateLock(t *testing.T) {
 	assert.Equal(t, "enabled", m["update_lock"])
 }
 
-// TestFlattenClusterConfigsEdgeNative_UpdateLock_Nil confirms a cluster with
-// no update lock state doesn't synthesize the key into state.
+// TestFlattenClusterConfigsEdgeNative_UpdateLock_Nil (PLT-2567): a cluster with no
+// lock state (nil or empty) reads back as "disabled", the schema default, so an
+// unchanged config plans clean instead of showing update_lock = "disabled".
 func TestFlattenClusterConfigsEdgeNative_UpdateLock_Nil(t *testing.T) {
-	config := &models.V1EdgeNativeCloudConfig{
-		Spec: &models.V1EdgeNativeCloudConfigSpec{
-			ClusterConfig: &models.V1EdgeNativeClusterConfig{},
-		},
-	}
+	for name, lock := range map[string]*models.V1UpdateLock{
+		"nil lock":    nil,
+		"empty state": {State: ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			config := &models.V1EdgeNativeCloudConfig{
+				Spec: &models.V1EdgeNativeCloudConfigSpec{
+					ClusterConfig: &models.V1EdgeNativeClusterConfig{UpdateLock: lock},
+				},
+			}
 
-	flattened := flattenClusterConfigsEdgeNative(config)
-	require.Len(t, flattened, 1)
-	m := flattened[0].(map[string]interface{})
-	_, ok := m["update_lock"]
-	assert.False(t, ok)
+			flattened := flattenClusterConfigsEdgeNative(config)
+			require.Len(t, flattened, 1)
+			m := flattened[0].(map[string]interface{})
+			assert.Equal(t, "disabled", m["update_lock"])
+		})
+	}
+}
+
+// TestResourceClusterEdgeNative_UpdateLock_EmptyLockPlansClean (PLT-2567): state read
+// from a cluster with no lock, against a config that leaves update_lock unset, must
+// not plan an update_lock change (which would also call UpdateLockEdgeNative on apply).
+func TestResourceClusterEdgeNative_UpdateLock_EmptyLockPlansClean(t *testing.T) {
+	r := resourceClusterEdgeNative()
+	flattened := flattenClusterConfigsEdgeNative(&models.V1EdgeNativeCloudConfig{
+		Spec: &models.V1EdgeNativeCloudConfigSpec{ClusterConfig: &models.V1EdgeNativeClusterConfig{}},
+	})
+	cc := flattened[0].(map[string]interface{})
+	cc["vip"] = "10.0.0.10"
+
+	d := r.TestResourceData()
+	d.SetId("test-cluster-uid")
+	require.NoError(t, d.Set("cloud_config", []interface{}{cc}))
+
+	cfg := terraform.NewResourceConfigRaw(map[string]interface{}{
+		"cloud_config": []interface{}{map[string]interface{}{"vip": "10.0.0.10"}},
+	})
+	diff, err := r.Diff(context.Background(), d.State(), cfg, nil)
+	require.NoError(t, err)
+	if diff != nil {
+		_, changed := diff.Attributes["cloud_config.0.update_lock"]
+		assert.False(t, changed, "update_lock must not be planned for a cluster with no lock state")
+	}
 }
 
 // TestFlattenCloudConfigEdgeNative_UpdateLock drives the full Read helper
