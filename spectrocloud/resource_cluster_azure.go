@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
@@ -602,11 +603,11 @@ func flattenClusterConfigsAzure(config *models.V1AzureCloudConfig) []interface{}
 			m["worker_node_subnet"] = []interface{}{workerSubnet}
 		}
 		if config.Spec.ClusterConfig.InfraLBConfig != nil {
-			if config.Spec.ClusterConfig.InfraLBConfig.APIServerLB != nil {
+			if lb := config.Spec.ClusterConfig.InfraLBConfig.APIServerLB; isPrivateAPIServerLB(lb) {
 				m["private_api_server"] = []interface{}{map[string]interface{}{
-					"resource_group":   config.Spec.ClusterConfig.InfraLBConfig.APIServerLB.PrivateDNSZoneResourceGroup,
-					"private_dns_zone": config.Spec.ClusterConfig.InfraLBConfig.APIServerLB.PrivateDNSName,
-					"static_ip":        config.Spec.ClusterConfig.InfraLBConfig.APIServerLB.APIServerLBStaticIP,
+					"resource_group":   lb.PrivateDNSZoneResourceGroup,
+					"private_dns_zone": lb.PrivateDNSName,
+					"static_ip":        lb.APIServerLBStaticIP,
 				}}
 			}
 		}
@@ -912,6 +913,20 @@ func toStaticPlacement(c *models.V1SpectroAzureClusterEntity, cloudConfig map[st
 			}
 		}
 	}
+}
+
+// isPrivateAPIServerLB reports whether the API server load balancer Palette returns is the
+// private (Internal) one that cloud_config.private_api_server describes. Palette also returns
+// the default Public load balancer when private_api_server is not configured; mapping that to
+// private_api_server gave a perpetual plan to remove the block (PLT-2574).
+func isPrivateAPIServerLB(lb *models.V1LoadBalancerSpec) bool {
+	if lb == nil {
+		return false
+	}
+	if lb.Type != nil && *lb.Type != "" {
+		return strings.EqualFold(*lb.Type, "Internal")
+	}
+	return lb.PrivateDNSZoneResourceGroup != ""
 }
 
 func chooseIPMethod(ip string) *string {
