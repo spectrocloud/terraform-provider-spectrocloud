@@ -562,6 +562,10 @@ func flattenClusterConfigsEdgeNative(config *models.V1EdgeNativeCloudConfig) []i
 	if config.Spec.ClusterConfig.ImageRegistryRef != nil && config.Spec.ClusterConfig.ImageRegistryRef.UID != "" {
 		m["image_registry_ref"] = config.Spec.ClusterConfig.ImageRegistryRef.UID
 	}
+	// Palette returns no lock state for clusters that never had the lock set; only "enabled"
+	// holds updates, so an empty state is "disabled" - the schema default. Writing it keeps
+	// plan and import clean instead of showing update_lock = "disabled" on every plan.
+	m["update_lock"] = "disabled"
 	if config.Spec.ClusterConfig.UpdateLock != nil && config.Spec.ClusterConfig.UpdateLock.State != "" {
 		m["update_lock"] = string(config.Spec.ClusterConfig.UpdateLock.State)
 	}
