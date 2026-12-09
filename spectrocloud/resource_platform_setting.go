@@ -43,7 +43,8 @@ func resourcePlatformSetting() *schema.Resource {
 			"session_timeout": {
 				Type:        schema.TypeInt,
 				Optional:    true,
-				Description: "Specifies the duration in minutes of inactivity before a user is automatically logged out. The default is 240 minutes in Palette. Allowed only for `tenant` context.",
+				Computed:    true,
+				Description: "Specifies the duration in minutes of inactivity before a user is automatically logged out. The default is 240 minutes in Palette. If omitted, the current Palette value is kept. Allowed only for `tenant` context.",
 			},
 			"pause_agent_upgrades": {
 				Type:         schema.TypeString,
@@ -128,6 +129,14 @@ func validateContextDependencies(ctx context.Context, d *schema.ResourceDiff, me
 		disallowedFields := []string{"session_timeout", "login_banner", "non_fips_addon_pack", "non_fips_features", "non_fips_cluster_import", "pause_agent_upgrades_reapply_trigger"}
 
 		for _, field := range disallowedFields {
+			if field == "session_timeout" {
+				// session_timeout is Computed, so a value read in tenant context can remain in the plan;
+				// only reject it when the configuration sets it.
+				if sessionTimeoutConfigured(d) {
+					return fmt.Errorf("attribute %q is not allowed when context is set to 'project'", field)
+				}
+				continue
+			}
 			if _, exists := d.GetOk(field); exists {
 				return fmt.Errorf("attribute %q is not allowed when context is set to 'project'", field)
 			}
@@ -140,6 +149,17 @@ func validateContextDependencies(ctx context.Context, d *schema.ResourceDiff, me
 		return errors.New(`pause_agent_upgrades_reapply_trigger can only be changed when pause_agent_upgrades is "lock"`)
 	}
 	return nil
+}
+
+// sessionTimeoutConfigured reports whether session_timeout is set in the configuration.
+// It falls back to the planned value when the raw configuration is not available.
+func sessionTimeoutConfigured(d *schema.ResourceDiff) bool {
+	raw := d.GetRawConfig()
+	if raw.IsNull() || !raw.IsKnown() || !raw.Type().IsObjectType() || !raw.Type().HasAttribute("session_timeout") {
+		_, ok := d.GetOk("session_timeout")
+		return ok
+	}
+	return !raw.GetAttr("session_timeout").IsNull()
 }
 
 func updatePlatformSettings(d *schema.ResourceData, m interface{}) diag.Diagnostics {
