@@ -84,7 +84,7 @@ terraform import spectrocloud_platform_setting.example <tenant_name>/<project_na
 - `non_fips_features` (Boolean) Allows users in this tenant to access non-FIPS-compliant features such as backup, restore, and scans. The `non_fips_features` setting is supported only in Palette Vertex environments. Allowed only for `tenant` context.
 - `pause_agent_upgrades` (String) Controls automatic upgrades for Palette components and agents in clusters deployed under a tenant or project. Setting it to `lock` disables automatic upgrades, while `unlock` (default) allows automatic upgrades.
 - `pause_agent_upgrades_reapply_trigger` (String) Timestamp that re-applies `pause_agent_upgrades = "lock"` to every cluster in the tenant when its value changes, including clusters and projects that opted out of the pause. The pause is re-applied immediately; the timestamp does NOT schedule it. Set it to the current time each time you want to re-apply the pause. Changing it requires `pause_agent_upgrades = "lock"`. Format: RFC3339 (e.g., '2026-12-01T10:30:00Z'). Allowed only for `tenant` context.
-- `session_timeout` (Number) Specifies the duration in minutes of inactivity before a user is automatically logged out. The default is 240 minutes in Palette. Allowed only for `tenant` context.
+- `session_timeout` (Number) Specifies the duration in minutes of inactivity before a user is automatically logged out. The default is 240 minutes in Palette. If omitted, the current Palette value is kept. Allowed only for `tenant` context.
 - `timeouts` (Block, Optional) (see [below for nested schema](#nestedblock--timeouts))
 
 ### Read-Only
