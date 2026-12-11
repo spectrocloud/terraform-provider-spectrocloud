@@ -99,10 +99,10 @@ func dataSourcePack() *schema.Resource {
 						"pack_source": {
 							Type:        schema.TypeSet,
 							Optional:    true,
-							Description: "Specify the source of the pack. Allowed values are `spectrocloud` and `community`. If not specified, all options will be set by default.",
+							Description: "Specify the source of the pack. Allowed values are `spectrocloud` (Verified packs), `community` and `partner` (packs maintained by Spectro Cloud partners). If not specified, all options will be set by default. When set, pack versions that Palette does not report a source for are excluded.",
 							Elem: &schema.Schema{
 								Type:         schema.TypeString,
-								ValidateFunc: validation.StringInSlice([]string{"spectrocloud", "community"}, false),
+								ValidateFunc: validation.StringInSlice([]string{"spectrocloud", "community", "partner"}, false),
 							},
 						},
 					},
@@ -152,6 +152,11 @@ func dataSourcePack() *schema.Resource {
 			"values": {
 				Type:        schema.TypeString,
 				Description: "The YAML values of the pack returned as string.",
+				Computed:    true,
+			},
+			"source": {
+				Type:        schema.TypeString,
+				Description: "The source of the pack version returned: `spectrocloud` (Verified), `community` or `partner` (maintained by a Spectro Cloud partner). Empty if Palette does not report a source for the pack.",
 				Computed:    true,
 			},
 		},
@@ -308,8 +313,16 @@ func dataSourcePackRead(_ context.Context, d *schema.ResourceData, m interface{}
 		if err != nil {
 			return diag.FromErr(err)
 		}
+		var packSources []string
+		if advanceFilterSpec != nil {
+			packSources = advanceFilterSpec.Source
+		}
+		var candidateTags []*models.V1PackTags
+		if supportedVersionList != nil {
+			candidateTags = filterPackTagsBySource(supportedVersionList, packSources)
+		}
 		if ver, ok := d.GetOk("version"); ok {
-			for _, v := range supportedVersionList.Tags {
+			for _, v := range candidateTags {
 				if ver == v.Version {
 					filters = []string{fmt.Sprintf("metadata.uid=%s", v.PackUID)}
 					break
@@ -324,11 +337,18 @@ func dataSourcePackRead(_ context.Context, d *schema.ResourceData, m interface{}
 			}
 		} else {
 			if supportedVersionList != nil {
-				latest, _ := GetLatestPackTag(supportedVersionList.Tags)
+				if len(candidateTags) == 0 {
+					return diag.Diagnostics{{
+						Severity: diag.Error,
+						Summary:  "no matching packs for advance_filters",
+						Detail:   "No packs matching criteria found",
+					}}
+				}
+				latest, _ := GetLatestPackTag(candidateTags)
 				if latest != nil {
 					filters = []string{fmt.Sprintf("metadata.uid=%s", latest.PackUID)}
 				} else {
-					filters = []string{fmt.Sprintf("metadata.uid=%s", supportedVersionList.Tags[len(supportedVersionList.Tags)-1].PackUID)}
+					filters = []string{fmt.Sprintf("metadata.uid=%s", candidateTags[len(candidateTags)-1].PackUID)}
 				}
 			}
 		}
@@ -366,6 +386,14 @@ func dataSourcePackRead(_ context.Context, d *schema.ResourceData, m interface{}
 
 	pack := packs[0]
 
+	if advanceFilterSpec != nil && !packSourceAllowed(packSource(pack.Spec), advanceFilterSpec.Source) {
+		return diag.Diagnostics{{
+			Severity: diag.Error,
+			Summary:  "no matching packs for advance_filters",
+			Detail:   fmt.Sprintf("Pack %s version %s has source %q, which is not in pack_source.", pack.Spec.Name, pack.Spec.Version, packSource(pack.Spec)),
+		}}
+	}
+
 	clouds := make([]string, 0)
 	for _, cloudType := range pack.Spec.CloudTypes {
 		clouds = append(clouds, string(cloudType))
@@ -392,8 +420,66 @@ func dataSourcePackRead(_ context.Context, d *schema.ResourceData, m interface{}
 	if err != nil {
 		return diag.FromErr(err)
 	}
+	err = d.Set("source", packSource(pack.Spec))
+	if err != nil {
+		return diag.FromErr(err)
+	}
 
 	return diags
+}
+
+// packSource returns the pack version's source (spectrocloud, community or partner), which Palette reports as the
+// "source" annotation on the pack.
+func packSource(spec *models.V1PackSummarySpec) string {
+	if spec == nil {
+		return ""
+	}
+	return spec.Annotations["source"]
+}
+
+// packSourceAllowed reports whether a pack version with the given source annotation
+// satisfies pack_source. An empty pack_source allows everything. When pack_source is set,
+// a version with no source annotation is not allowed, matching Palette's pack search.
+func packSourceAllowed(source string, packSources []string) bool {
+	if len(packSources) == 0 {
+		return true
+	}
+	if source == "" {
+		return false
+	}
+	for _, s := range packSources {
+		if strings.EqualFold(s, source) {
+			return true
+		}
+	}
+	return false
+}
+
+// filterPackTagsBySource drops the tags whose pack version has no source annotation,
+// or one that is not in pack_source. The source is read from the matching PackValues entry.
+func filterPackTagsBySource(entity *models.V1PackTagEntity, packSources []string) []*models.V1PackTags {
+	if entity == nil {
+		return nil
+	}
+	if len(packSources) == 0 {
+		return entity.Tags
+	}
+	sourceByUID := make(map[string]string, len(entity.PackValues))
+	for _, pv := range entity.PackValues {
+		if pv != nil && pv.PackUID != "" {
+			sourceByUID[pv.PackUID] = pv.Annotations["source"]
+		}
+	}
+	tags := make([]*models.V1PackTags, 0, len(entity.Tags))
+	for _, tag := range entity.Tags {
+		if tag == nil {
+			continue
+		}
+		if packSourceAllowed(sourceByUID[tag.PackUID], packSources) {
+			tags = append(tags, tag)
+		}
+	}
+	return tags
 }
 
 func setLatestPackVersionToFilters(packName string, registryUID string, c *client.V1Client) string {

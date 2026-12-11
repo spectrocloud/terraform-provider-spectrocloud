@@ -26,6 +26,9 @@ jobs:
       - name: Install Terraform CLI
         uses: hashicorp/setup-terraform@633666f66e0061ca3b725c73b2ec20cd13a8fdd1 # v2
         with:
+          # Pinned (not "latest") after the 2026-12-05 HashiCorp release-key
+          # compromise; bump deliberately once HashiCorp confirms remediation.
+          terraform_version: 1.17.3
           terraform_wrapper: false
 
       - name: Ensure reviewable

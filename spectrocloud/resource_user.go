@@ -60,9 +60,10 @@ func resourceUser() *schema.Resource {
 			"team_ids": {
 				Type:        schema.TypeList,
 				Optional:    true,
+				Computed:    true,
 				ForceNew:    true,
 				Elem:        &schema.Schema{Type: schema.TypeString},
-				Description: "The team id's assigned to the user.",
+				Description: "The team id's assigned to the user. Teams the user joins through `spectrocloud_team` are not tracked here, so membership can be managed on either resource without forcing a replacement.",
 			},
 			"project_role": {
 				Type:     schema.TypeSet,
@@ -447,7 +448,7 @@ func deleteUserResourceRoles(c *client.V1Client, userUID string) error {
 	return nil
 }
 
-func flattenUser(user *models.V1UserSummary, d *schema.ResourceData, c *client.V1Client) error {
+func flattenUser(user *models.V2UserSummary, d *schema.ResourceData, c *client.V1Client) error {
 	if user != nil {
 		if err := d.Set("first_name", user.Spec.FirstName); err != nil {
 			return err
@@ -459,11 +460,11 @@ func flattenUser(user *models.V1UserSummary, d *schema.ResourceData, c *client.V
 			return err
 		}
 
-		if user.Spec.Teams != nil {
-			var teamIds []string
-			for _, team := range user.Spec.Teams {
-				teamIds = append(teamIds, team.UID)
-			}
+		var prior []interface{}
+		if v, ok := d.Get("team_ids").([]interface{}); ok {
+			prior = v
+		}
+		if teamIds := flattenUserTeamIDs(prior, user.Spec.Teams); teamIds != nil {
 			if err := d.Set("team_ids", teamIds); err != nil {
 				return err
 			}
@@ -483,6 +484,35 @@ func flattenUser(user *models.V1UserSummary, d *schema.ResourceData, c *client.V
 	}
 
 	return nil
+}
+
+// flattenUserTeamIDs returns the team_ids to store in state. With no prior
+// team_ids it returns every team Palette reports (create without team_ids, import).
+// Otherwise it keeps only the prior ids Palette still reports, in their prior order,
+// so teams joined through spectrocloud_team do not show up as a diff on the user.
+func flattenUserTeamIDs(prior []interface{}, teams []*models.V1UIDSummary) []string {
+	reported := make([]string, 0, len(teams))
+	reportedSet := make(map[string]bool, len(teams))
+	for _, team := range teams {
+		if team == nil || team.UID == "" {
+			continue
+		}
+		reported = append(reported, team.UID)
+		reportedSet[team.UID] = true
+	}
+	if len(prior) == 0 {
+		if len(reported) == 0 {
+			return nil
+		}
+		return reported
+	}
+	kept := make([]string, 0, len(prior))
+	for _, id := range prior {
+		if s, ok := id.(string); ok && reportedSet[s] {
+			kept = append(kept, s)
+		}
+	}
+	return kept
 }
 
 func flattenUserResourceRoleMapping(d *schema.ResourceData, c *client.V1Client) error {

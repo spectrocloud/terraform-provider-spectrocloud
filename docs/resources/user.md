@@ -100,7 +100,7 @@ terraform import spectrocloud_user.test_user {userUID}/{email_id}
 
 - `project_role` (Block Set) List of project roles to be associated with the user. (see [below for nested schema](#nestedblock--project_role))
 - `resource_role` (Block Set) (see [below for nested schema](#nestedblock--resource_role))
-- `team_ids` (List of String) The team id's assigned to the user.
+- `team_ids` (List of String) The team id's assigned to the user. Teams the user joins through `spectrocloud_team` are not tracked here, so membership can be managed on either resource without forcing a replacement.
 - `tenant_role` (Set of String) List of tenant role ids to be associated with the user.
 - `timeouts` (Block, Optional) (see [below for nested schema](#nestedblock--timeouts))
 - `workspace_role` (Block Set) List of workspace roles to be associated with the user. (see [below for nested schema](#nestedblock--workspace_role))
