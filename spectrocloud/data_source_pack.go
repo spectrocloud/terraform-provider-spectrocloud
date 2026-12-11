@@ -99,7 +99,7 @@ func dataSourcePack() *schema.Resource {
 						"pack_source": {
 							Type:        schema.TypeSet,
 							Optional:    true,
-							Description: "Specify the source of the pack. Allowed values are `spectrocloud` (Verified packs), `community` and `partner` (packs maintained by Spectro Cloud partners). If not specified, all options will be set by default.",
+							Description: "Specify the source of the pack. Allowed values are `spectrocloud` (Verified packs), `community` and `partner` (packs maintained by Spectro Cloud partners). If not specified, all options will be set by default. When set, pack versions that Palette does not report a source for are excluded.",
 							Elem: &schema.Schema{
 								Type:         schema.TypeString,
 								ValidateFunc: validation.StringInSlice([]string{"spectrocloud", "community", "partner"}, false),
@@ -438,11 +438,14 @@ func packSource(spec *models.V1PackSummarySpec) string {
 }
 
 // packSourceAllowed reports whether a pack version with the given source annotation
-// satisfies pack_source. An empty pack_source allows everything, and a version with no
-// source annotation is allowed because Palette does not report a source for every pack.
+// satisfies pack_source. An empty pack_source allows everything. When pack_source is set,
+// a version with no source annotation is not allowed, matching Palette's pack search.
 func packSourceAllowed(source string, packSources []string) bool {
-	if len(packSources) == 0 || source == "" {
+	if len(packSources) == 0 {
 		return true
+	}
+	if source == "" {
+		return false
 	}
 	for _, s := range packSources {
 		if strings.EqualFold(s, source) {
@@ -452,8 +455,8 @@ func packSourceAllowed(source string, packSources []string) bool {
 	return false
 }
 
-// filterPackTagsBySource drops the tags whose pack version has a source annotation
-// that is not in pack_source. The source is read from the matching PackValues entry.
+// filterPackTagsBySource drops the tags whose pack version has no source annotation,
+// or one that is not in pack_source. The source is read from the matching PackValues entry.
 func filterPackTagsBySource(entity *models.V1PackTagEntity, packSources []string) []*models.V1PackTags {
 	if entity == nil {
 		return nil

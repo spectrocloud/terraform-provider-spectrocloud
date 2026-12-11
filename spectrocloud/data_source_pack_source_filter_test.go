@@ -20,7 +20,8 @@ func TestPackSourceAllowed(t *testing.T) {
 		{"case insensitive", "Partner", []string{"partner"}, true},
 		{"one of several", "spectrocloud", []string{"community", "spectrocloud"}, true},
 		{"different source", "partner", []string{"community"}, false},
-		{"no source annotation", "", []string{"community"}, true},
+		{"no source annotation", "", []string{"community"}, false},
+		{"no source annotation, no filter", "", nil, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -58,9 +59,9 @@ func TestFilterPackTagsBySource(t *testing.T) {
 
 	assert.Equal(t, []string{"1.0.2", "1.1.2", "0.9.0"}, tagVersions(filterPackTagsBySource(entity, nil)),
 		"no pack_source keeps every tag")
-	assert.Equal(t, []string{"1.0.2", "0.9.0"}, tagVersions(filterPackTagsBySource(entity, []string{"community"})),
-		"community drops the partner version; a version with no source annotation is kept")
-	assert.Equal(t, []string{"1.1.2", "0.9.0"}, tagVersions(filterPackTagsBySource(entity, []string{"partner"})))
+	assert.Equal(t, []string{"1.0.2"}, tagVersions(filterPackTagsBySource(entity, []string{"community"})),
+		"community drops the partner version and the version with no source annotation")
+	assert.Equal(t, []string{"1.1.2"}, tagVersions(filterPackTagsBySource(entity, []string{"partner"})))
 	assert.Nil(t, filterPackTagsBySource(nil, []string{"community"}))
 }
 
@@ -80,4 +81,29 @@ func TestFilterPackTagsBySource_LatestRespectsSource(t *testing.T) {
 	latest, err = GetLatestPackTag(filterPackTagsBySource(openobservePackTagEntity(), nil))
 	require.NoError(t, err)
 	assert.Equal(t, "1.1.2", latest.Version)
+}
+
+// csi-local-path-provisioner-fips: 0.0.37 and 0.0.37-shi are Verified, 0.0.37-rev1 has no source annotation.
+func csiLocalPathFipsPackTagEntity() *models.V1PackTagEntity {
+	return &models.V1PackTagEntity{
+		Name: "csi-local-path-provisioner-fips",
+		Tags: []*models.V1PackTags{
+			{Version: "0.0.37", PackUID: "uid-verified"},
+			{Version: "0.0.37-shi", PackUID: "uid-verified-shi"},
+			{Version: "0.0.37-rev1", PackUID: "uid-no-source"},
+		},
+		PackValues: []*models.V1PackUIDValues{
+			{PackUID: "uid-verified", Annotations: map[string]string{"source": "spectrocloud"}},
+			{PackUID: "uid-verified-shi", Annotations: map[string]string{"source": "spectrocloud"}},
+			{PackUID: "uid-no-source", Annotations: map[string]string{}},
+		},
+	}
+}
+
+// A pinned version with no source annotation must not match a Verified filter.
+func TestFilterPackTagsBySource_PinnedUnannotatedVersionExcluded(t *testing.T) {
+	entity := csiLocalPathFipsPackTagEntity()
+	assert.Equal(t, []string{"0.0.37", "0.0.37-shi"}, tagVersions(filterPackTagsBySource(entity, []string{"spectrocloud"})))
+	assert.Contains(t, tagVersions(filterPackTagsBySource(entity, nil)), "0.0.37-rev1",
+		"without pack_source the unannotated version is still available")
 }
