@@ -1,6 +1,6 @@
 module github.com/spectrocloud/terraform-provider-spectrocloud
 
-go 1.26.12
+go 1.27.5
 
 require (
 	github.com/Masterminds/semver/v3 v3.5.0

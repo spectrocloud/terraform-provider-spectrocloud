@@ -97,7 +97,7 @@ BIN_DIR ?= ./bin
 bin-dir:
 	test -d $(BIN_DIR) || mkdir $(BIN_DIR)
 
-GOLANGCI_VERSION ?= 2.7.2
+GOLANGCI_VERSION ?= 2.15.0
 GOLANGCI_LINT=$(BIN_DIR)/golangci-lint
 golangci-lint: bin-dir
 	GOTOOLCHAIN=go$(MODULE_GO_VERSION) GOBIN=$(abspath $(BIN_DIR)) go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v$(GOLANGCI_VERSION)
