@@ -14,8 +14,8 @@ require (
 	github.com/spectrocloud/palette-sdk-go v0.0.0-20261211110719-a9c5a019ecc1
 	github.com/stretchr/testify v1.12.1
 	gopkg.in/yaml.v3 v3.0.1
-	k8s.io/api v0.37.3
-	k8s.io/apimachinery v0.37.3
+	k8s.io/api v0.37.4
+	k8s.io/apimachinery v0.37.4
 )
 
 require (
