@@ -10,6 +10,20 @@ import (
 	"github.com/spectrocloud/terraform-provider-spectrocloud/types"
 )
 
+// TestToPack_PacksMerging checks that a pack's manifests are rebound to the
+// UIDs Palette already holds FOR THAT PACK.
+//
+// The fixture deliberately puts a manifest called "namespace" on two different
+// packs, across two profiles, because that is ordinary -- any two apps that
+// create their own namespace do it -- and it is what the UID lookup used to get
+// wrong. Resolving by bare name across every pack returned whichever was found
+// first, so both packs' manifests were written to one object and the last write
+// won.
+//
+// This test previously asserted that behaviour: a config pack named "testPack"
+// inheriting UIDs from stored packs named "pack1" and "pack2". There is no
+// stored "testPack", so the correct answer there was no UID at all -- borrowing
+// another pack's is the bug, not the contract.
 func TestToPack_PacksMerging(t *testing.T) {
 	cluster := &models.V1SpectroCluster{
 		Spec: &models.V1SpectroClusterSpec{
@@ -17,15 +31,10 @@ func TestToPack_PacksMerging(t *testing.T) {
 				{
 					Packs: []*models.V1PackRef{
 						{
-							Name: types.Ptr("pack1"),
+							Name: types.Ptr("testPack"),
 							Manifests: []*models.V1ObjectReference{
-								{Name: "pack1", UID: "uid1"},
-							},
-						},
-						{
-							Name: types.Ptr("pack2"),
-							Manifests: []*models.V1ObjectReference{
-								{Name: "pack2", UID: "uid2"},
+								{Name: "namespace", UID: "uid-testpack-ns"},
+								{Name: "config", UID: "uid-testpack-config"},
 							},
 						},
 					},
@@ -33,15 +42,9 @@ func TestToPack_PacksMerging(t *testing.T) {
 				{
 					Packs: []*models.V1PackRef{
 						{
-							Name: types.Ptr("pack3"),
+							Name: types.Ptr("otherPack"),
 							Manifests: []*models.V1ObjectReference{
-								{Name: "pack3", UID: "uid3"},
-							},
-						},
-						{
-							Name: types.Ptr("pack4"),
-							Manifests: []*models.V1ObjectReference{
-								{Name: "pack4", UID: "uid4"},
+								{Name: "namespace", UID: "uid-otherpack-ns"},
 							},
 						},
 					},
@@ -57,12 +60,18 @@ func TestToPack_PacksMerging(t *testing.T) {
 		"type":   "oci",
 		"manifest": []interface{}{
 			map[string]interface{}{
-				"name":    "pack1",
+				"name":    "namespace",
 				"content": "content1",
 			},
 			map[string]interface{}{
-				"name":    "pack2",
+				"name":    "config",
 				"content": "content2",
+			},
+			// Not on the stored pack yet, so it must resolve to no UID and let
+			// the server mint one rather than borrow otherPack's.
+			map[string]interface{}{
+				"name":    "brand-new",
+				"content": "content3",
 			},
 		},
 	}
@@ -74,20 +83,25 @@ func TestToPack_PacksMerging(t *testing.T) {
 		Type:   models.V1PackTypeOci.Pointer(),
 		Manifests: []*models.V1ManifestRefUpdateEntity{
 			{
-				Name:    types.Ptr("pack1"),
+				Name:    types.Ptr("namespace"),
 				Content: "content1",
-				UID:     "uid1",
+				UID:     "uid-testpack-ns",
 			},
 			{
-				Name:    types.Ptr("pack2"),
+				Name:    types.Ptr("config"),
 				Content: "content2",
-				UID:     "uid2",
+				UID:     "uid-testpack-config",
+			},
+			{
+				Name:    types.Ptr("brand-new"),
+				Content: "content3",
+				UID:     "",
 			},
 		},
 	}
 
 	result := toPack(cluster, pSrc)
-	assert.Equal(t, expectedPack, result, "The packs should be equal")
+	assert.Equal(t, expectedPack, result, "each manifest should keep its own pack's UID")
 }
 
 // TestExtractProfilesFromTemplate tests extracting cluster profiles from cluster_template

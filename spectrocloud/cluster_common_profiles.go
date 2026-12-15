@@ -546,6 +546,16 @@ func setPackType(pack *models.V1PackValuesEntity, p map[string]interface{}) {
 	}
 }
 
+// packName reads a pack config block's name, or "" when it has none. A pack
+// without a name cannot own a manifest UID, and returning "" makes the lookup
+// miss rather than match something arbitrary.
+func packName(p map[string]interface{}) string {
+	if v, ok := p["name"].(string); ok {
+		return v
+	}
+	return ""
+}
+
 func setPackManifests(pack *models.V1PackValuesEntity, p map[string]interface{}, cluster *models.V1SpectroCluster) {
 	if val, found := p["manifest"]; found && len(val.([]interface{})) > 0 {
 		manifestsData := val.([]interface{})
@@ -554,11 +564,16 @@ func setPackManifests(pack *models.V1PackValuesEntity, p map[string]interface{},
 			data := manifestsData[i].(map[string]interface{})
 			uid := ""
 			if cluster != nil {
+				// Flattened across every attached profile, so the pack name is
+				// what keeps a manifest bound to its own pack. Without it, two
+				// packs shipping a manifest of the same name -- across the base
+				// and add-on profiles, not merely within one -- resolve to a
+				// single UID and one of them silently never applies.
 				packs := make([]*models.V1PackRef, 0)
 				for _, profile := range cluster.Spec.ClusterProfileTemplates {
 					packs = append(packs, profile.Packs...)
 				}
-				uid = getManifestUID(data["name"].(string), packs)
+				uid = getManifestUID(packName(p), data["name"].(string), packs)
 			}
 			manifests[i] = &models.V1ManifestRefUpdateEntity{
 				Name:    types.Ptr(data["name"].(string)),

@@ -1460,3 +1460,65 @@ func TestCanonicalBool(t *testing.T) {
 	assert.True(t, canonicalBool(true))
 	assert.False(t, canonicalBool(false))
 }
+
+// packRef builds a stored pack with the manifests Palette already holds for it.
+func packRef(name string, manifests map[string]string) *models.V1PackRef {
+	p := &models.V1PackRef{Name: types.Ptr(name)}
+	for mName, uid := range manifests {
+		p.Manifests = append(p.Manifests, &models.V1ObjectReference{
+			Name: mName, UID: uid,
+		})
+	}
+	return p
+}
+
+// Two packs each shipping a manifest called "namespace" is ordinary -- any two
+// apps that create their own namespace do it. Resolving the UID by name alone
+// across every pack gave both the same one, so the update wrote two different
+// contents to a single manifest object and the last write won. One pack's
+// manifest then silently never applied.
+//
+// Observed on a real profile: kube-prometheus-stack/namespace and
+// gitlab/namespace shared a UID after a version bump while every non-colliding
+// manifest got its own, and the survivor held GitLab's content.
+func TestGetManifestUIDIsScopedToItsOwnPack(t *testing.T) {
+	packs := []*models.V1PackRef{
+		packRef("kube-prometheus-stack", map[string]string{"namespace": "uid-monitoring"}),
+		packRef("gitlab", map[string]string{"namespace": "uid-gitlab", "postgres-cluster": "uid-pg"}),
+	}
+
+	if got := getManifestUID("kube-prometheus-stack", "namespace", packs); got != "uid-monitoring" {
+		t.Errorf("kube-prometheus-stack/namespace = %q, want uid-monitoring", got)
+	}
+	if got := getManifestUID("gitlab", "namespace", packs); got != "uid-gitlab" {
+		t.Errorf("gitlab/namespace = %q, want uid-gitlab", got)
+	}
+	if got := getManifestUID("gitlab", "postgres-cluster", packs); got != "uid-pg" {
+		t.Errorf("gitlab/postgres-cluster = %q, want uid-pg", got)
+	}
+}
+
+// A manifest the stored pack does not have yet must resolve to "" so the caller
+// sends no UID and the server mints one. Returning some other pack's UID here is
+// exactly how the collision did its damage.
+func TestGetManifestUIDMissesRatherThanBorrows(t *testing.T) {
+	packs := []*models.V1PackRef{
+		packRef("gitlab", map[string]string{"namespace": "uid-gitlab"}),
+	}
+	if got := getManifestUID("kube-prometheus-stack", "namespace", packs); got != "" {
+		t.Errorf("a pack with no such manifest borrowed %q; it must return \"\"", got)
+	}
+	if got := getManifestUID("gitlab", "not-there", packs); got != "" {
+		t.Errorf("an unknown manifest name returned %q; it must return \"\"", got)
+	}
+}
+
+// A stored pack with no name cannot own a manifest, and must not match.
+func TestGetManifestUIDIgnoresUnnamedPacks(t *testing.T) {
+	packs := []*models.V1PackRef{
+		{Manifests: []*models.V1ObjectReference{{Name: "namespace", UID: "uid-orphan"}}},
+	}
+	if got := getManifestUID("gitlab", "namespace", packs); got != "" {
+		t.Errorf("matched an unnamed pack and returned %q", got)
+	}
+}
