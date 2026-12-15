@@ -1472,15 +1472,7 @@ func packRef(name string, manifests map[string]string) *models.V1PackRef {
 	return p
 }
 
-// Two packs each shipping a manifest called "namespace" is ordinary -- any two
-// apps that create their own namespace do it. Resolving the UID by name alone
-// across every pack gave both the same one, so the update wrote two different
-// contents to a single manifest object and the last write won. One pack's
-// manifest then silently never applied.
-//
-// Observed on a real profile: kube-prometheus-stack/namespace and
-// gitlab/namespace shared a UID after a version bump while every non-colliding
-// manifest got its own, and the survivor held GitLab's content.
+// Same-named manifests on two packs resolve to their own UIDs.
 func TestGetManifestUIDIsScopedToItsOwnPack(t *testing.T) {
 	packs := []*models.V1PackRef{
 		packRef("kube-prometheus-stack", map[string]string{"namespace": "uid-monitoring"}),
@@ -1498,9 +1490,7 @@ func TestGetManifestUIDIsScopedToItsOwnPack(t *testing.T) {
 	}
 }
 
-// A manifest the stored pack does not have yet must resolve to "" so the caller
-// sends no UID and the server mints one. Returning some other pack's UID here is
-// exactly how the collision did its damage.
+// A manifest the pack does not have resolves to "" so the server mints a UID.
 func TestGetManifestUIDMissesRatherThanBorrows(t *testing.T) {
 	packs := []*models.V1PackRef{
 		packRef("gitlab", map[string]string{"namespace": "uid-gitlab"}),

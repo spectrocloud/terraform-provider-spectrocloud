@@ -546,9 +546,7 @@ func setPackType(pack *models.V1PackValuesEntity, p map[string]interface{}) {
 	}
 }
 
-// packName reads a pack config block's name, or "" when it has none. A pack
-// without a name cannot own a manifest UID, and returning "" makes the lookup
-// miss rather than match something arbitrary.
+// packName returns the pack block's name, or "" if unset.
 func packName(p map[string]interface{}) string {
 	if v, ok := p["name"].(string); ok {
 		return v
@@ -564,11 +562,7 @@ func setPackManifests(pack *models.V1PackValuesEntity, p map[string]interface{},
 			data := manifestsData[i].(map[string]interface{})
 			uid := ""
 			if cluster != nil {
-				// Flattened across every attached profile, so the pack name is
-				// what keeps a manifest bound to its own pack. Without it, two
-				// packs shipping a manifest of the same name -- across the base
-				// and add-on profiles, not merely within one -- resolve to a
-				// single UID and one of them silently never applies.
+				// Packs are flattened across profiles, so match on the pack name too.
 				packs := make([]*models.V1PackRef, 0)
 				for _, profile := range cluster.Spec.ClusterProfileTemplates {
 					packs = append(packs, profile.Packs...)

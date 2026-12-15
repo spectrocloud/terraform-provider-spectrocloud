@@ -1205,24 +1205,7 @@ func toClusterProfilePackUpdateWithResolution(pSrc interface{}, packs []*models.
 	return pack, nil
 }
 
-// getManifestUID finds the existing UID of a manifest so an update rebinds it
-// instead of orphaning it and creating a replacement.
-//
-// Scoped to the OWNING pack. Searching every pack for a bare name match means
-// two packs that each ship a manifest called "namespace" -- an entirely ordinary
-// thing for two apps that each create one -- both resolve to whichever UID is
-// found first. The update then writes two different contents to a single
-// manifest object and the last write wins, so one pack's manifest silently never
-// applies.
-//
-// Observed on a real profile: kube-prometheus-stack/namespace and
-// gitlab/namespace shared one UID after a version bump, while every
-// non-colliding manifest in the same profile got its own. The surviving object
-// held GitLab's content, so the monitoring namespace never received the
-// PodSecurity labels its manifest sets, and the cluster still reported healthy.
-//
-// An empty return is correct and expected for a manifest that does not exist on
-// the stored pack yet: the caller sends no UID and the server mints one.
+// getManifestUID returns the UID of the named manifest on the named pack, or "" if that pack does not have it.
 func getManifestUID(packName, name string, packs []*models.V1PackRef) string {
 	for _, pack := range packs {
 		if pack.Name == nil || *pack.Name != packName {

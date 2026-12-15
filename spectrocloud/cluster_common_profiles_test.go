@@ -10,20 +10,7 @@ import (
 	"github.com/spectrocloud/terraform-provider-spectrocloud/types"
 )
 
-// TestToPack_PacksMerging checks that a pack's manifests are rebound to the
-// UIDs Palette already holds FOR THAT PACK.
-//
-// The fixture deliberately puts a manifest called "namespace" on two different
-// packs, across two profiles, because that is ordinary -- any two apps that
-// create their own namespace do it -- and it is what the UID lookup used to get
-// wrong. Resolving by bare name across every pack returned whichever was found
-// first, so both packs' manifests were written to one object and the last write
-// won.
-//
-// This test previously asserted that behaviour: a config pack named "testPack"
-// inheriting UIDs from stored packs named "pack1" and "pack2". There is no
-// stored "testPack", so the correct answer there was no UID at all -- borrowing
-// another pack's is the bug, not the contract.
+// TestToPack_PacksMerging checks that manifests resolve to their own pack's UIDs.
 func TestToPack_PacksMerging(t *testing.T) {
 	cluster := &models.V1SpectroCluster{
 		Spec: &models.V1SpectroClusterSpec{
@@ -67,8 +54,7 @@ func TestToPack_PacksMerging(t *testing.T) {
 				"name":    "config",
 				"content": "content2",
 			},
-			// Not on the stored pack yet, so it must resolve to no UID and let
-			// the server mint one rather than borrow otherPack's.
+			// Not on the stored pack yet: no UID.
 			map[string]interface{}{
 				"name":    "brand-new",
 				"content": "content3",

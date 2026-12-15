@@ -14,17 +14,7 @@ import (
 	"github.com/spectrocloud/palette-sdk-go/client"
 )
 
-// The immutable-clusterprofiles Create path had no test coverage, and four
-// separate defects have been found in it by hand. The unit tests beside the code
-// check decisions in isolation -- which version to clone from, which UID a
-// manifest resolves to. What they cannot see is what the provider actually PUTS
-// ON THE WIRE, or in what order, and both have been wrong: getManifestUID
-// collapsed two packs' manifests onto one UID (visible only in the update
-// payload), and variable removal had to be reordered against the profile update
-// (visible only in the sequence).
-//
-// So these tests drive Create against a fake Palette and assert on the recorded
-// requests.
+// Tests for the immutable-clusterprofiles clone path, run against a fake Palette.
 
 type recordedReq struct {
 	Method string
@@ -64,10 +54,7 @@ func (p *paletteFake) firstBody(method, pathContains string) []byte {
 	return nil
 }
 
-// startPaletteFake answers the clone path's calls with the minimum each needs,
-// and records every request. Unknown paths return an empty object rather than
-// 404 so a new call in the path shows up as a trace entry instead of an
-// unrelated failure.
+// startPaletteFake serves the clone path's API calls and records each request. Unknown paths return {}.
 func startPaletteFake(t *testing.T, existing map[string]string) (*client.V1Client, *paletteFake) {
 	t.Helper()
 	fake := &paletteFake{}
@@ -77,20 +64,14 @@ func startPaletteFake(t *testing.T, existing map[string]string) (*client.V1Clien
 		w.Header().Set("Content-Type", "application/json")
 		switch {
 		case strings.Contains(r.URL.Path, "/dashboard/clusterprofiles/metadata"):
-			// An EXISTING version of the lineage. Without one the provider takes
-			// the ordinary create path and the clone is never exercised, which
-			// is what this test is for.
+			// An existing version, so Create takes the clone path.
 			_, _ = w.Write([]byte(`{"items":[{"metadata":{"uid":"source-uid","name":"demo"},"spec":{"version":"1.0.0"}}]}`))
 		case strings.HasSuffix(r.URL.Path, "/clone"):
-			// 201, not 200: the generated client only reads the payload on the
-			// status the spec declares, so a 200 here yields a nil UID and the
-			// path stops before the update this test is about.
+			// 201: the generated client ignores the body on a 200.
 			w.WriteHeader(http.StatusCreated)
 			_, _ = w.Write([]byte(`{"uid":"cloned-uid"}`))
 		case r.Method == http.MethodGet && strings.Contains(r.URL.Path, "/clusterprofiles/"):
-			// The stored profile the clone produced: two packs that each own a
-			// manifest called "namespace". This is the shape that used to
-			// collapse.
+			// Stored profile after the clone: two packs, each with a "namespace" manifest.
 			_, _ = w.Write([]byte(`{
 			  "metadata":{"uid":"cloned-uid","name":"demo"},
 			  "spec":{"version":"1.0.1","published":{"cloudType":"all","type":"add-on","profileVersion":"1.0.1",
@@ -112,8 +93,7 @@ func startPaletteFake(t *testing.T, existing map[string]string) (*client.V1Clien
 	return client.New(client.WithPaletteURI(u.Host), client.WithSchemes([]string{u.Scheme})), fake
 }
 
-// enableImmutableProfiles flips the feature preview for one test and restores it,
-// so ordering between tests cannot change behaviour.
+// enableImmutableProfiles turns on the feature preview and restores it after the test.
 func enableImmutableProfiles(t *testing.T) {
 	t.Helper()
 	prior, had := ProviderFeaturePreview["immutable-clusterprofiles"]
@@ -127,8 +107,7 @@ func enableImmutableProfiles(t *testing.T) {
 	})
 }
 
-// manifestUIDsByPack reads pack -> manifest -> uid out of an update payload,
-// which is the only place the collapse was visible.
+// manifestUIDsByPack maps pack name to manifest name to UID in an update payload.
 func manifestUIDsByPack(body []byte) map[string]map[string]string {
 	var doc struct {
 		Spec struct {
@@ -157,13 +136,7 @@ func manifestUIDsByPack(body []byte) map[string]map[string]string {
 	return out
 }
 
-// Two packs each shipping a manifest called "namespace" must reach Palette with
-// distinct UIDs. Sharing one means the second write overwrites the first, so one
-// pack's manifest silently never applies, and every later apply fails the
-// immutability check because stored content no longer matches config.
-//
-// Asserted on the payload rather than on getManifestUID, so a reintroduction
-// anywhere between config and wire is caught, not just in that one function.
+// Same-named manifests on two packs must be sent with distinct UIDs.
 func TestCloneCreateSendsDistinctManifestUIDs(t *testing.T) {
 	enableImmutableProfiles(t)
 	c, fake := startPaletteFake(t, nil)
@@ -204,9 +177,7 @@ func TestCloneCreateSendsDistinctManifestUIDs(t *testing.T) {
 	// Resource CRUDs take the provider meta, not a bare client.
 	_ = resourceClusterProfileCreate(context.Background(), d, &ProviderMeta{Project: c, Tenant: c})
 
-	// Fails rather than skips. A change that stops the clone path reaching the
-	// update would otherwise hide behind a skip, and the whole point of this
-	// test is that the update carries the right UIDs.
+	// Fail rather than skip if no update is sent.
 	body := fake.firstBody(http.MethodPut, "/clusterprofiles/")
 	if body == nil {
 		t.Fatalf("the clone path never sent a profile update; trace was %v", fake.trace())
