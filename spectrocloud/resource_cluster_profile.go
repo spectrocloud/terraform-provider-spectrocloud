@@ -1197,7 +1197,7 @@ func toClusterProfilePackUpdateWithResolution(pSrc interface{}, packs []*models.
 		manifests = append(manifests, &models.V1ManifestRefUpdateEntity{
 			Content: strings.TrimSpace(m["content"].(string)),
 			Name:    types.Ptr(m["name"].(string)),
-			UID:     getManifestUID(m["name"].(string), packs),
+			UID:     getManifestUID(pName, m["name"].(string), packs),
 		})
 	}
 	pack.Manifests = manifests
@@ -1205,8 +1205,12 @@ func toClusterProfilePackUpdateWithResolution(pSrc interface{}, packs []*models.
 	return pack, nil
 }
 
-func getManifestUID(name string, packs []*models.V1PackRef) string {
+// getManifestUID returns the UID of the named manifest on the named pack, or "" if that pack does not have it.
+func getManifestUID(packName, name string, packs []*models.V1PackRef) string {
 	for _, pack := range packs {
+		if pack.Name == nil || *pack.Name != packName {
+			continue
+		}
 		for _, manifest := range pack.Manifests {
 			if manifest.Name == name {
 				return manifest.UID
