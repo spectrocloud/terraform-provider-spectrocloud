@@ -125,8 +125,6 @@ func New(version string) func() *schema.Provider {
 			ResourcesMap: map[string]*schema.Resource{
 				"spectrocloud_team": resourceTeam(),
 
-				"spectrocloud_project": resourceProject(),
-
 				"spectrocloud_macros": resourceMacros(),
 
 				"spectrocloud_filter": resourceFilter(),

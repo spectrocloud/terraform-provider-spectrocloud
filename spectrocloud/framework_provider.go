@@ -194,8 +194,12 @@ func (p *frameworkProvider) DataSources(context.Context) []func() datasource.Dat
 	}
 }
 
+// Resources lists the resources served by the Framework provider. Move a resource
+// here and remove it from the SDK v2 ResourcesMap in the same change.
 func (p *frameworkProvider) Resources(context.Context) []func() resource.Resource {
-	return nil
+	return []func() resource.Resource{
+		NewProjectResource,
+	}
 }
 
 // resolveFrameworkSettings applies the same precedence as the SDK v2 provider:

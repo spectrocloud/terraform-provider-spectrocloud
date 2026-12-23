@@ -257,7 +257,7 @@ func testResourceCRUDNegative(t *testing.T, op string, prepare func() *schema.Re
 }
 
 func TestHandleReadError_NotFound(t *testing.T) {
-	resource := resourceProject().TestResourceData()
+	resource := resourceTeam().TestResourceData()
 
 	resource.SetId("something")
 
@@ -272,7 +272,7 @@ func TestHandleReadError_NotFound(t *testing.T) {
 }
 
 func TestHandleReadError_OtherError(t *testing.T) {
-	resource := resourceProject().TestResourceData()
+	resource := resourceTeam().TestResourceData()
 
 	err := fmt.Errorf("unexpected error")
 

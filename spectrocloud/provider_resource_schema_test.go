@@ -13,12 +13,6 @@ func prepareTeamTestData(id string) *schema.ResourceData {
 	return d
 }
 
-func prepareProjectTestData(id string) *schema.ResourceData {
-	d := resourceProject().TestResourceData()
-	d.SetId(id)
-	return d
-}
-
 func prepareApplicationProfileTestData(id string) *schema.ResourceData {
 	d := resourceApplicationProfile().TestResourceData()
 	d.SetId(id)
@@ -236,11 +230,6 @@ func prepareWorkspaceTestData(id string) *schema.ResourceData {
 func TestResourceTeam(t *testing.T) {
 	testData := prepareTeamTestData("test-id")
 	// assert id is the same
-	assert.Equal(t, "test-id", testData.Id())
-}
-
-func TestResourceProject(t *testing.T) {
-	testData := prepareProjectTestData("test-id")
 	assert.Equal(t, "test-id", testData.Id())
 }
 
