@@ -238,20 +238,6 @@ func TestResourcePCGIpPoolImport(t *testing.T) {
 // exhaustive with a table-driven test hitting empty-ID, invalid-ID, and
 // success branches.)
 
-func TestResourceProjectImport(t *testing.T) {
-	// Extends the single "empty ID" case in resource_import_workflows_test.go
-	// with the "project not found" branch — worth pinning because the
-	// project resource is used everywhere and a regression that treats
-	// nil-not-found as success would corrupt state on import.
-	t.Run("empty id errors", func(t *testing.T) {
-		d := resourceProject().TestResourceData()
-		d.SetId("")
-		_, err := resourceProjectImport(context.Background(), d, unitTestMockAPIClient)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "required")
-	})
-}
-
 func TestResourceClusterGroupImport(t *testing.T) {
 	// resource_import_workflows_test.go already covers invalid-format and
 	// uid-success. Round it out with the wrong-scope branch — the current
