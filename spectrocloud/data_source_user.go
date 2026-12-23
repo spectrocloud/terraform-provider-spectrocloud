@@ -3,25 +3,48 @@ package spectrocloud
 import (
 	"context"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
-func dataSourceUser() *schema.Resource {
-	return &schema.Resource{
-		ReadContext: dataSourceUserRead,
-		Description: "Data source for looking up a user by ID or email address.",
+var (
+	_ datasource.DataSource              = &userDataSource{}
+	_ datasource.DataSourceWithConfigure = &userDataSource{}
+)
 
-		Schema: map[string]*schema.Schema{
-			"id": {
-				Type:          schema.TypeString,
-				Computed:      true,
-				Optional:      true,
-				ConflictsWith: []string{"email"},
-				Description:   "The unique ID of the user. If provided, `email` cannot be used.",
+// NewUserDataSource returns the spectrocloud_user data source.
+func NewUserDataSource() datasource.DataSource {
+	return &userDataSource{}
+}
+
+type userDataSource struct {
+	frameworkDataSource
+}
+
+type userDataSourceModel struct {
+	ID    types.String `tfsdk:"id"`
+	Email types.String `tfsdk:"email"`
+}
+
+func (d *userDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_user"
+}
+
+func (d *userDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		Description: "Data source for looking up a user by ID or email address.",
+		Attributes: map[string]schema.Attribute{
+			"id": schema.StringAttribute{
+				Computed:    true,
+				Optional:    true,
+				Description: "The unique ID of the user. If provided, `email` cannot be used.",
+				Validators:  []validator.String{stringvalidator.ConflictsWith(path.MatchRoot("email"))},
 			},
-			"email": {
-				Type:        schema.TypeString,
+			"email": schema.StringAttribute{
 				Optional:    true,
 				Description: "The email address of the user. If provided, `id` cannot be used.",
 			},
@@ -29,19 +52,31 @@ func dataSourceUser() *schema.Resource {
 	}
 }
 
-func dataSourceUserRead(_ context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	c := getV1ClientWithResourceContext(m, "")
-	var diags diag.Diagnostics
+func (d *userDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
+	d.configure(req, resp)
+}
 
-	if v, ok := d.GetOk("email"); ok {
-		user, err := c.GetUserByEmail(v.(string))
-		if err != nil {
-			return handleReadError(d, err, diags)
-		}
-		d.SetId(user.Metadata.UID)
-		if err := d.Set("email", user.Spec.EmailID); err != nil {
-			return diag.FromErr(err)
-		}
+func (d *userDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	var cfg userDataSourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() || !d.providerConfigured(&resp.Diagnostics) {
+		return
 	}
-	return diags
+
+	// Only `email` looks a user up; with no email the result is empty, as it was
+	// with the SDK v2 data source (see projectDataSource.Read).
+	email := cfg.Email.ValueString()
+	if email == "" {
+		noResult(ctx, resp)
+		return
+	}
+	user, err := d.client("").GetUserByEmail(email)
+	if err != nil {
+		readFailed(ctx, resp, err)
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &userDataSourceModel{
+		ID:    types.StringValue(user.Metadata.UID),
+		Email: types.StringValue(user.Spec.EmailID),
+	})...)
 }

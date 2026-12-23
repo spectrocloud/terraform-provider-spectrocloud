@@ -119,19 +119,6 @@ func TestClusterCustomCloudImport_InvalidFormat(t *testing.T) {
 // Non-cluster resource imports — one t.Run per resource, error-branch only
 // ---------------------------------------------------------------------------
 
-func TestResourceTeamImport(t *testing.T) {
-	t.Run("uid lookup succeeds", func(t *testing.T) {
-		// Mock returns a fixed team for any GET /v1/teams/{uid}, so any
-		// non-empty ID exercises the happy path.
-		d := resourceTeam().TestResourceData()
-		d.SetId("team-123")
-		got, err := resourceTeamImport(context.Background(), d, unitTestMockAPIClient)
-		require.NoError(t, err)
-		require.Len(t, got, 1)
-		assert.Equal(t, "team-name", got[0].Get("name"))
-	})
-}
-
 func TestResourceFilterImport(t *testing.T) {
 	t.Run("empty id errors", func(t *testing.T) {
 		d := resourceFilter().TestResourceData()
@@ -178,26 +165,6 @@ func TestResourceSSHKeyImport(t *testing.T) {
 	})
 }
 
-func TestResourceRegistryHelmImport(t *testing.T) {
-	t.Run("empty id errors", func(t *testing.T) {
-		d := resourceRegistryHelm().TestResourceData()
-		d.SetId("")
-		_, err := resourceRegistryHelmImport(context.Background(), d, unitTestMockAPIClient)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "required")
-	})
-}
-
-func TestResourceRegistryOciImport(t *testing.T) {
-	t.Run("empty id errors", func(t *testing.T) {
-		d := resourceRegistryOciEcr().TestResourceData()
-		d.SetId("")
-		_, err := resourceRegistryOciImport(context.Background(), d, unitTestMockAPIClient)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "required")
-	})
-}
-
 func TestResourcePCGDNSMapImport(t *testing.T) {
 	t.Run("empty id errors", func(t *testing.T) {
 		d := resourcePrivateCloudGatewayDNSMap().TestResourceData()
@@ -238,20 +205,6 @@ func TestResourcePCGIpPoolImport(t *testing.T) {
 // exhaustive with a table-driven test hitting empty-ID, invalid-ID, and
 // success branches.)
 
-func TestResourceProjectImport(t *testing.T) {
-	// Extends the single "empty ID" case in resource_import_workflows_test.go
-	// with the "project not found" branch — worth pinning because the
-	// project resource is used everywhere and a regression that treats
-	// nil-not-found as success would corrupt state on import.
-	t.Run("empty id errors", func(t *testing.T) {
-		d := resourceProject().TestResourceData()
-		d.SetId("")
-		_, err := resourceProjectImport(context.Background(), d, unitTestMockAPIClient)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "required")
-	})
-}
-
 func TestResourceClusterGroupImport(t *testing.T) {
 	// resource_import_workflows_test.go already covers invalid-format and
 	// uid-success. Round it out with the wrong-scope branch — the current
@@ -264,26 +217,6 @@ func TestResourceClusterGroupImport(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "invalid import ID format")
 	})
-}
-
-// ---------------------------------------------------------------------------
-// Cloud account imports — resourceAccountAwsImport / resourceAccountGcpImport
-// share GetCommonAccount, which validates that d.Id() and the cloud kind
-// resolve. Empty ID → error.
-// ---------------------------------------------------------------------------
-
-func TestResourceAccountAwsImport_EmptyID(t *testing.T) {
-	d := resourceCloudAccountAws().TestResourceData()
-	d.SetId("")
-	_, err := resourceAccountAwsImport(context.Background(), d, unitTestMockAPIClient)
-	require.Error(t, err)
-}
-
-func TestResourceAccountGcpImport_EmptyID(t *testing.T) {
-	d := resourceCloudAccountGcp().TestResourceData()
-	d.SetId("")
-	_, err := resourceAccountGcpImport(context.Background(), d, unitTestMockAPIClient)
-	require.Error(t, err)
 }
 
 // ---------------------------------------------------------------------------

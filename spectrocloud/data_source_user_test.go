@@ -1,38 +1,35 @@
 package spectrocloud
 
 import (
-	"context"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-	"github.com/stretchr/testify/assert"
 	"testing"
+
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	"github.com/stretchr/testify/assert"
 )
 
-func prepareBaseUserResourceData() *schema.ResourceData {
-	d := dataSourceUser().TestResourceData()
-	err := d.Set("email", "test@spectrocloud.com")
-	if err != nil {
-		return nil
+func TestUserDataSourceReadByEmail(t *testing.T) {
+	resp := readFrameworkDataSource(t, NewUserDataSource(), unitTestMockAPIClient,
+		map[string]tftypes.Value{"email": strVal("test@spectrocloud.com")})
+
+	requireNoDiags(t, resp)
+	assert.Equal(t, "12345", stateString(t, resp, "id"))
+	assert.Equal(t, "test@spectrocloud.com", stateString(t, resp, "email"))
+}
+
+func TestUserDataSourceReadNotFound(t *testing.T) {
+	resp := readFrameworkDataSource(t, NewUserDataSource(), unitTestMockAPINegativeClient,
+		map[string]tftypes.Value{"email": strVal("test@spectrocloud.com")})
+
+	requireErrorContains(t, resp, "User not found")
+}
+
+func TestUserDataSourceReadWithoutEmailIsEmpty(t *testing.T) {
+	for name, config := range map[string]map[string]tftypes.Value{
+		"only id": {"id": strVal("12345")},
+		"neither": nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			requireNoResult(t, readFrameworkDataSource(t, NewUserDataSource(), unitTestMockAPIClient, config))
+		})
 	}
-	return d
-}
-
-func TestDataSourceUserRead(t *testing.T) {
-	// Initialize ResourceData with a test email
-	resourceData := prepareBaseUserResourceData()
-
-	// Call the dataSourceUserRead function
-	diags := dataSourceUserRead(context.Background(), resourceData, unitTestMockAPIClient)
-
-	// Assertions
-	assert.Equal(t, "12345", resourceData.Id())
-	assert.NoError(t, resourceData.Set("email", "test@spectrocloud.com"))
-	assert.Empty(t, diags)
-}
-
-func TestDataSourceUserNegativeRead(t *testing.T) {
-	// Initialize ResourceData with a test email
-	resourceData := prepareBaseUserResourceData()
-	// Call the dataSourceUserRead function
-	diags := dataSourceUserRead(context.Background(), resourceData, unitTestMockAPINegativeClient)
-	assertFirstDiagMessage(t, diags, "User not found")
 }

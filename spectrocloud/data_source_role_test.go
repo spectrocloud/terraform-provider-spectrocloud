@@ -1,36 +1,45 @@
 package spectrocloud
 
 import (
-	"context"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-	"github.com/stretchr/testify/assert"
 	"testing"
+
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	"github.com/stretchr/testify/assert"
 )
 
-func prepareBaseRoleResourceData() *schema.ResourceData {
-	d := dataSourceRole().TestResourceData()
-	err := d.Set("name", "test-role")
-	if err != nil {
-		return nil
-	}
-	return d
+func TestRoleDataSourceReadByName(t *testing.T) {
+	resp := readFrameworkDataSource(t, NewRoleDataSource(), unitTestMockAPIClient,
+		map[string]tftypes.Value{"name": strVal("test-role")})
+
+	requireNoDiags(t, resp)
+	assert.Equal(t, "test-role", stateString(t, resp, "name"))
+	assert.NotEmpty(t, stateString(t, resp, "id"))
+	assert.NotNil(t, stateStrings(t, resp, "permissions"), "permissions must be a known set")
 }
 
-func TestDataSourceRoleRead(t *testing.T) {
-	d := prepareBaseRoleResourceData()
-	diags := dataSourceRoleRead(context.Background(), d, unitTestMockAPIClient)
-	assert.Empty(t, diags)
+func TestRoleDataSourceReadByID(t *testing.T) {
+	byName := readFrameworkDataSource(t, NewRoleDataSource(), unitTestMockAPIClient,
+		map[string]tftypes.Value{"name": strVal("test-role")})
+	requireNoDiags(t, byName)
+
+	resp := readFrameworkDataSource(t, NewRoleDataSource(), unitTestMockAPIClient,
+		map[string]tftypes.Value{"id": strVal(stateString(t, byName, "id"))})
+	requireNoDiags(t, resp)
+	assert.Equal(t, stateString(t, byName, "name"), stateString(t, resp, "name"))
 }
 
-func TestDataSourceRoleErrorRead(t *testing.T) {
-	d := prepareBaseRoleResourceData()
-	_ = d.Set("name", "test-role-invalid")
-	diags := dataSourceRoleRead(context.Background(), d, unitTestMockAPIClient)
-	assertFirstDiagMessage(t, diags, "role 'test-role-invalid' not found")
+func TestRoleDataSourceReadNotFound(t *testing.T) {
+	resp := readFrameworkDataSource(t, NewRoleDataSource(), unitTestMockAPIClient,
+		map[string]tftypes.Value{"name": strVal("test-role-invalid")})
+	requireErrorSummary(t, resp, "role 'test-role-invalid' not found")
 }
 
-func TestDataSourceRoleNegativeRead(t *testing.T) {
-	d := prepareBaseRoleResourceData()
-	diags := dataSourceRoleRead(context.Background(), d, unitTestMockAPINegativeClient)
-	assertFirstDiagMessage(t, diags, "No roles are found")
+func TestRoleDataSourceReadNegative(t *testing.T) {
+	resp := readFrameworkDataSource(t, NewRoleDataSource(), unitTestMockAPINegativeClient,
+		map[string]tftypes.Value{"name": strVal("test-role")})
+	requireErrorContains(t, resp, "No roles are found")
+}
+
+func TestRoleDataSourceReadNeitherIsEmpty(t *testing.T) {
+	requireNoResult(t, readFrameworkDataSource(t, NewRoleDataSource(), unitTestMockAPIClient, nil))
 }

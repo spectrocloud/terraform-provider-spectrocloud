@@ -2,43 +2,67 @@ package spectrocloud
 
 import (
 	"context"
-	"fmt"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
 )
 
-func dataSourceCloudAccountApacheCloudStack() *schema.Resource {
-	return &schema.Resource{
-		ReadContext: dataSourceCloudAccountApacheCloudStackRead,
-		Description: "Data source for looking up an Apache CloudStack cloud account by ID or name.",
+var (
+	_ datasource.DataSource                     = &cloudAccountApacheCloudStackDataSource{}
+	_ datasource.DataSourceWithConfigure        = &cloudAccountApacheCloudStackDataSource{}
+	_ datasource.DataSourceWithConfigValidators = &cloudAccountApacheCloudStackDataSource{}
+)
 
-		Schema: map[string]*schema.Schema{
-			"id": {
-				Type:         schema.TypeString,
-				Optional:     true,
-				Computed:     true,
-				ExactlyOneOf: []string{"id", "name"},
-				Description:  "The unique ID of the Apache CloudStack cloud account. Either `id` or `name` must be provided, but not both.",
+// NewCloudAccountApacheCloudStackDataSource returns the spectrocloud_cloudaccount_apache_cloudstack data source.
+func NewCloudAccountApacheCloudStackDataSource() datasource.DataSource {
+	return &cloudAccountApacheCloudStackDataSource{}
+}
+
+type cloudAccountApacheCloudStackDataSource struct {
+	frameworkDataSource
+}
+
+type cloudAccountApacheCloudStackDataSourceModel struct {
+	ID                    types.String `tfsdk:"id"`
+	Name                  types.String `tfsdk:"name"`
+	Context               types.String `tfsdk:"context"`
+	PrivateCloudGatewayID types.String `tfsdk:"private_cloud_gateway_id"`
+}
+
+var cloudAccountApacheCloudStackLookup = cloudAccountLookup[*models.V1CloudStackAccount]{
+	meta:            func(a *models.V1CloudStackAccount) *models.V1ObjectMeta { return a.Metadata },
+	multipleSummary: "Found multiple cloud accounts",
+	multipleDetail:  "more than 1 account found for name - '%s'. Kindly re-try with `context` set, Allowed value `project` or `tenant`",
+	notFoundSummary: "Unable to find Apache CloudStack cloud account",
+	notFoundDetail:  "Unable to find the specified Apache CloudStack cloud account",
+}
+
+func (d *cloudAccountApacheCloudStackDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_cloudaccount_apache_cloudstack"
+}
+
+func (d *cloudAccountApacheCloudStackDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		Description: "Data source for looking up an Apache CloudStack cloud account by ID or name.",
+		Attributes: map[string]schema.Attribute{
+			"id": schema.StringAttribute{
+				Optional:    true,
+				Computed:    true,
+				Description: "The unique ID of the Apache CloudStack cloud account. Either `id` or `name` must be provided, but not both.",
 			},
-			"name": {
-				Type:         schema.TypeString,
-				Optional:     true,
-				Computed:     true,
-				ExactlyOneOf: []string{"id", "name"},
-				Description:  "The name of the Apache CloudStack cloud account. Either `id` or `name` must be provided, but not both.",
+			"name": schema.StringAttribute{
+				Optional:    true,
+				Computed:    true,
+				Description: "The name of the Apache CloudStack cloud account. Either `id` or `name` must be provided, but not both.",
 			},
-			"context": {
-				Type:         schema.TypeString,
-				Optional:     true,
-				Default:      "",
-				ValidateFunc: validation.StringInSlice([]string{"", "project", "tenant"}, false),
-				Description:  "The context of the account. Allowed values are `project` or `tenant` or ``. ",
+			"context": schema.StringAttribute{
+				Optional:    true,
+				Validators:  cloudAccountContextValidators(),
+				Description: "The context of the account. Allowed values are `project` or `tenant` or ``. ",
 			},
-			"private_cloud_gateway_id": {
-				Type:        schema.TypeString,
+			"private_cloud_gateway_id": schema.StringAttribute{
 				Computed:    true,
 				Description: "The ID of the Private Cloud Gateway associated with this Apache CloudStack cloud account.",
 			},
@@ -46,71 +70,36 @@ func dataSourceCloudAccountApacheCloudStack() *schema.Resource {
 	}
 }
 
-func dataSourceCloudAccountApacheCloudStackRead(_ context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	c := getV1ClientWithResourceContext(m, "")
+func (d *cloudAccountApacheCloudStackDataSource) ConfigValidators(context.Context) []datasource.ConfigValidator {
+	return cloudAccountConfigValidators()
+}
 
-	var diags diag.Diagnostics
+func (d *cloudAccountApacheCloudStackDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
+	d.configure(req, resp)
+}
 
-	accounts, err := c.GetCloudAccountsCloudStack()
+func (d *cloudAccountApacheCloudStackDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	var cfg cloudAccountApacheCloudStackDataSourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() || !d.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+
+	accounts, err := d.client("").GetCloudAccountsCloudStack()
 	if err != nil {
-		return handleReadError(d, err, diags)
+		readFailed(ctx, resp, err)
+		return
+	}
+	account, ok := cloudAccountApacheCloudStackLookup.find(accounts, cfg.ID.ValueString(), cfg.Name.ValueString(), cfg.Context.ValueString(), &resp.Diagnostics)
+	if !ok {
+		return
 	}
 
-	var account *models.V1CloudStackAccount
-	filteredAccounts := make([]*models.V1CloudStackAccount, 0)
-	for _, a := range accounts {
-		if v, ok := d.GetOk("id"); ok && v.(string) == a.Metadata.UID {
-			account = a
-			break
-		} else if v, ok := d.GetOk("name"); ok && v.(string) == a.Metadata.Name {
-			filteredAccounts = append(filteredAccounts, a)
-		}
-	}
-
-	if len(filteredAccounts) > 1 {
-		if accContext, ok := d.GetOk("context"); ok && accContext != "" {
-			for _, ac := range filteredAccounts {
-				if ac.Metadata.Annotations["scope"] == accContext {
-					account = ac
-					break
-				}
-			}
-		} else {
-			diags = append(diags, diag.Diagnostic{
-				Severity: diag.Error,
-				Summary:  "Found multiple cloud accounts",
-				Detail:   fmt.Sprintf("more than 1 account found for name - '%s'. Kindly re-try with `context` set, Allowed value `project` or `tenant`", d.Get("name").(string)),
-			})
-			return diags
-		}
-	} else if len(filteredAccounts) == 1 {
-		for _, a := range filteredAccounts {
-			account = a
-			break
-		}
-	}
-
-	if account == nil {
-		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Error,
-			Summary:  "Unable to find Apache CloudStack cloud account",
-			Detail:   "Unable to find the specified Apache CloudStack cloud account",
-		})
-		return diags
-	}
-
-	d.SetId(account.Metadata.UID)
-	if err := d.Set("name", account.Metadata.Name); err != nil {
-		return diag.FromErr(err)
-	}
-	privateCloudGatewayID := ""
-	if account.Metadata != nil && account.Metadata.Annotations != nil {
-		if v, ok := account.Metadata.Annotations[OverlordUID]; ok {
-			privateCloudGatewayID = v
-		}
-	}
-	if err := d.Set("private_cloud_gateway_id", privateCloudGatewayID); err != nil {
-		return diag.FromErr(err)
-	}
-	return diags
+	// context is null when not set or empty (the SDK v2 provider stored "" as null).
+	resp.Diagnostics.Append(resp.State.Set(ctx, &cloudAccountApacheCloudStackDataSourceModel{
+		ID:                    types.StringValue(account.Metadata.UID),
+		Name:                  types.StringValue(account.Metadata.Name),
+		Context:               cloudAccountContextState(cfg.Context),
+		PrivateCloudGatewayID: types.StringValue(privateCloudGatewayID(account.Metadata)),
+	})...)
 }

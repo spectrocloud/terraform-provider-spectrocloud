@@ -2,56 +2,72 @@ package spectrocloud
 
 import (
 	"context"
-	"github.com/spectrocloud/palette-sdk-go/api/models"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/spectrocloud/palette-sdk-go/api/models"
 )
 
 const APPLIANCE_STATUS_DESC = "The status of the appliance. Supported values are: 'ready', 'in-use', and 'unpaired'. "
 const APPLIANCE_HEALTH_DESC = "The health of the appliance. Supported values are: 'healthy', and 'unhealthy'. "
 const ARCH_DESC = "The architecture of the appliance. Supported values are: 'amd64', and  'arm64'. "
 
-func dataSourceAppliance() *schema.Resource {
-	return &schema.Resource{
-		ReadContext: dataSourceApplianceRead,
+var (
+	_ datasource.DataSource                     = &applianceDataSource{}
+	_ datasource.DataSourceWithConfigure        = &applianceDataSource{}
+	_ datasource.DataSourceWithConfigValidators = &applianceDataSource{}
+)
 
+// NewApplianceDataSource returns the spectrocloud_appliance data source.
+func NewApplianceDataSource() datasource.DataSource {
+	return &applianceDataSource{}
+}
+
+type applianceDataSource struct {
+	frameworkDataSource
+}
+
+type applianceDataSourceModel struct {
+	ID           types.String `tfsdk:"id"`
+	Name         types.String `tfsdk:"name"`
+	Tags         types.Map    `tfsdk:"tags"`
+	Status       types.String `tfsdk:"status"`
+	Health       types.String `tfsdk:"health"`
+	Architecture types.String `tfsdk:"architecture"`
+}
+
+func (d *applianceDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_appliance"
+}
+
+func (d *applianceDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	resp.Schema = schema.Schema{
 		Description: "Provides details about a single appliance used for Edge Native cluster provisioning.",
-		Schema: map[string]*schema.Schema{
-			"id": {
-				Type:         schema.TypeString,
-				Description:  "ID of the appliance registered in Palette.",
-				Optional:     true,
-				Computed:     true,
-				ForceNew:     true,
-				ExactlyOneOf: []string{"id", "name"},
-			},
-			"name": {
-				Type:        schema.TypeString,
+		Attributes: map[string]schema.Attribute{
+			"id": schema.StringAttribute{
 				Optional:    true,
-				ForceNew:    true,
+				Computed:    true,
+				Description: "ID of the appliance registered in Palette.",
+			},
+			"name": schema.StringAttribute{
+				Optional:    true,
 				Description: "The name of the appliance. ",
 			},
-			"tags": {
-				Type:     schema.TypeMap,
-				Computed: true,
-				Elem: &schema.Schema{
-					Type: schema.TypeString,
-				},
+			"tags": schema.MapAttribute{
+				Computed:    true,
+				ElementType: types.StringType,
 				Description: "The tags of the appliance.",
 			},
-			"status": {
-				Type:        schema.TypeString,
+			"status": schema.StringAttribute{
 				Computed:    true,
 				Description: APPLIANCE_STATUS_DESC,
 			},
-			"health": {
-				Type:        schema.TypeString,
+			"health": schema.StringAttribute{
 				Computed:    true,
 				Description: APPLIANCE_HEALTH_DESC,
 			},
-			"architecture": {
-				Type:        schema.TypeString,
+			"architecture": schema.StringAttribute{
 				Computed:    true,
 				Description: ARCH_DESC,
 			},
@@ -59,54 +75,62 @@ func dataSourceAppliance() *schema.Resource {
 	}
 }
 
-func dataSourceApplianceRead(_ context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	c := getV1ClientWithResourceContext(m, "")
-	var diags diag.Diagnostics
-	var err error
+func (d *applianceDataSource) ConfigValidators(context.Context) []datasource.ConfigValidator {
+	return cloudAccountConfigValidators() // exactly one of id and name
+}
+
+func (d *applianceDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
+	d.configure(req, resp)
+}
+
+func (d *applianceDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	var cfg applianceDataSourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() || !d.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+
+	c := d.client("")
 	var appliance *models.V1EdgeHostDevice
-	if id, okId := d.GetOk("id"); okId {
-		appliance, err = c.GetAppliance(id.(string))
-		if err != nil {
-			return handleReadError(d, err, diags)
+	var err error
+	if id := cfg.ID.ValueString(); id != "" {
+		if appliance, err = c.GetAppliance(id); err != nil {
+			readFailed(ctx, resp, err)
+			return
 		}
 	}
-	if name, okName := d.GetOk("name"); okName {
-		appliance, err = c.GetApplianceByName(name.(string), nil, "", "", "")
-		if err != nil {
-			return handleReadError(d, err, diags)
+	if name := cfg.Name.ValueString(); name != "" {
+		if appliance, err = c.GetApplianceByName(name, nil, "", "", ""); err != nil {
+			readFailed(ctx, resp, err)
+			return
 		}
 	}
-	if appliance != nil {
-		d.SetId(appliance.Metadata.UID)
-		err = d.Set("name", appliance.Metadata.Name)
-		if err != nil {
-			return diag.FromErr(err)
-		}
-		err = d.Set("tags", flattenTagsMap(appliance.Metadata.Labels))
-		if err != nil {
-			return diag.FromErr(err)
-		}
+	if appliance == nil {
+		noResult(ctx, resp)
+		return
+	}
 
-		if appliance.Status != nil {
-			err = d.Set("status", appliance.Status.State)
-			if err != nil {
-				return diag.FromErr(err)
-			}
-		}
-
-		if appliance.Status != nil && appliance.Status.Health != nil {
-			err = d.Set("health", appliance.Status.Health.State)
-			if err != nil {
-				return diag.FromErr(err)
-			}
-		}
-
-		if appliance.Spec != nil && appliance.Spec.Device != nil && appliance.Spec.Device.ArchType != nil {
-			err = d.Set("architecture", *appliance.Spec.Device.ArchType)
-			if err != nil {
-				return diag.FromErr(err)
-			}
+	state := applianceDataSourceModel{
+		ID:           types.StringValue(appliance.Metadata.UID),
+		Name:         types.StringValue(appliance.Metadata.Name),
+		Tags:         types.MapNull(types.StringType),
+		Status:       types.StringNull(),
+		Health:       types.StringNull(),
+		Architecture: types.StringNull(),
+	}
+	if labels := flattenTagsMap(appliance.Metadata.Labels); labels != nil {
+		tags, diags := types.MapValueFrom(ctx, types.StringType, labels)
+		resp.Diagnostics.Append(diags...)
+		state.Tags = tags
+	}
+	if appliance.Status != nil {
+		state.Status = types.StringValue(appliance.Status.State)
+		if appliance.Status.Health != nil {
+			state.Health = types.StringValue(appliance.Status.Health.State)
 		}
 	}
-	return diags
+	if appliance.Spec != nil && appliance.Spec.Device != nil && appliance.Spec.Device.ArchType != nil {
+		state.Architecture = types.StringValue(*appliance.Spec.Device.ArchType)
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }

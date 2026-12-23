@@ -41,3 +41,9 @@ func addonDeploymentResourceDisabled() bool {
 func addonDeploymentResourceDisabledError() error {
 	return errors.New(addonDeploymentResourceDisabledMessage)
 }
+
+// setFeatureFlags applies the provider's feature_flag settings. Flags that are
+// absent are reset to their default (disabled/false).
+func setFeatureFlags(flags map[string]bool) {
+	disableAddonDeploymentResource = flags[featureFlagDisableAddonDeploymentResource]
+}

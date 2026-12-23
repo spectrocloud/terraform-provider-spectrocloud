@@ -2,50 +2,62 @@ package spectrocloud
 
 import (
 	"context"
-	"fmt"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
+	"github.com/spectrocloud/palette-sdk-go/client/herr"
 )
 
-func resourceCloudAccountMaas() *schema.Resource {
-	return &schema.Resource{
-		CreateContext: resourceCloudAccountMaasCreate,
-		ReadContext:   resourceCloudAccountMaasRead,
-		UpdateContext: resourceCloudAccountMaasUpdate,
-		DeleteContext: resourceCloudAccountMaasDelete,
-		Importer: &schema.ResourceImporter{
-			StateContext: resourceAccountMaasImport,
-		},
+var (
+	_ resource.Resource                = &cloudAccountMaasResource{}
+	_ resource.ResourceWithConfigure   = &cloudAccountMaasResource{}
+	_ resource.ResourceWithImportState = &cloudAccountMaasResource{}
+)
+
+// NewCloudAccountMaasResource returns the spectrocloud_cloudaccount_maas resource.
+func NewCloudAccountMaasResource() resource.Resource {
+	return &cloudAccountMaasResource{}
+}
+
+type cloudAccountMaasResource struct {
+	frameworkResource
+}
+
+type cloudAccountMaasResourceModel struct {
+	ID                    types.String `tfsdk:"id"`
+	Name                  types.String `tfsdk:"name"`
+	Context               types.String `tfsdk:"context"`
+	PrivateCloudGatewayID types.String `tfsdk:"private_cloud_gateway_id"`
+	MaasAPIEndpoint       types.String `tfsdk:"maas_api_endpoint"`
+	MaasAPIKey            types.String `tfsdk:"maas_api_key"`
+}
+
+func (r *cloudAccountMaasResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_cloudaccount_maas"
+}
+
+func (r *cloudAccountMaasResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
+	resp.Schema = schema.Schema{
 		Description: "Resource for managing MaaS cloud accounts in Spectro Cloud.",
-		Schema: map[string]*schema.Schema{
-			"name": {
-				Type:        schema.TypeString,
+		Attributes: map[string]schema.Attribute{
+			"id": resourceIDAttribute(),
+			"name": schema.StringAttribute{
 				Required:    true,
 				Description: "Name of the MAAS cloud account.",
 			},
-			"context": {
-				Type:         schema.TypeString,
-				Optional:     true,
-				Default:      "project",
-				ValidateFunc: validation.StringInSlice([]string{"", "project", "tenant"}, false),
-				Description: "The context of the MAAS configuration. " +
-					"Allowed values are `project` or `tenant`. Default value is `project`. " + PROJECT_NAME_NUANCE,
-			},
-			"private_cloud_gateway_id": {
-				Type:        schema.TypeString,
+			"context": accountContextAttribute("The context of the MAAS configuration. " +
+				"Allowed values are `project` or `tenant`. Default value is `project`. " + PROJECT_NAME_NUANCE),
+			"private_cloud_gateway_id": schema.StringAttribute{
 				Required:    true,
 				Description: "ID of the private cloud gateway that is used to connect to the MAAS cloud.",
 			},
-			"maas_api_endpoint": {
-				Type:        schema.TypeString,
+			"maas_api_endpoint": schema.StringAttribute{
 				Required:    true,
 				Description: "Endpoint of the MAAS API used to connect to the MAAS cloud, for example `http://maas:5240/MAAS`.",
 			},
-			"maas_api_key": {
-				Type:        schema.TypeString,
+			"maas_api_key": schema.StringAttribute{
 				Required:    true,
 				Sensitive:   true,
 				Description: "API key that is used to connect to the MAAS cloud.",
@@ -54,125 +66,106 @@ func resourceCloudAccountMaas() *schema.Resource {
 	}
 }
 
-func resourceCloudAccountMaasCreate(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	resourceContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, resourceContext)
-
-	// Warning or errors can be collected in a slice type
-	var diags diag.Diagnostics
-
-	account := toMaasAccount(d)
-	uid, err := c.CreateCloudAccountMaas(account)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	d.SetId(uid)
-
-	resourceCloudAccountMaasRead(ctx, d, m)
-
-	return diags
+func (r *cloudAccountMaasResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
+	r.configure(req, resp)
 }
 
-func resourceCloudAccountMaasRead(_ context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	resourceContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, resourceContext)
+func (r *cloudAccountMaasResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	var plan cloudAccountMaasResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
+	}
 
-	var diags diag.Diagnostics
-
-	uid := d.Id()
-	account, err := c.GetCloudAccountMaas(uid)
+	uid, err := r.client(accountContext(plan.Context)).CreateCloudAccountMaas(maasAccountEntity("", plan))
 	if err != nil {
-		return handleReadError(d, err, diags)
-	} else if account == nil {
-		// Deleted - Terraform will recreate it
-		d.SetId("")
-		return diags
+		addAPIError(&resp.Diagnostics, err)
+		return
 	}
-
-	if err := d.Set("name", account.Metadata.Name); err != nil {
-		return diag.FromErr(err)
-	}
-	if err := d.Set("private_cloud_gateway_id", account.Metadata.Annotations[OverlordUID]); err != nil {
-		return diag.FromErr(err)
-	}
-
-	if err := d.Set("maas_api_endpoint", *account.Spec.APIEndpoint); err != nil {
-		return diag.FromErr(err)
-	}
-
-	return diags
+	plan.ID = types.StringValue(uid)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
-func resourceCloudAccountMaasUpdate(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	resourceContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, resourceContext)
-
-	// Warning or errors can be collected in a slice type
-	var diags diag.Diagnostics
-
-	account := toMaasAccount(d)
-	err := c.UpdateCloudAccountMaas(account)
-	if err != nil {
-		return diag.FromErr(err)
+func (r *cloudAccountMaasResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var state cloudAccountMaasResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
 	}
 
-	resourceCloudAccountMaasRead(ctx, d, m)
-
-	return diags
-}
-
-func resourceCloudAccountMaasDelete(_ context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	resourceContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, resourceContext)
-
-	var diags diag.Diagnostics
-
-	cloudAccountID := d.Id()
-	err := c.DeleteCloudAccountMaas(cloudAccountID)
+	account, err := r.client(accountContext(state.Context)).GetCloudAccountMaas(state.ID.ValueString())
 	if err != nil {
-		return diag.FromErr(err)
+		if herr.IsNotFound(err) {
+			resp.State.RemoveResource(ctx)
+			return
+		}
+		addAPIError(&resp.Diagnostics, err)
+		return
+	}
+	if account == nil {
+		resp.State.RemoveResource(ctx)
+		return
 	}
 
-	// d.SetId("") is automatically called assuming delete returns no errors
-
-	return diags
+	state.Name = types.StringValue(account.Metadata.Name)
+	state.PrivateCloudGatewayID = types.StringValue(account.Metadata.Annotations[OverlordUID])
+	if account.Spec != nil && account.Spec.APIEndpoint != nil {
+		state.MaasAPIEndpoint = types.StringValue(*account.Spec.APIEndpoint)
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
-func toMaasAccount(d *schema.ResourceData) *models.V1MaasAccount {
-	EndpointVal := d.Get("maas_api_endpoint").(string)
-	KeyVal := d.Get("maas_api_key").(string)
-	account := &models.V1MaasAccount{
+func (r *cloudAccountMaasResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan, state cloudAccountMaasResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+
+	if err := r.client(accountContext(plan.Context)).UpdateCloudAccountMaas(maasAccountEntity(state.ID.ValueString(), plan)); err != nil {
+		addAPIError(&resp.Diagnostics, err)
+		return
+	}
+	plan.ID = state.ID
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+func (r *cloudAccountMaasResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var state cloudAccountMaasResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+	if err := r.client(accountContext(state.Context)).DeleteCloudAccountMaas(state.ID.ValueString()); err != nil {
+		addAPIError(&resp.Diagnostics, err)
+	}
+}
+
+func (r *cloudAccountMaasResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if !r.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+	scope, _, err := parseAccountImportID(req.ID)
+	if err != nil {
+		resp.Diagnostics.AddError(err.Error(), "")
+		return
+	}
+	importCloudAccountState(ctx, r.client(scope), "maas", req.ID, resp)
+}
+
+func maasAccountEntity(uid string, plan cloudAccountMaasResourceModel) *models.V1MaasAccount {
+	endpoint := plan.MaasAPIEndpoint.ValueString()
+	key := plan.MaasAPIKey.ValueString()
+	return &models.V1MaasAccount{
 		Metadata: &models.V1ObjectMeta{
-			Name:        d.Get("name").(string),
-			Annotations: map[string]string{OverlordUID: d.Get("private_cloud_gateway_id").(string)},
-			UID:         d.Id(),
+			Name:        plan.Name.ValueString(),
+			Annotations: map[string]string{OverlordUID: plan.PrivateCloudGatewayID.ValueString()},
+			UID:         uid,
 		},
 		Spec: &models.V1MaasCloudAccount{
-			APIEndpoint: &EndpointVal,
-			APIKey:      &KeyVal,
+			APIEndpoint: &endpoint,
+			APIKey:      &key,
 		},
 	}
-
-	return account
-}
-
-func resourceAccountMaasImport(ctx context.Context, d *schema.ResourceData, m interface{}) ([]*schema.ResourceData, error) {
-	resourceContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, resourceContext)
-
-	err := GetCommonAccount(d, c, "maas")
-	if err != nil {
-		return nil, err
-	}
-
-	diags := resourceCloudAccountMaasRead(ctx, d, m)
-	if diags.HasError() {
-		return nil, fmt.Errorf("could not read cluster for import: %v", diags)
-	}
-
-	// Return the resource data. In most cases, this method is only used to
-	// import one resource at a time, so you should return the resource data
-	// in a slice with a single element.
-	return []*schema.ResourceData{d}, nil
 }

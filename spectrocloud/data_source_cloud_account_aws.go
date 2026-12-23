@@ -2,106 +2,111 @@ package spectrocloud
 
 import (
 	"context"
-	"fmt"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
 )
 
-func dataSourceCloudAccountAws() *schema.Resource {
-	return &schema.Resource{
-		ReadContext: dataSourceCloudAccountAwsRead,
-		Description: "A data source for retrieving information about an AWS cloud account registered in Palette.",
+var (
+	_ datasource.DataSource                     = &cloudAccountAwsDataSource{}
+	_ datasource.DataSourceWithConfigure        = &cloudAccountAwsDataSource{}
+	_ datasource.DataSourceWithConfigValidators = &cloudAccountAwsDataSource{}
+)
 
-		Schema: map[string]*schema.Schema{
-			"id": {
-				Type:         schema.TypeString,
-				Description:  "ID of the AWS cloud account registered in Palette.",
-				Optional:     true,
-				Computed:     true,
-				ExactlyOneOf: []string{"id", "name"},
+// NewCloudAccountAwsDataSource returns the spectrocloud_cloudaccount_aws data source.
+func NewCloudAccountAwsDataSource() datasource.DataSource {
+	return &cloudAccountAwsDataSource{}
+}
+
+type cloudAccountAwsDataSource struct {
+	frameworkDataSource
+}
+
+type cloudAccountAwsDataSourceModel struct {
+	ID      types.String `tfsdk:"id"`
+	Name    types.String `tfsdk:"name"`
+	Context types.String `tfsdk:"context"`
+	Depends types.String `tfsdk:"depends"`
+}
+
+var cloudAccountAwsLookup = cloudAccountLookup[*models.V1AwsAccount]{
+	meta:            func(a *models.V1AwsAccount) *models.V1ObjectMeta { return a.Metadata },
+	multipleSummary: "Found more than 1 AWS account",
+	multipleDetail:  "more than 1 aws account found for name - '%s'. Kindly re-try with `context` set, Allowed value `project` or `tenant`",
+	notFoundSummary: "Unable to find aws cloud account",
+	notFoundDetail:  "Unable to find the specified aws cloud account",
+}
+
+func (d *cloudAccountAwsDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_cloudaccount_aws"
+}
+
+func (d *cloudAccountAwsDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		Description: "A data source for retrieving information about an AWS cloud account registered in Palette.",
+		Attributes: map[string]schema.Attribute{
+			"id": schema.StringAttribute{
+				Optional:    true,
+				Computed:    true,
+				Description: "ID of the AWS cloud account registered in Palette.",
 			},
-			"name": {
-				Type:         schema.TypeString,
-				Description:  "Name of the AWS cloud account registered in Palette.",
-				Optional:     true,
-				Computed:     true,
-				ExactlyOneOf: []string{"id", "name"},
+			"name": schema.StringAttribute{
+				Optional:    true,
+				Computed:    true,
+				Description: "Name of the AWS cloud account registered in Palette.",
 			},
-			"context": {
-				Type:         schema.TypeString,
-				Optional:     true,
-				Default:      "",
-				ValidateFunc: validation.StringInSlice([]string{"", "project", "tenant"}, false),
-				Description:  "The context of the cluster. Allowed values are `project` or `tenant` or ``. ",
+			"context": schema.StringAttribute{
+				Optional:    true,
+				Validators:  cloudAccountContextValidators(),
+				Description: "The context of the cluster. Allowed values are `project` or `tenant` or ``. ",
 			},
-			"depends": {
-				Type:         schema.TypeString,
-				Optional:     true,
-				Computed:     true,
-				ExactlyOneOf: []string{"id", "name"},
-				Description:  "Dependency marker used internally by Terraform graph evaluation.",
+			"depends": schema.StringAttribute{
+				Optional: true,
+				Computed: true,
+				// With the SDK v2 provider `depends` took part in "exactly one of id, name", so
+				// it could never be set together with either; this keeps that.
+				Validators:  []validator.String{stringvalidator.ConflictsWith(path.MatchRoot("id"), path.MatchRoot("name"))},
+				Description: "Dependency marker used internally by Terraform graph evaluation.",
 			},
 		},
 	}
 }
 
-func dataSourceCloudAccountAwsRead(_ context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	c := getV1ClientWithResourceContext(m, "")
+func (d *cloudAccountAwsDataSource) ConfigValidators(context.Context) []datasource.ConfigValidator {
+	return cloudAccountConfigValidators()
+}
 
-	// Warning or errors can be collected in a slice type
-	var diags diag.Diagnostics
+func (d *cloudAccountAwsDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
+	d.configure(req, resp)
+}
 
-	accounts, err := c.GetCloudAccountsAws()
+func (d *cloudAccountAwsDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	var cfg cloudAccountAwsDataSourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() || !d.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+
+	accounts, err := d.client("").GetCloudAccountsAws()
 	if err != nil {
-		return handleReadError(d, err, diags)
+		readFailed(ctx, resp, err)
+		return
 	}
-	var fAccount *models.V1AwsAccount
-	filteredAccounts := make([]*models.V1AwsAccount, 0)
-	for _, acc := range accounts {
-		if v, ok := d.GetOk("id"); ok && v.(string) == acc.Metadata.UID {
-			fAccount = acc
-			break
-		}
-		if v, ok := d.GetOk("name"); ok && v.(string) == acc.Metadata.Name {
-			filteredAccounts = append(filteredAccounts, acc)
-		}
-	}
-	if len(filteredAccounts) > 1 {
-		if accContext, ok := d.GetOk("context"); ok && accContext != "" {
-			for _, ac := range filteredAccounts {
-				if ac.Metadata.Annotations["scope"] == accContext {
-					fAccount = ac
-					break
-				}
-			}
-		} else {
-			diags = append(diags, diag.Diagnostic{
-				Severity: diag.Error,
-				Summary:  "Found more than 1 AWS account",
-				Detail:   fmt.Sprintf("more than 1 aws account found for name - '%s'. Kindly re-try with `context` set, Allowed value `project` or `tenant`", d.Get("name").(string)),
-			})
-			return diags
-		}
-	} else if len(filteredAccounts) == 1 {
-		fAccount = filteredAccounts[0]
+	account, ok := cloudAccountAwsLookup.find(accounts, cfg.ID.ValueString(), cfg.Name.ValueString(), cfg.Context.ValueString(), &resp.Diagnostics)
+	if !ok {
+		return
 	}
 
-	if fAccount == nil {
-		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Error,
-			Summary:  "Unable to find aws cloud account",
-			Detail:   "Unable to find the specified aws cloud account",
-		})
-		return diags
-	}
-
-	d.SetId(fAccount.Metadata.UID)
-	err = d.Set("name", fAccount.Metadata.Name)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	return diags
+	// context is null when not set or empty (the SDK v2 provider stored "" as null).
+	resp.Diagnostics.Append(resp.State.Set(ctx, &cloudAccountAwsDataSourceModel{
+		ID:      types.StringValue(account.Metadata.UID),
+		Name:    types.StringValue(account.Metadata.Name),
+		Context: cloudAccountContextState(cfg.Context),
+		Depends: cfg.Depends,
+	})...)
 }

@@ -2,44 +2,67 @@ package spectrocloud
 
 import (
 	"context"
-	"fmt"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
-
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
 )
 
-func dataSourceCloudAccountVsphere() *schema.Resource {
-	return &schema.Resource{
-		ReadContext: dataSourceCloudAccountVsphereRead,
-		Description: "Data source for looking up a vSphere cloud account by ID or name.",
+var (
+	_ datasource.DataSource                     = &cloudAccountVsphereDataSource{}
+	_ datasource.DataSourceWithConfigure        = &cloudAccountVsphereDataSource{}
+	_ datasource.DataSourceWithConfigValidators = &cloudAccountVsphereDataSource{}
+)
 
-		Schema: map[string]*schema.Schema{
-			"id": {
-				Type:         schema.TypeString,
-				Optional:     true,
-				Computed:     true,
-				ExactlyOneOf: []string{"id", "name"},
-				Description:  "The unique ID of the vSphere cloud account. Either `id` or `name` must be provided, but not both.",
+// NewCloudAccountVsphereDataSource returns the spectrocloud_cloudaccount_vsphere data source.
+func NewCloudAccountVsphereDataSource() datasource.DataSource {
+	return &cloudAccountVsphereDataSource{}
+}
+
+type cloudAccountVsphereDataSource struct {
+	frameworkDataSource
+}
+
+type cloudAccountVsphereDataSourceModel struct {
+	ID                    types.String `tfsdk:"id"`
+	Name                  types.String `tfsdk:"name"`
+	Context               types.String `tfsdk:"context"`
+	PrivateCloudGatewayID types.String `tfsdk:"private_cloud_gateway_id"`
+}
+
+var cloudAccountVsphereLookup = cloudAccountLookup[*models.V1VsphereAccount]{
+	meta:            func(a *models.V1VsphereAccount) *models.V1ObjectMeta { return a.Metadata },
+	multipleSummary: "Found multiple cloud accounts",
+	multipleDetail:  "more than 1 account found for name - '%s'. Kindly re-try with `context` set, Allowed value `project` or `tenant`",
+	notFoundSummary: "Unable to find vsphere cloud account",
+	notFoundDetail:  "Unable to find the specified vsphere cloud account",
+}
+
+func (d *cloudAccountVsphereDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_cloudaccount_vsphere"
+}
+
+func (d *cloudAccountVsphereDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		Description: "Data source for looking up a vSphere cloud account by ID or name.",
+		Attributes: map[string]schema.Attribute{
+			"id": schema.StringAttribute{
+				Optional:    true,
+				Computed:    true,
+				Description: "The unique ID of the vSphere cloud account. Either `id` or `name` must be provided, but not both.",
 			},
-			"name": {
-				Type:         schema.TypeString,
-				Optional:     true,
-				Computed:     true,
-				ExactlyOneOf: []string{"id", "name"},
-				Description:  "The name of the vSphere cloud account. Either `id` or `name` must be provided, but not both.",
+			"name": schema.StringAttribute{
+				Optional:    true,
+				Computed:    true,
+				Description: "The name of the vSphere cloud account. Either `id` or `name` must be provided, but not both.",
 			},
-			"context": {
-				Type:         schema.TypeString,
-				Optional:     true,
-				Default:      "",
-				ValidateFunc: validation.StringInSlice([]string{"", "project", "tenant"}, false),
-				Description:  "The context of the cluster. Allowed values are `project` or `tenant` or ``. ",
+			"context": schema.StringAttribute{
+				Optional:    true,
+				Validators:  cloudAccountContextValidators(),
+				Description: "The context of the cluster. Allowed values are `project` or `tenant` or ``. ",
 			},
-			"private_cloud_gateway_id": {
-				Type:        schema.TypeString,
+			"private_cloud_gateway_id": schema.StringAttribute{
 				Computed:    true,
 				Description: "The ID of the Private Cloud Gateway associated with this vSphere cloud account.",
 			},
@@ -47,72 +70,36 @@ func dataSourceCloudAccountVsphere() *schema.Resource {
 	}
 }
 
-func dataSourceCloudAccountVsphereRead(_ context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	c := getV1ClientWithResourceContext(m, "")
+func (d *cloudAccountVsphereDataSource) ConfigValidators(context.Context) []datasource.ConfigValidator {
+	return cloudAccountConfigValidators()
+}
 
-	// Warning or errors can be collected in a slice type
-	var diags diag.Diagnostics
+func (d *cloudAccountVsphereDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
+	d.configure(req, resp)
+}
 
-	accounts, err := c.GetCloudAccountsVsphere()
+func (d *cloudAccountVsphereDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	var cfg cloudAccountVsphereDataSourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() || !d.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+
+	accounts, err := d.client("").GetCloudAccountsVsphere()
 	if err != nil {
-		return handleReadError(d, err, diags)
+		readFailed(ctx, resp, err)
+		return
+	}
+	account, ok := cloudAccountVsphereLookup.find(accounts, cfg.ID.ValueString(), cfg.Name.ValueString(), cfg.Context.ValueString(), &resp.Diagnostics)
+	if !ok {
+		return
 	}
 
-	var account *models.V1VsphereAccount
-	filteredAccounts := make([]*models.V1VsphereAccount, 0)
-	for _, a := range accounts {
-		if v, ok := d.GetOk("id"); ok && v.(string) == a.Metadata.UID {
-			account = a
-			break
-		} else if v, ok := d.GetOk("name"); ok && v.(string) == a.Metadata.Name {
-			filteredAccounts = append(filteredAccounts, a)
-		}
-	}
-
-	if len(filteredAccounts) > 1 {
-		if accContext, ok := d.GetOk("context"); ok && accContext != "" {
-			for _, ac := range filteredAccounts {
-				if ac.Metadata.Annotations["scope"] == accContext {
-					account = ac
-					break
-				}
-			}
-		} else {
-			diags = append(diags, diag.Diagnostic{
-				Severity: diag.Error,
-				Summary:  "Found multiple cloud accounts",
-				Detail:   fmt.Sprintf("more than 1 account found for name - '%s'. Kindly re-try with `context` set, Allowed value `project` or `tenant`", d.Get("name").(string)),
-			})
-			return diags
-		}
-	} else if len(filteredAccounts) == 1 {
-		for _, a := range filteredAccounts {
-			account = a
-			break
-		}
-	}
-
-	if account == nil {
-		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Error,
-			Summary:  "Unable to find vsphere cloud account",
-			Detail:   "Unable to find the specified vsphere cloud account",
-		})
-		return diags
-	}
-
-	d.SetId(account.Metadata.UID)
-	if err := d.Set("name", account.Metadata.Name); err != nil {
-		return diag.FromErr(err)
-	}
-	privateCloudGatewayID := ""
-	if account.Metadata != nil && account.Metadata.Annotations != nil {
-		if v, ok := account.Metadata.Annotations[OverlordUID]; ok {
-			privateCloudGatewayID = v
-		}
-	}
-	if err := d.Set("private_cloud_gateway_id", privateCloudGatewayID); err != nil {
-		return diag.FromErr(err)
-	}
-	return diags
+	// context is null when not set or empty (the SDK v2 provider stored "" as null).
+	resp.Diagnostics.Append(resp.State.Set(ctx, &cloudAccountVsphereDataSourceModel{
+		ID:                    types.StringValue(account.Metadata.UID),
+		Name:                  types.StringValue(account.Metadata.Name),
+		Context:               cloudAccountContextState(cfg.Context),
+		PrivateCloudGatewayID: types.StringValue(privateCloudGatewayID(account.Metadata)),
+	})...)
 }

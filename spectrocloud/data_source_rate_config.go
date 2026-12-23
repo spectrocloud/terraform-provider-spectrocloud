@@ -4,145 +4,126 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
-// publicCloudRateDataSchema returns the read-only schema for a public cloud rate config.
-func publicCloudRateDataSchema() *schema.Resource {
-	return &schema.Resource{
-		Schema: map[string]*schema.Schema{
-			"compute_optimized": {
-				Type:        schema.TypeList,
-				Computed:    true,
-				Description: "Rate proportions applied to general purpose, compute optimized and GPU optimized instance types.",
-				Elem:        cloudInstanceRateDataSchema(),
-			},
-			"memory_optimized": {
-				Type:        schema.TypeList,
-				Computed:    true,
-				Description: "Rate proportions applied to memory optimized and storage optimized instance types.",
-				Elem:        cloudInstanceRateDataSchema(),
-			},
-		},
-	}
-}
+var (
+	_ datasource.DataSource              = &rateConfigDataSource{}
+	_ datasource.DataSourceWithConfigure = &rateConfigDataSource{}
+)
 
-func cloudInstanceRateDataSchema() *schema.Resource {
-	return &schema.Resource{
-		Schema: map[string]*schema.Schema{
-			"compute_rate_proportion": {
-				Type:        schema.TypeFloat,
-				Computed:    true,
-				Description: "Percentage of the instance price attributed to compute.",
-			},
-			"memory_rate_proportion": {
-				Type:        schema.TypeFloat,
-				Computed:    true,
-				Description: "Percentage of the instance price attributed to memory.",
-			},
-		},
-	}
-}
+var (
+	cloudInstanceRateType = types.ObjectType{AttrTypes: map[string]attr.Type{
+		"compute_rate_proportion": types.Float64Type,
+		"memory_rate_proportion":  types.Float64Type,
+	}}
+	publicCloudRateType = types.ObjectType{AttrTypes: map[string]attr.Type{
+		"compute_optimized": types.ListType{ElemType: cloudInstanceRateType},
+		"memory_optimized":  types.ListType{ElemType: cloudInstanceRateType},
+	}}
+	privateCloudRateType = types.ObjectType{AttrTypes: map[string]attr.Type{
+		"cpu_unit_price_per_hour":         types.Float64Type,
+		"gpu_unit_price_per_hour":         types.Float64Type,
+		"memory_unit_price_gib_per_hour":  types.Float64Type,
+		"storage_unit_price_gib_per_hour": types.Float64Type,
+	}}
+	customCloudRateType = types.ObjectType{AttrTypes: map[string]attr.Type{
+		"cloud_type":  types.StringType,
+		"rate_config": types.ListType{ElemType: privateCloudRateType},
+	}}
+)
 
-// privateCloudRateDataSchema returns the read-only schema for a private cloud rate config.
-func privateCloudRateDataSchema() *schema.Resource {
-	return &schema.Resource{
-		Schema: map[string]*schema.Schema{
-			"cpu_unit_price_per_hour": {
-				Type:        schema.TypeFloat,
-				Computed:    true,
-				Description: "Price in US dollars charged for one CPU core per hour.",
-			},
-			"gpu_unit_price_per_hour": {
-				Type:        schema.TypeFloat,
-				Computed:    true,
-				Description: "Price in US dollars charged for one GPU per hour.",
-			},
-			"memory_unit_price_gib_per_hour": {
-				Type:        schema.TypeFloat,
-				Computed:    true,
-				Description: "Price in US dollars charged for one GiB of memory per hour.",
-			},
-			"storage_unit_price_gib_per_hour": {
-				Type:        schema.TypeFloat,
-				Computed:    true,
-				Description: "Price in US dollars charged for one GiB of storage per hour.",
-			},
-		},
-	}
-}
-
-func publicCloudRateDataAttribute(cloudName string) *schema.Schema {
-	return &schema.Schema{
-		Type:        schema.TypeList,
+func publicCloudRateDataSourceAttribute(cloudName string) schema.Attribute {
+	return schema.ListAttribute{
 		Computed:    true,
+		ElementType: publicCloudRateType,
 		Description: fmt.Sprintf("Rate proportions used to estimate the cost of %s instances.", cloudName),
-		Elem:        publicCloudRateDataSchema(),
 	}
 }
 
-func privateCloudRateDataAttribute(cloudName string) *schema.Schema {
-	return &schema.Schema{
-		Type:        schema.TypeList,
+func privateCloudRateDataSourceAttribute(cloudName string) schema.Attribute {
+	return schema.ListAttribute{
 		Computed:    true,
+		ElementType: privateCloudRateType,
 		Description: fmt.Sprintf("Unit prices used to estimate the cost of %s resources.", cloudName),
-		Elem:        privateCloudRateDataSchema(),
 	}
 }
 
-func dataSourceRateConfig() *schema.Resource {
-	return &schema.Resource{
-		ReadContext: dataSourceRateConfigRead,
+// NewRateConfigDataSource returns the spectrocloud_rate_config data source.
+func NewRateConfigDataSource() datasource.DataSource {
+	return &rateConfigDataSource{}
+}
+
+type rateConfigDataSource struct {
+	frameworkDataSource
+}
+
+func (d *rateConfigDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_rate_config"
+}
+
+func (d *rateConfigDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	resp.Schema = schema.Schema{
 		Description: "Provides the tenant-level cloud rate config, the unit prices Palette uses to estimate cluster cloud cost and usage cost.",
 		// `edge` and `edgeNative` are omitted to match the resource; neither
 		// is surfaced by Palette.
-		Schema: map[string]*schema.Schema{
-			"aws":               publicCloudRateDataAttribute("AWS"),
-			"azure":             publicCloudRateDataAttribute("Azure"),
-			"gcp":               publicCloudRateDataAttribute("GCP"),
-			"vsphere":           privateCloudRateDataAttribute("VMware vSphere"),
-			"maas":              privateCloudRateDataAttribute("MAAS"),
-			"generic":           privateCloudRateDataAttribute("generic cloud"),
-			"apache_cloudstack": privateCloudRateDataAttribute("Apache CloudStack"),
-			"custom": {
-				Type:        schema.TypeList,
+		Attributes: map[string]schema.Attribute{
+			// The SDK v2 provider added `id` to every schema, as optional and computed.
+			"id": schema.StringAttribute{
+				Optional: true,
+				Computed: true,
+			},
+			"aws":               publicCloudRateDataSourceAttribute("AWS"),
+			"azure":             publicCloudRateDataSourceAttribute("Azure"),
+			"gcp":               publicCloudRateDataSourceAttribute("GCP"),
+			"vsphere":           privateCloudRateDataSourceAttribute("VMware vSphere"),
+			"maas":              privateCloudRateDataSourceAttribute("MAAS"),
+			"generic":           privateCloudRateDataSourceAttribute("generic cloud"),
+			"apache_cloudstack": privateCloudRateDataSourceAttribute("Apache CloudStack"),
+			"custom": schema.ListAttribute{
 				Computed:    true,
+				ElementType: customCloudRateType,
 				Description: "Unit prices applied to the custom cloud types registered in the tenant. One block per custom cloud.",
-				Elem: &schema.Resource{
-					Schema: map[string]*schema.Schema{
-						"cloud_type": {
-							Type:        schema.TypeString,
-							Computed:    true,
-							Description: "Name of the custom cloud type the rates apply to.",
-						},
-						"rate_config": {
-							Type:        schema.TypeList,
-							Computed:    true,
-							Description: "Unit prices used to estimate the cost of resources running on this custom cloud.",
-							Elem:        privateCloudRateDataSchema(),
-						},
-					},
-				},
 			},
 		},
 	}
 }
 
-func dataSourceRateConfigRead(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	c := getV1ClientWithResourceContext(m, tenantString)
-	var diags diag.Diagnostics
+func (d *rateConfigDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
+	d.configure(req, resp)
+}
+
+func (d *rateConfigDataSource) Read(ctx context.Context, _ datasource.ReadRequest, resp *datasource.ReadResponse) {
+	if !d.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+
+	c := d.client(tenantString)
 	tenantUID, err := c.GetTenantUID()
 	if err != nil {
-		return diag.FromErr(err)
+		addAPIError(&resp.Diagnostics, err)
+		return
 	}
 	rateConfig, err := c.GetRateConfig(tenantUID)
 	if err != nil {
-		return diag.FromErr(err)
+		addAPIError(&resp.Diagnostics, err)
+		return
 	}
-	if err := flattenRateConfig(rateConfig, d); err != nil {
-		return diag.FromErr(err)
+
+	values := map[string]interface{}{"id": tenantUID}
+	// Without a rate config nothing but the id is set, as with SDK v2.
+	if rateConfig != nil {
+		values["aws"] = flattenPublicCloudRateConfig(rateConfig.Aws)
+		values["azure"] = flattenPublicCloudRateConfig(rateConfig.Azure)
+		values["gcp"] = flattenPublicCloudRateConfig(rateConfig.Gcp)
+		values["vsphere"] = flattenPrivateCloudRateConfig(rateConfig.Vsphere)
+		values["maas"] = flattenPrivateCloudRateConfig(rateConfig.Maas)
+		values["generic"] = flattenPrivateCloudRateConfig(rateConfig.Generic)
+		values["apache_cloudstack"] = flattenPrivateCloudRateConfig(rateConfig.ApacheCloudstack)
+		values["custom"] = flattenCustomCloudRateConfigs(rateConfig.Custom)
 	}
-	d.SetId(tenantUID)
-	return diags
+	resp.Diagnostics.Append(setStateFromMap(ctx, &resp.State, values)...)
 }

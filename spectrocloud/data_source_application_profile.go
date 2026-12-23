@@ -3,24 +3,52 @@ package spectrocloud
 import (
 	"context"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
-func dataSourceApplicationProfile() *schema.Resource {
-	return &schema.Resource{
-		ReadContext: dataSourceApplicationProfileRead,
-		Description: "Use this data source to get the details of an existing application profile.",
+var (
+	_ datasource.DataSource              = &applicationProfileDataSource{}
+	_ datasource.DataSourceWithConfigure = &applicationProfileDataSource{}
+)
 
-		Schema: map[string]*schema.Schema{
-			"name": {
-				Type:        schema.TypeString,
+// defaultApplicationProfileVersion is the version looked up when none is given.
+const defaultApplicationProfileVersion = "1.0.0"
+
+// NewApplicationProfileDataSource returns the spectrocloud_application_profile data source.
+func NewApplicationProfileDataSource() datasource.DataSource {
+	return &applicationProfileDataSource{}
+}
+
+type applicationProfileDataSource struct {
+	frameworkDataSource
+}
+
+type applicationProfileDataSourceModel struct {
+	ID      types.String `tfsdk:"id"`
+	Name    types.String `tfsdk:"name"`
+	Version types.String `tfsdk:"version"`
+}
+
+func (d *applicationProfileDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_application_profile"
+}
+
+func (d *applicationProfileDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		Description: "Use this data source to get the details of an existing application profile.",
+		Attributes: map[string]schema.Attribute{
+			// The SDK v2 provider added `id` to every schema, as optional and computed.
+			"id": schema.StringAttribute{
+				Computed: true,
+				Optional: true,
+			},
+			"name": schema.StringAttribute{
 				Required:    true,
-				ForceNew:    true,
 				Description: "Name of the application profile to look up.",
 			},
-			"version": {
-				Type:        schema.TypeString,
+			"version": schema.StringAttribute{
 				Computed:    true,
 				Optional:    true,
 				Description: "The version of the app profile. Default value is '1.0.0'.",
@@ -29,25 +57,35 @@ func dataSourceApplicationProfile() *schema.Resource {
 	}
 }
 
-func dataSourceApplicationProfileRead(_ context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	c := getV1ClientWithResourceContext(m, "")
-	var diags diag.Diagnostics
-	if name, okName := d.GetOk("name"); okName {
-		version, okVersion := d.GetOk("version")
-		if !okVersion || version == "" {
-			version = "1.0.0"
-		}
-		applicationProfile, appUID, getVersion, err := c.GetApplicationProfileByNameAndVersion(name.(string), version.(string))
-		if err != nil {
-			return handleReadError(d, err, diags)
-		}
-		d.SetId(appUID)
-		if err := d.Set("name", applicationProfile.Metadata.Name); err != nil {
-			return diag.FromErr(err)
-		}
-		if err := d.Set("version", getVersion); err != nil {
-			return diag.FromErr(err)
-		}
+func (d *applicationProfileDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
+	d.configure(req, resp)
+}
+
+func (d *applicationProfileDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	var cfg applicationProfileDataSourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() || !d.providerConfigured(&resp.Diagnostics) {
+		return
 	}
-	return diags
+
+	name := cfg.Name.ValueString()
+	if name == "" {
+		noResult(ctx, resp)
+		return
+	}
+	version := cfg.Version.ValueString()
+	if version == "" {
+		version = defaultApplicationProfileVersion
+	}
+
+	profile, uid, foundVersion, err := d.client("").GetApplicationProfileByNameAndVersion(name, version)
+	if err != nil {
+		readFailed(ctx, resp, err)
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &applicationProfileDataSourceModel{
+		ID:      types.StringValue(uid),
+		Name:    types.StringValue(profile.Metadata.Name),
+		Version: types.StringValue(foundVersion),
+	})...)
 }

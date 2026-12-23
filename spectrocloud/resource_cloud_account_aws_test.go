@@ -4,519 +4,252 @@ import (
 	"context"
 	"testing"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
 	"github.com/stretchr/testify/assert"
-
-	"github.com/spectrocloud/terraform-provider-spectrocloud/types"
+	"github.com/stretchr/testify/require"
 )
 
-func TestToAwsAccount(t *testing.T) {
-	secretKey := "sasf1424aqsfsdf123423SDFs23412sadf@#$@#$"
-	tests := []struct {
-		name   string
-		input  map[string]interface{}
-		verify func(t *testing.T, acc *models.V1AwsAccount)
-	}{
-		{
-			name: "CTX project secret",
-			input: map[string]interface{}{
-				"name": "aws_unit_test_acc", "aws_access_key": "ABCDEFGHIJKLMNOPQRST", "aws_secret_key": secretKey,
-				"context": "project", "type": "secret",
-			},
-			verify: func(t *testing.T, acc *models.V1AwsAccount) {
-				assert.Equal(t, "aws_unit_test_acc", acc.Metadata.Name)
-				assert.Equal(t, "ABCDEFGHIJKLMNOPQRST", acc.Spec.AccessKey)
-				assert.Equal(t, secretKey, acc.Spec.SecretKey)
-				assert.Equal(t, "project", acc.Metadata.Annotations["scope"])
-				assert.Equal(t, "secret", string(*acc.Spec.CredentialType))
-			},
-		},
-		{
-			name: "CTX tenant secret",
-			input: map[string]interface{}{
-				"name": "aws_unit_test_acc", "aws_access_key": "ABCDEFGHIJKLMNOPQRST", "aws_secret_key": secretKey,
-				"context": "tenant", "type": "secret", "partition": "test_partition",
-			},
-			verify: func(t *testing.T, acc *models.V1AwsAccount) {
-				assert.Equal(t, "aws_unit_test_acc", acc.Metadata.Name)
-				assert.Equal(t, "ABCDEFGHIJKLMNOPQRST", acc.Spec.AccessKey)
-				assert.Equal(t, secretKey, acc.Spec.SecretKey)
-				assert.Equal(t, "tenant", acc.Metadata.Annotations["scope"])
-				assert.Equal(t, "secret", string(*acc.Spec.CredentialType))
-				assert.Equal(t, "test_partition", *acc.Spec.Partition)
-			},
-		},
-		{
-			name: "CTX project secured access key",
-			input: map[string]interface{}{
-				"name": "aws_unit_test_acc_secured", "aws_secured_access_key": "ABCDEFGHIJKLMNOPQRST", "aws_secret_key": secretKey,
-				"context": "project", "type": "secret",
-			},
-			verify: func(t *testing.T, acc *models.V1AwsAccount) {
-				assert.Equal(t, "aws_unit_test_acc_secured", acc.Metadata.Name)
-				assert.Equal(t, "ABCDEFGHIJKLMNOPQRST", acc.Spec.AccessKey)
-				assert.Equal(t, secretKey, acc.Spec.SecretKey)
-				assert.Equal(t, "project", acc.Metadata.Annotations["scope"])
-				assert.Equal(t, "secret", string(*acc.Spec.CredentialType))
-			},
-		},
-		{
-			name: "CTX tenant secured access key",
-			input: map[string]interface{}{
-				"name": "aws_unit_test_acc_secured", "aws_secured_access_key": "ABCDEFGHIJKLMNOPQRST", "aws_secret_key": secretKey,
-				"context": "tenant", "type": "secret", "partition": "test_partition",
-			},
-			verify: func(t *testing.T, acc *models.V1AwsAccount) {
-				assert.Equal(t, "aws_unit_test_acc_secured", acc.Metadata.Name)
-				assert.Equal(t, "ABCDEFGHIJKLMNOPQRST", acc.Spec.AccessKey)
-				assert.Equal(t, secretKey, acc.Spec.SecretKey)
-				assert.Equal(t, "tenant", acc.Metadata.Annotations["scope"])
-				assert.Equal(t, "secret", string(*acc.Spec.CredentialType))
-				assert.Equal(t, "test_partition", *acc.Spec.Partition)
-			},
-		},
-		{
-			name: "secured access key priority",
-			input: map[string]interface{}{
-				"name": "aws_unit_test_acc_priority", "aws_secured_access_key": "SECURED_ACCESS_KEY_123", "aws_secret_key": secretKey,
-				"context": "project", "type": "secret",
-			},
-			verify: func(t *testing.T, acc *models.V1AwsAccount) {
-				assert.Equal(t, "SECURED_ACCESS_KEY_123", acc.Spec.AccessKey)
-				assert.Equal(t, secretKey, acc.Spec.SecretKey)
-			},
-		},
-		{
-			name: "both access keys set",
-			input: map[string]interface{}{
-				"name": "aws_unit_test_acc_priority", "aws_access_key": "LEGACY_ACCESS_KEY_123", "aws_secured_access_key": "SECURED_ACCESS_KEY_123",
-				"aws_secret_key": secretKey, "context": "project", "type": "secret",
-			},
-			verify: func(t *testing.T, acc *models.V1AwsAccount) {
-				assert.NotNil(t, acc)
-				assert.Equal(t, "SECURED_ACCESS_KEY_123", acc.Spec.AccessKey)
-				assert.Equal(t, secretKey, acc.Spec.SecretKey)
-			},
-		},
-		{
-			name: "CTX project STS",
-			input: map[string]interface{}{
-				"name": "aws_unit_test_acc", "type": "sts", "arn": "ARN::AWSAD:12312sdTEd",
-				"external_id": "TEST-External23423ID", "context": "project",
-			},
-			verify: func(t *testing.T, acc *models.V1AwsAccount) {
-				assert.Equal(t, "aws_unit_test_acc", acc.Metadata.Name)
-				assert.Equal(t, "ARN::AWSAD:12312sdTEd", acc.Spec.Sts.Arn)
-				assert.Equal(t, "TEST-External23423ID", acc.Spec.Sts.ExternalID)
-				assert.Equal(t, "project", acc.Metadata.Annotations["scope"])
-				assert.Equal(t, "sts", string(*acc.Spec.CredentialType))
-			},
-		},
-		{
-			name: "CTX tenant STS",
-			input: map[string]interface{}{
-				"name": "aws_unit_test_acc", "type": "sts", "arn": "ARN::AWSAD:12312sdTEd",
-				"external_id": "TEST-External23423ID", "context": "tenant",
-			},
-			verify: func(t *testing.T, acc *models.V1AwsAccount) {
-				assert.Equal(t, "aws_unit_test_acc", acc.Metadata.Name)
-				assert.Equal(t, "ARN::AWSAD:12312sdTEd", acc.Spec.Sts.Arn)
-				assert.Equal(t, "TEST-External23423ID", acc.Spec.Sts.ExternalID)
-				assert.Equal(t, "tenant", acc.Metadata.Annotations["scope"])
-				assert.Equal(t, "sts", string(*acc.Spec.CredentialType))
-			},
-		},
-		{
-			name: "CTX project pod identity",
-			input: map[string]interface{}{
-				"name": "aws_unit_test_acc_pod_identity", "type": "pod-identity",
-				"role_arn":                "arn:aws:iam::123456789012:role/EKSPodIdentityRole",
-				"permission_boundary_arn": "arn:aws:iam::123456789012:policy/PermissionBoundary", "context": "project",
-			},
-			verify: func(t *testing.T, acc *models.V1AwsAccount) {
-				assert.Equal(t, "aws_unit_test_acc_pod_identity", acc.Metadata.Name)
-				assert.Equal(t, "arn:aws:iam::123456789012:role/EKSPodIdentityRole", acc.Spec.PodIdentity.RoleArn)
-				assert.Equal(t, "arn:aws:iam::123456789012:policy/PermissionBoundary", acc.Spec.PodIdentity.PermissionBoundaryArn)
-				assert.Equal(t, "project", acc.Metadata.Annotations["scope"])
-				assert.Equal(t, "pod-identity", string(*acc.Spec.CredentialType))
-			},
-		},
-		{
-			name: "CTX tenant pod identity",
-			input: map[string]interface{}{
-				"name": "aws_unit_test_acc_pod_identity_tenant", "type": "pod-identity",
-				"role_arn":                "arn:aws:iam::123456789012:role/EKSPodIdentityRole",
-				"permission_boundary_arn": "arn:aws:iam::123456789012:policy/PermissionBoundary",
-				"context":                 "tenant", "partition": "aws",
-			},
-			verify: func(t *testing.T, acc *models.V1AwsAccount) {
-				assert.Equal(t, "aws_unit_test_acc_pod_identity_tenant", acc.Metadata.Name)
-				assert.Equal(t, "arn:aws:iam::123456789012:role/EKSPodIdentityRole", acc.Spec.PodIdentity.RoleArn)
-				assert.Equal(t, "arn:aws:iam::123456789012:policy/PermissionBoundary", acc.Spec.PodIdentity.PermissionBoundaryArn)
-				assert.Equal(t, "tenant", acc.Metadata.Annotations["scope"])
-				assert.Equal(t, "pod-identity", string(*acc.Spec.CredentialType))
-				assert.Equal(t, "aws", *acc.Spec.Partition)
-			},
-		},
-		{
-			name: "pod identity without permission boundary",
-			input: map[string]interface{}{
-				"name": "aws_unit_test_acc_pod_identity_no_boundary", "type": "pod-identity",
-				"role_arn": "arn:aws:iam::123456789012:role/EKSPodIdentityRole", "context": "project",
-			},
-			verify: func(t *testing.T, acc *models.V1AwsAccount) {
-				assert.Equal(t, "aws_unit_test_acc_pod_identity_no_boundary", acc.Metadata.Name)
-				assert.Equal(t, "arn:aws:iam::123456789012:role/EKSPodIdentityRole", acc.Spec.PodIdentity.RoleArn)
-				assert.Empty(t, acc.Spec.PodIdentity.PermissionBoundaryArn)
-				assert.Equal(t, "project", acc.Metadata.Annotations["scope"])
-				assert.Equal(t, "pod-identity", string(*acc.Spec.CredentialType))
-			},
-		},
+func newAwsAccountHarness(t *testing.T, meta any) *resourceHarness {
+	return newResourceHarness(t, NewCloudAccountAwsResource(), meta)
+}
+
+func awsAccountConfig(extra map[string]tftypes.Value) map[string]tftypes.Value {
+	config := map[string]tftypes.Value{
+		"name": strVal("aws-account"), "context": strVal("project"), "type": strVal("secret"), "partition": strVal("aws"),
+		"aws_access_key": strVal("legacy-key"), "aws_secret_key": strVal("secret-key"),
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			rd := resourceCloudAccountAws().TestResourceData()
-			for k, v := range tt.input {
-				rd.Set(k, v)
-			}
-			acc, err := toAwsAccount(rd)
-			assert.NoError(t, err)
-			tt.verify(t, acc)
+	for k, v := range extra {
+		config[k] = v
+	}
+	return config
+}
+
+func awsModel(h *resourceHarness, config map[string]tftypes.Value) cloudAccountAwsResourceModel {
+	var m cloudAccountAwsResourceModel
+	require.False(h.t, h.tfState(h.value(config)).Get(context.Background(), &m).HasError())
+	return m
+}
+
+func TestAwsAccountEntity(t *testing.T) {
+	ctx := context.Background()
+	h := newAwsAccountHarness(t, nil)
+
+	t.Run("secret with the deprecated access key", func(t *testing.T) {
+		account, diags := awsAccountEntity(ctx, "uid-1", awsModel(h, awsAccountConfig(map[string]tftypes.Value{"private_cloud_gateway_id": strVal("pcg")})))
+		require.False(t, diags.HasError())
+		assert.Equal(t, "aws-account", account.Metadata.Name)
+		assert.Equal(t, "uid-1", account.Metadata.UID)
+		assert.Equal(t, map[string]string{"scope": "project", OverlordUID: "pcg"}, account.Metadata.Annotations)
+		assert.Equal(t, models.V1AwsCloudAccountCredentialTypeSecret, *account.Spec.CredentialType)
+		assert.Equal(t, "legacy-key", account.Spec.AccessKey)
+		assert.Equal(t, "secret-key", account.Spec.SecretKey)
+		assert.Equal(t, "aws", *account.Spec.Partition)
+		assert.Empty(t, account.Spec.PolicyARNs)
+	})
+
+	t.Run("the secured access key wins", func(t *testing.T) {
+		account, _ := awsAccountEntity(ctx, "", awsModel(h, awsAccountConfig(map[string]tftypes.Value{"aws_secured_access_key": strVal("secured-key")})))
+		assert.Equal(t, "secured-key", account.Spec.AccessKey)
+	})
+
+	t.Run("sts", func(t *testing.T) {
+		account, _ := awsAccountEntity(ctx, "", awsModel(h, awsAccountConfig(map[string]tftypes.Value{
+			"type": strVal("sts"), "arn": strVal("arn:role"), "external_id": strVal("ext"), "partition": strVal("aws-us-gov"),
+		})))
+		assert.Equal(t, models.V1AwsCloudAccountCredentialTypeSts, *account.Spec.CredentialType)
+		assert.Equal(t, "arn:role", account.Spec.Sts.Arn)
+		assert.Equal(t, "ext", account.Spec.Sts.ExternalID)
+		assert.Equal(t, "aws-us-gov", *account.Spec.Partition)
+	})
+
+	t.Run("pod identity and policies", func(t *testing.T) {
+		account, _ := awsAccountEntity(ctx, "", awsModel(h, awsAccountConfig(map[string]tftypes.Value{
+			"type": strVal("pod-identity"), "role_arn": strVal("arn:role"), "permission_boundary_arn": strVal("arn:boundary"),
+			"policy_arns": setOfStrings("arn:p1", "arn:p2"),
+		})))
+		assert.Equal(t, models.V1AwsCloudAccountCredentialTypePodDashIdentity, *account.Spec.CredentialType)
+		assert.Equal(t, "arn:role", account.Spec.PodIdentity.RoleArn)
+		assert.Equal(t, "arn:boundary", account.Spec.PodIdentity.PermissionBoundaryArn)
+		assert.ElementsMatch(t, []string{"arn:p1", "arn:p2"}, account.Spec.PolicyARNs)
+	})
+}
+
+func TestAwsAccountSchema(t *testing.T) {
+	var meta resource.MetadataResponse
+	NewCloudAccountAwsResource().Metadata(context.Background(), resource.MetadataRequest{ProviderTypeName: "spectrocloud"}, &meta)
+	assert.Equal(t, "spectrocloud_cloudaccount_aws", meta.TypeName)
+
+	attrs := newAwsAccountHarness(t, nil).schema.Schema.Attributes
+	for _, name := range []string{"aws_secured_access_key", "aws_secret_key", "external_id"} {
+		assert.True(t, attrs[name].IsSensitive(), name)
+	}
+	for _, name := range []string{"context", "type", "partition"} {
+		assert.True(t, attrs[name].IsComputed(), "%s defaults, so it is computed", name)
+	}
+}
+
+func TestAwsAccountCreate(t *testing.T) {
+	h := newAwsAccountHarness(t, unitTestMockAPIClient)
+	for name, config := range map[string]map[string]tftypes.Value{
+		"secret":       awsAccountConfig(nil),
+		"secured key":  awsAccountConfig(map[string]tftypes.Value{"aws_access_key": tftypes.NewValue(tftypes.String, nil), "aws_secured_access_key": strVal("secured")}),
+		"sts":          awsAccountConfig(map[string]tftypes.Value{"type": strVal("sts"), "arn": strVal("arn:role"), "external_id": strVal("ext")}),
+		"pod identity": awsAccountConfig(map[string]tftypes.Value{"type": strVal("pod-identity"), "role_arn": strVal("arn:role")}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			resp := h.create(config)
+			requireNoResourceDiags(t, resp.Diagnostics)
+			assert.Equal(t, "test-aws-account-1", attrString(t, resp.State, "id"))
+			assert.Equal(t, "aws-account", attrString(t, resp.State, "name"))
 		})
 	}
 }
 
-// assertFlattenResult checks expected fields on rd after flatten; expect keys with nil are skipped, *string "" means assert empty.
-func assertFlattenResult(t *testing.T, rd *schema.ResourceData, expect map[string]*string, policyARNs []string) {
-	t.Helper()
-	for k, v := range expect {
-		if v == nil {
-			continue
-		}
-		if *v == "" {
-			assert.Empty(t, rd.Get(k), "field %s", k)
-		} else {
-			assert.Equal(t, *v, rd.Get(k), "field %s", k)
-		}
-	}
-	if policyARNs != nil {
-		set, ok := rd.Get("policy_arns").(*schema.Set)
-		assert.True(t, ok, "policy_arns should be *schema.Set")
-		var actual []string
-		for _, x := range set.List() {
-			actual = append(actual, x.(string))
-		}
-		assert.ElementsMatch(t, policyARNs, actual)
-	}
+func TestAwsAccountCreateError(t *testing.T) {
+	h := newAwsAccountHarness(t, unitTestMockAPINegativeClient)
+	resp := h.create(awsAccountConfig(nil))
+	require.True(t, resp.Diagnostics.HasError())
+	assert.True(t, resp.State.Raw.IsNull())
 }
 
-func TestFlattenCloudAccountAws_TableDriven(t *testing.T) {
-	scenarios := []struct {
-		name             string
-		account          *models.V1AwsAccount
-		rdPreSet         map[string]interface{}
-		expect           map[string]*string
-		expectPolicyARNs []string
-	}{
-		{
-			name: "STS",
-			account: &models.V1AwsAccount{
-				Metadata: &models.V1ObjectMeta{
-					Name:        "aws_test_account",
-					Annotations: map[string]string{"scope": "aws_scope_test"},
-				},
-				Spec: &models.V1AwsCloudAccount{
-					CredentialType: models.V1AwsCloudAccountCredentialTypeSts.Pointer(),
-					Sts:            &models.V1AwsStsCredentials{Arn: "test_arn"},
-					Partition:      types.Ptr("test_partition"),
-					PolicyARNs:     []string{"arn:aws:test_policy1", "arn:aws:test_policy2"},
-				},
-			},
-			expect: map[string]*string{
-				"name": types.Ptr("aws_test_account"), "context": types.Ptr("aws_scope_test"),
-				"arn": types.Ptr("test_arn"), "partition": types.Ptr("test_partition"),
-				"type": types.Ptr(string(models.V1AwsCloudAccountCredentialTypeSts)),
-			},
-			expectPolicyARNs: []string{"arn:aws:test_policy1", "arn:aws:test_policy2"},
-		},
-		{
-			name: "secret (non-STS)",
-			account: &models.V1AwsAccount{
-				Metadata: &models.V1ObjectMeta{
-					Name:        "aws_test_account_secret",
-					Annotations: map[string]string{"scope": "aws_scope_test_secret"},
-				},
-				Spec: &models.V1AwsCloudAccount{
-					CredentialType: models.V1AwsCloudAccountCredentialTypeSecret.Pointer(),
-					AccessKey:      "test_access_key_secret",
-					Partition:      types.Ptr("test_partition_secret"),
-					PolicyARNs:     []string{"arn:aws:test_policy_secret1", "arn:aws:test_policy_secret2"},
-				},
-			},
-			expect: map[string]*string{
-				"name": types.Ptr("aws_test_account_secret"), "context": types.Ptr("aws_scope_test_secret"),
-				"aws_access_key": types.Ptr("test_access_key_secret"), "arn": types.Ptr(""),
-				"partition": types.Ptr("test_partition_secret"), "type": types.Ptr(string(models.V1AwsCloudAccountCredentialTypeSecret)),
-			},
-			expectPolicyARNs: []string{"arn:aws:test_policy_secret1", "arn:aws:test_policy_secret2"},
-		},
-		{
-			name: "secret with secured access key (rd pre-set)",
-			account: &models.V1AwsAccount{
-				Metadata: &models.V1ObjectMeta{
-					Name:        "aws_test_account_secured",
-					Annotations: map[string]string{"scope": "aws_scope_test_secured"},
-				},
-				Spec: &models.V1AwsCloudAccount{
-					CredentialType: models.V1AwsCloudAccountCredentialTypeSecret.Pointer(),
-					AccessKey:      "test_secured_access_key",
-					Partition:      types.Ptr("test_partition_secured"),
-					PolicyARNs:     []string{"arn:aws:test_policy_secured1"},
-				},
-			},
-			rdPreSet: map[string]interface{}{"aws_secured_access_key": "existing_secured_key"},
-			expect: map[string]*string{
-				"name": types.Ptr("aws_test_account_secured"), "context": types.Ptr("aws_scope_test_secured"),
-				"aws_secured_access_key": types.Ptr("test_secured_access_key"), "aws_access_key": types.Ptr(""),
-				"partition": types.Ptr("test_partition_secured"),
-			},
-			expectPolicyARNs: []string{"arn:aws:test_policy_secured1"},
-		},
-		{
-			name: "legacy access key",
-			account: &models.V1AwsAccount{
-				Metadata: &models.V1ObjectMeta{
-					Name:        "aws_test_account_legacy",
-					Annotations: map[string]string{"scope": "project"},
-				},
-				Spec: &models.V1AwsCloudAccount{
-					CredentialType: models.V1AwsCloudAccountCredentialTypeSecret.Pointer(),
-					AccessKey:      "test_legacy_access_key",
-					Partition:      types.Ptr("aws"),
-				},
-			},
-			expect: map[string]*string{
-				"name": types.Ptr("aws_test_account_legacy"), "context": types.Ptr("project"),
-				"aws_access_key": types.Ptr("test_legacy_access_key"), "aws_secured_access_key": types.Ptr(""),
-				"partition": types.Ptr("aws"),
-			},
-		},
-		{
-			name: "switch from secured to legacy (keeps secured in state)",
-			account: &models.V1AwsAccount{
-				Metadata: &models.V1ObjectMeta{
-					Name:        "aws_test_account_switch",
-					Annotations: map[string]string{"scope": "project"},
-				},
-				Spec: &models.V1AwsCloudAccount{
-					CredentialType: models.V1AwsCloudAccountCredentialTypeSecret.Pointer(),
-					AccessKey:      "new_access_key",
-					Partition:      types.Ptr("aws"),
-				},
-			},
-			rdPreSet: map[string]interface{}{"aws_secured_access_key": "old_secured_key"},
-			expect: map[string]*string{
-				"name": types.Ptr("aws_test_account_switch"), "context": types.Ptr("project"),
-				"aws_secured_access_key": types.Ptr("new_access_key"), "aws_access_key": types.Ptr(""),
-				"partition": types.Ptr("aws"),
-			},
-		},
-		{
-			name: "clear conflicting field legacy",
-			account: &models.V1AwsAccount{
-				Metadata: &models.V1ObjectMeta{
-					Name:        "aws_test_account_clear",
-					Annotations: map[string]string{"scope": "project"},
-				},
-				Spec: &models.V1AwsCloudAccount{
-					CredentialType: models.V1AwsCloudAccountCredentialTypeSecret.Pointer(),
-					AccessKey:      "legacy_access_key",
-					Partition:      types.Ptr("aws"),
-				},
-			},
-			expect: map[string]*string{
-				"name": types.Ptr("aws_test_account_clear"), "context": types.Ptr("project"),
-				"aws_access_key": types.Ptr("legacy_access_key"), "aws_secured_access_key": types.Ptr(""),
-				"partition": types.Ptr("aws"),
-			},
-		},
-		{
-			name: "pod identity with permission boundary",
-			account: &models.V1AwsAccount{
-				Metadata: &models.V1ObjectMeta{
-					Name:        "aws_test_account_pod_identity",
-					Annotations: map[string]string{"scope": "project"},
-				},
-				Spec: &models.V1AwsCloudAccount{
-					CredentialType: models.V1AwsCloudAccountCredentialTypePodDashIdentity.Pointer(),
-					PodIdentity: &models.V1AwsPodIdentityCredentials{
-						RoleArn:               "arn:aws:iam::123456789012:role/EKSPodIdentityRole",
-						PermissionBoundaryArn: "arn:aws:iam::123456789012:policy/PermissionBoundary",
-					},
-					Partition: types.Ptr("aws"),
-				},
-			},
-			expect: map[string]*string{
-				"name": types.Ptr("aws_test_account_pod_identity"), "context": types.Ptr("project"),
-				"role_arn":                types.Ptr("arn:aws:iam::123456789012:role/EKSPodIdentityRole"),
-				"permission_boundary_arn": types.Ptr("arn:aws:iam::123456789012:policy/PermissionBoundary"),
-				"partition":               types.Ptr("aws"), "type": types.Ptr(string(models.V1AwsCloudAccountCredentialTypePodDashIdentity)),
-			},
-		},
-		{
-			name: "pod identity without permission boundary",
-			account: &models.V1AwsAccount{
-				Metadata: &models.V1ObjectMeta{
-					Name:        "aws_test_account_pod_identity_no_boundary",
-					Annotations: map[string]string{"scope": "tenant"},
-				},
-				Spec: &models.V1AwsCloudAccount{
-					CredentialType: models.V1AwsCloudAccountCredentialTypePodDashIdentity.Pointer(),
-					PodIdentity: &models.V1AwsPodIdentityCredentials{
-						RoleArn: "arn:aws:iam::123456789012:role/EKSPodIdentityRole",
-					},
-					Partition:  types.Ptr("aws-us-gov"),
-					PolicyARNs: []string{"arn:aws:iam::123456789012:policy/CustomPolicy"},
-				},
-			},
-			expect: map[string]*string{
-				"name": types.Ptr("aws_test_account_pod_identity_no_boundary"), "context": types.Ptr("tenant"),
-				"role_arn":                types.Ptr("arn:aws:iam::123456789012:role/EKSPodIdentityRole"),
-				"permission_boundary_arn": types.Ptr(""), "partition": types.Ptr("aws-us-gov"),
-				"type": types.Ptr(string(models.V1AwsCloudAccountCredentialTypePodDashIdentity)),
-			},
-			expectPolicyARNs: []string{"arn:aws:iam::123456789012:policy/CustomPolicy"},
-		},
+func awsAccountState(h *resourceHarness, extra map[string]tftypes.Value) tftypes.Value {
+	attrs := map[string]tftypes.Value{
+		"id": strVal("test-aws-account-id-1"), "name": strVal("old"), "context": strVal("project"), "type": strVal("secret"),
+		"partition": strVal("aws"), "aws_access_key": strVal("old-key"), "aws_secret_key": strVal("kept-secret"),
 	}
-	for _, s := range scenarios {
-		t.Run(s.name, func(t *testing.T) {
-			rd := resourceCloudAccountAws().TestResourceData()
-			for k, v := range s.rdPreSet {
-				rd.Set(k, v)
-			}
-			diags, hasError := flattenCloudAccountAws(rd, s.account)
-			assert.Nil(t, diags)
-			assert.False(t, hasError)
-			assertFlattenResult(t, rd, s.expect, s.expectPolicyARNs)
+	for k, v := range extra {
+		attrs[k] = v
+	}
+	return h.value(attrs)
+}
+
+func TestAwsAccountRead(t *testing.T) {
+	h := newAwsAccountHarness(t, unitTestMockAPIClient)
+	resp := h.read(awsAccountState(h, nil))
+	requireNoResourceDiags(t, resp.Diagnostics)
+	assert.Equal(t, "test-aws-account-1", attrString(t, resp.State, "name"))
+	assert.Equal(t, "test-access-key", attrString(t, resp.State, "aws_access_key"))
+	assert.Equal(t, "kept-secret", attrString(t, resp.State, "aws_secret_key"), "the API never returns the secret key")
+	assert.Equal(t, "", attrString(t, resp.State, "private_cloud_gateway_id"), "an unset optional attribute stays null")
+}
+
+func TestRefreshAwsAccount(t *testing.T) {
+	ctx := context.Background()
+	h := newAwsAccountHarness(t, nil)
+	secret := models.V1AwsCloudAccountCredentialTypeSecret
+	sts := models.V1AwsCloudAccountCredentialTypeSts
+	pod := models.V1AwsCloudAccountCredentialTypePodDashIdentity
+	account := func(spec *models.V1AwsCloudAccount) *models.V1AwsAccount {
+		return &models.V1AwsAccount{Metadata: &models.V1ObjectMeta{Name: "acc", Annotations: map[string]string{"scope": "tenant", OverlordUID: "pcg"}}, Spec: spec}
+	}
+
+	t.Run("the secured access key stays in use", func(t *testing.T) {
+		state := awsModel(h, awsAccountConfig(map[string]tftypes.Value{"aws_access_key": tftypes.NewValue(tftypes.String, nil), "aws_secured_access_key": strVal("old")}))
+		require.False(t, refreshAwsAccount(ctx, &state, account(&models.V1AwsCloudAccount{CredentialType: &secret, AccessKey: "from-api"}), explicitEmpty{}).HasError())
+		assert.Equal(t, "from-api", state.AwsSecuredAccessKey.ValueString())
+		assert.True(t, state.AwsAccessKey.IsNull(), "the other access key attribute stays unset")
+		assert.Equal(t, "tenant", state.Context.ValueString())
+		assert.Equal(t, "pcg", state.PrivateCloudGatewayID.ValueString())
+	})
+
+	t.Run("the deprecated access key stays in use", func(t *testing.T) {
+		state := awsModel(h, awsAccountConfig(nil))
+		require.False(t, refreshAwsAccount(ctx, &state, account(&models.V1AwsCloudAccount{CredentialType: &secret, AccessKey: "from-api"}), explicitEmpty{}).HasError())
+		assert.Equal(t, "from-api", state.AwsAccessKey.ValueString())
+		assert.True(t, state.AwsSecuredAccessKey.IsNull())
+	})
+
+	t.Run("sts", func(t *testing.T) {
+		state := awsModel(h, awsAccountConfig(map[string]tftypes.Value{"type": strVal("sts")}))
+		require.False(t, refreshAwsAccount(ctx, &state, account(&models.V1AwsCloudAccount{CredentialType: &sts, Sts: &models.V1AwsStsCredentials{Arn: "arn:role"}}), explicitEmpty{}).HasError())
+		assert.Equal(t, "sts", state.Type.ValueString())
+		assert.Equal(t, "arn:role", state.Arn.ValueString())
+	})
+
+	t.Run("pod identity, partition and policies", func(t *testing.T) {
+		state := awsModel(h, awsAccountConfig(nil))
+		partition := "aws-us-gov"
+		require.False(t, refreshAwsAccount(ctx, &state, account(&models.V1AwsCloudAccount{
+			CredentialType: &pod, Partition: &partition, PolicyARNs: []string{"arn:p1"},
+			PodIdentity: &models.V1AwsPodIdentityCredentials{RoleArn: "arn:role", PermissionBoundaryArn: "arn:boundary"},
+		}), explicitEmpty{}).HasError())
+		assert.Equal(t, "arn:role", state.RoleArn.ValueString())
+		assert.Equal(t, "arn:boundary", state.PermissionBoundaryArn.ValueString())
+		assert.Equal(t, "aws-us-gov", state.Partition.ValueString())
+		var policies []string
+		require.False(t, state.PolicyArns.ElementsAs(ctx, &policies, false).HasError())
+		assert.Equal(t, []string{"arn:p1"}, policies)
+	})
+
+	t.Run("no policies stays null", func(t *testing.T) {
+		state := awsModel(h, awsAccountConfig(nil))
+		require.False(t, refreshAwsAccount(ctx, &state, account(&models.V1AwsCloudAccount{CredentialType: &secret, PolicyARNs: []string{}}), explicitEmpty{}).HasError())
+		assert.True(t, state.PolicyArns.IsNull())
+
+		// SDK v2 stored an unset set as empty: that is null here, unless it was configured as empty.
+		state.PolicyArns = types.SetValueMust(types.StringType, nil)
+		require.False(t, refreshAwsAccount(ctx, &state, account(&models.V1AwsCloudAccount{CredentialType: &secret, PolicyARNs: []string{}}), explicitEmpty{}).HasError())
+		assert.True(t, state.PolicyArns.IsNull())
+
+		state.PolicyArns = types.SetValueMust(types.StringType, nil)
+		require.False(t, refreshAwsAccount(ctx, &state, account(&models.V1AwsCloudAccount{CredentialType: &secret, PolicyARNs: []string{}}), explicitEmpty{"policy_arns": true}).HasError())
+		assert.False(t, state.PolicyArns.IsNull(), "an explicitly empty set stays an empty set")
+	})
+}
+
+func TestAwsAccountUpdateAndDelete(t *testing.T) {
+	h := newAwsAccountHarness(t, unitTestMockAPIClient)
+	state := awsAccountState(h, nil)
+	upd := h.update(awsAccountConfig(map[string]tftypes.Value{"aws_secret_key": strVal("new-secret")}), state)
+	requireNoResourceDiags(t, upd.Diagnostics)
+	assert.Equal(t, "test-aws-account-id-1", attrString(t, upd.State, "id"))
+	assert.Equal(t, "new-secret", attrString(t, upd.State, "aws_secret_key"))
+
+	requireNoResourceDiags(t, h.delete(state).Diagnostics)
+}
+
+// When Palette rejects an update, the state keeps the values from before the apply.
+func TestAwsAccountUpdateFailureKeepsPriorState(t *testing.T) {
+	h := newAwsAccountHarness(t, unitTestMockAPINegativeClient)
+	state := awsAccountState(h, nil)
+	upd := h.update(awsAccountConfig(map[string]tftypes.Value{"aws_secret_key": strVal("new-secret")}), state)
+	require.True(t, upd.Diagnostics.HasError(), "the negative mock rejects the update")
+	assert.Equal(t, "kept-secret", attrString(t, upd.State, "aws_secret_key"))
+	assert.Equal(t, "old", attrString(t, upd.State, "name"))
+}
+
+// PLT-2553: Palette rejects an STS external ID that is not the tenant's own. When it rejects an
+// update, the state keeps the previous external_id, which a refresh cannot restore because
+// Palette never returns it.
+func TestAwsAccountUpdateFailureKeepsPriorExternalID(t *testing.T) {
+	h := newAwsAccountHarness(t, unitTestMockAPINegativeClient)
+	sts := func(externalID string) map[string]tftypes.Value {
+		return awsAccountConfig(map[string]tftypes.Value{
+			"type": strVal("sts"), "arn": strVal("arn:aws:iam::123456789012:role/palette"), "external_id": strVal(externalID),
+			"aws_access_key": tftypes.NewValue(tftypes.String, nil), "aws_secret_key": tftypes.NewValue(tftypes.String, nil),
 		})
 	}
+	state := h.value(func() map[string]tftypes.Value {
+		m := sts("tenant-external-id")
+		m["id"] = strVal("test-aws-account-id-1")
+		return m
+	}())
+	upd := h.update(sts("rejected-external-id"), state)
+	require.True(t, upd.Diagnostics.HasError())
+	assert.Equal(t, "tenant-external-id", attrString(t, upd.State, "external_id"))
 }
 
-func prepareBaseAwsAccountTestData() *schema.ResourceData {
-	d := resourceCloudAccountAws().TestResourceData()
-	d.SetId("test-aws-account-1")
-	_ = d.Set("name", "test-aws-account")
-	_ = d.Set("context", "project")
-	_ = d.Set("aws_access_key", "test-access-key")
-	_ = d.Set("aws_secret_key", "test-secret-key")
-	_ = d.Set("type", "secret")
-	_ = d.Set("arn", "test-arn")
-	_ = d.Set("external_id", "test-external-id")
-	_ = d.Set("partition", "aws")
-	_ = d.Set("policy_arns", []string{"test-policy-arn"})
-	return d
-}
+func TestAwsAccountImport(t *testing.T) {
+	h := newAwsAccountHarness(t, unitTestMockAPIClient)
+	ok := h.importState("test-import-acc-id:project")
+	requireNoResourceDiags(t, ok.Diagnostics)
+	assert.Equal(t, "test-import-acc-id", attrString(t, ok.State, "id"))
+	assert.Equal(t, "project", attrString(t, ok.State, "context"))
 
-func prepareSecuredAwsAccountTestData() *schema.ResourceData {
-	d := resourceCloudAccountAws().TestResourceData()
-	d.SetId("test-aws-account-1")
-	_ = d.Set("name", "test-aws-account-secured")
-	_ = d.Set("context", "project")
-	_ = d.Set("aws_secured_access_key", "test-secured-access-key")
-	_ = d.Set("aws_secret_key", "test-secret-key")
-	_ = d.Set("type", "secret")
-	_ = d.Set("partition", "aws")
-	_ = d.Set("policy_arns", []string{"test-policy-arn"})
-	return d
-}
-
-func TestResourceAwsAccountCRUD(t *testing.T) {
-	testResourceCRUD(t, prepareSecuredAwsAccountTestData, unitTestMockAPIClient,
-		resourceCloudAccountAwsCreate, resourceCloudAccountAwsRead, resourceCloudAccountAwsUpdate, resourceCloudAccountAwsDelete)
-}
-func TestResourceCloudAccountAwsImport(t *testing.T) {
-	ctx := context.Background()
-	d := prepareBaseAwsAccountTestData()
-	d.SetId("test-import-acc-id:project")
-	_, err := resourceAccountAwsImport(ctx, d, unitTestMockAPIClient)
-	assert.Empty(t, err)
-	assert.Equal(t, "test-import-acc-id", d.Id())
-}
-
-func TestResourceCloudAccountAwsCreateWithSecuredAccessKey(t *testing.T) {
-	ctx := context.Background()
-	d := prepareSecuredAwsAccountTestData()
-	diags := resourceCloudAccountAwsCreate(ctx, d, unitTestMockAPIClient)
-	assert.Len(t, diags, 0)
-	assert.Equal(t, "test-aws-account-1", d.Id())
-}
-
-func TestResourceCloudAccountAwsReadWithSecuredAccessKey(t *testing.T) {
-	ctx := context.Background()
-	d := prepareSecuredAwsAccountTestData()
-	diags := resourceCloudAccountAwsRead(ctx, d, unitTestMockAPIClient)
-	assert.Len(t, diags, 0)
-	assert.Equal(t, "test-aws-account-1", d.Id())
-}
-
-func TestResourceCloudAccountAwsUpdateWithSecuredAccessKey(t *testing.T) {
-	ctx := context.Background()
-	d := prepareSecuredAwsAccountTestData()
-	diags := resourceCloudAccountAwsUpdate(ctx, d, unitTestMockAPIClient)
-	assert.Len(t, diags, 0)
-	assert.Equal(t, "test-aws-account-1", d.Id())
-}
-
-func TestResourceCloudAccountAwsDeleteWithSecuredAccessKey(t *testing.T) {
-	ctx := context.Background()
-	d := prepareSecuredAwsAccountTestData()
-	diags := resourceCloudAccountAwsDelete(ctx, d, unitTestMockAPIClient)
-	assert.Len(t, diags, 0)
-}
-
-// ==================== Pod Identity Tests ====================
-
-func preparePodIdentityAwsAccountTestData() *schema.ResourceData {
-	d := resourceCloudAccountAws().TestResourceData()
-	d.SetId("test-aws-account-1")
-	_ = d.Set("name", "test-aws-account-pod-identity")
-	_ = d.Set("context", "project")
-	_ = d.Set("type", "pod-identity")
-	_ = d.Set("role_arn", "arn:aws:iam::123456789012:role/EKSPodIdentityRole")
-	_ = d.Set("permission_boundary_arn", "arn:aws:iam::123456789012:policy/PermissionBoundary")
-	_ = d.Set("partition", "aws")
-	_ = d.Set("policy_arns", []string{"arn:aws:iam::123456789012:policy/TestPolicy"})
-	return d
-}
-
-func TestResourceCloudAccountAwsCreateWithPodIdentity(t *testing.T) {
-	ctx := context.Background()
-	d := preparePodIdentityAwsAccountTestData()
-	diags := resourceCloudAccountAwsCreate(ctx, d, unitTestMockAPIClient)
-	assert.Len(t, diags, 0)
-	assert.Equal(t, "test-aws-account-1", d.Id())
-}
-
-func TestResourceCloudAccountAwsReadWithPodIdentity(t *testing.T) {
-	ctx := context.Background()
-	d := preparePodIdentityAwsAccountTestData()
-	diags := resourceCloudAccountAwsRead(ctx, d, unitTestMockAPIClient)
-	assert.Len(t, diags, 0)
-	assert.Equal(t, "test-aws-account-1", d.Id())
-}
-
-func TestResourceCloudAccountAwsUpdateWithPodIdentity(t *testing.T) {
-	ctx := context.Background()
-	d := preparePodIdentityAwsAccountTestData()
-	diags := resourceCloudAccountAwsUpdate(ctx, d, unitTestMockAPIClient)
-	assert.Len(t, diags, 0)
-	assert.Equal(t, "test-aws-account-1", d.Id())
-}
-
-func TestResourceCloudAccountAwsDeleteWithPodIdentity(t *testing.T) {
-	ctx := context.Background()
-	d := preparePodIdentityAwsAccountTestData()
-	diags := resourceCloudAccountAwsDelete(ctx, d, unitTestMockAPIClient)
-	assert.Len(t, diags, 0)
+	for _, bad := range []string{"", "no-colon", "id:staging"} {
+		assert.True(t, h.importState(bad).Diagnostics.HasError(), "import ID %q must be rejected", bad)
+	}
 }

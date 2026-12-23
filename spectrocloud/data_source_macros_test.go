@@ -4,51 +4,51 @@ import (
 	"context"
 	"testing"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-func prepareMacrosTestData() *schema.ResourceData {
-	d := dataSourceMacros().TestResourceData()
-	d.Set("context", "tenant")
-	return d
+func TestMacrosDataSourceRead(t *testing.T) {
+	for _, macroContext := range []string{"", "tenant", "project"} {
+		t.Run("context "+macroContext, func(t *testing.T) {
+			config := map[string]tftypes.Value{}
+			want := macroContext
+			if macroContext == "" {
+				want = "tenant"
+			} else {
+				config["context"] = strVal(macroContext)
+			}
+			resp := readFrameworkDataSource(t, NewMacrosDataSource(), unitTestMockAPIClient, config)
+
+			requireNoDiags(t, resp)
+			assert.NotEmpty(t, stateString(t, resp, "id"))
+			assert.Equal(t, want, stateString(t, resp, "context"))
+
+			var macros map[string]string
+			require.False(t, resp.State.GetAttribute(context.Background(), path.Root("macros_map"), &macros).HasError())
+			assert.NotEmpty(t, macros)
+		})
+	}
 }
 
-func TestDataSourceMacrosRead(t *testing.T) {
-	ctx := context.Background()
-	resourceData := prepareMacrosTestData()
+func TestMacrosDataSourceReadByName(t *testing.T) {
+	all := readFrameworkDataSource(t, NewMacrosDataSource(), unitTestMockAPIClient, nil)
+	var macros map[string]string
+	require.False(t, all.State.GetAttribute(context.Background(), path.Root("macros_map"), &macros).HasError())
+	require.NotEmpty(t, macros)
 
-	// Call the function
-	diags := dataSourceMacrosRead(ctx, resourceData, unitTestMockAPIClient)
+	for name, value := range macros {
+		resp := readFrameworkDataSource(t, NewMacrosDataSource(), unitTestMockAPIClient,
+			map[string]tftypes.Value{"macro_name": strVal(name)})
+		requireNoDiags(t, resp)
+		assert.Equal(t, value, stateString(t, resp, "macro_value"))
+		assert.Equal(t, name, stateString(t, resp, "macro_name"))
+		break
+	}
 
-	// Assertions
-	assert.Equal(t, 0, len(diags))
-	assert.NotEmpty(t, resourceData.Id())
-
-	// Verify macros are set
-	macros, ok := resourceData.GetOk("macros_map")
-	assert.True(t, ok)
-	macroMap, ok := macros.(map[string]interface{})
-	assert.True(t, ok)
-	assert.NotEmpty(t, macroMap)
-}
-
-func TestDataSourceProjectMacrosRead(t *testing.T) {
-	ctx := context.Background()
-	resourceData := prepareMacrosTestData()
-	resourceData.Set("context", "project")
-
-	// Call the function
-	diags := dataSourceMacrosRead(ctx, resourceData, unitTestMockAPIClient)
-
-	// Assertions
-	assert.Equal(t, 0, len(diags))
-	assert.NotEmpty(t, resourceData.Id())
-
-	// Verify macros are set
-	macros, ok := resourceData.GetOk("macros_map")
-	assert.True(t, ok)
-	macroMap, ok := macros.(map[string]interface{})
-	assert.True(t, ok)
-	assert.NotEmpty(t, macroMap)
+	resp := readFrameworkDataSource(t, NewMacrosDataSource(), unitTestMockAPIClient,
+		map[string]tftypes.Value{"macro_name": strVal("no-such-macro")})
+	requireErrorSummary(t, resp, "macro with name 'no-such-macro' not found")
 }

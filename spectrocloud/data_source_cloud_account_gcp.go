@@ -2,100 +2,98 @@ package spectrocloud
 
 import (
 	"context"
-	"fmt"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
 )
 
-func dataSourceCloudAccountGcp() *schema.Resource {
-	return &schema.Resource{
-		ReadContext: dataSourceCloudAccountGcpRead,
-		Description: "A data source for retrieving information about a GCP cloud account registered in Palette.",
+var (
+	_ datasource.DataSource                     = &cloudAccountGcpDataSource{}
+	_ datasource.DataSourceWithConfigure        = &cloudAccountGcpDataSource{}
+	_ datasource.DataSourceWithConfigValidators = &cloudAccountGcpDataSource{}
+)
 
-		Schema: map[string]*schema.Schema{
-			"id": {
-				Type:         schema.TypeString,
-				Description:  "ID of the GCP cloud account registered in Palette.",
-				Optional:     true,
-				Computed:     true,
-				ExactlyOneOf: []string{"id", "name"},
+// NewCloudAccountGcpDataSource returns the spectrocloud_cloudaccount_gcp data source.
+func NewCloudAccountGcpDataSource() datasource.DataSource {
+	return &cloudAccountGcpDataSource{}
+}
+
+type cloudAccountGcpDataSource struct {
+	frameworkDataSource
+}
+
+type cloudAccountGcpDataSourceModel struct {
+	ID      types.String `tfsdk:"id"`
+	Name    types.String `tfsdk:"name"`
+	Context types.String `tfsdk:"context"`
+}
+
+var cloudAccountGcpLookup = cloudAccountLookup[*models.V1GcpAccount]{
+	meta:            func(a *models.V1GcpAccount) *models.V1ObjectMeta { return a.Metadata },
+	multipleSummary: "Found multiple cloud accounts",
+	multipleDetail:  "more than 1 account found for name - '%s'. Kindly re-try with `context` set, Allowed value `project` or `tenant`",
+	notFoundSummary: "Unable to find gcp cloud account",
+	notFoundDetail:  "Unable to find the specified gcp cloud account",
+}
+
+func (d *cloudAccountGcpDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_cloudaccount_gcp"
+}
+
+func (d *cloudAccountGcpDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		Description: "A data source for retrieving information about a GCP cloud account registered in Palette.",
+		Attributes: map[string]schema.Attribute{
+			"id": schema.StringAttribute{
+				Optional:    true,
+				Computed:    true,
+				Description: "ID of the GCP cloud account registered in Palette.",
 			},
-			"name": {
-				Type:         schema.TypeString,
-				Description:  "Name of the GCP cloud account registered in Palette.",
-				Optional:     true,
-				Computed:     true,
-				ExactlyOneOf: []string{"id", "name"},
+			"name": schema.StringAttribute{
+				Optional:    true,
+				Computed:    true,
+				Description: "Name of the GCP cloud account registered in Palette.",
 			},
-			"context": {
-				Type:         schema.TypeString,
-				Optional:     true,
-				Default:      "",
-				ValidateFunc: validation.StringInSlice([]string{"", "project", "tenant"}, false),
-				Description:  "The context of the cluster. Allowed values are `project` or `tenant` or ``. ",
+			"context": schema.StringAttribute{
+				Optional:    true,
+				Validators:  cloudAccountContextValidators(),
+				Description: "The context of the cluster. Allowed values are `project` or `tenant` or ``. ",
 			},
 		},
 	}
 }
 
-func dataSourceCloudAccountGcpRead(_ context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	c := getV1ClientWithResourceContext(m, "")
+func (d *cloudAccountGcpDataSource) ConfigValidators(context.Context) []datasource.ConfigValidator {
+	return cloudAccountConfigValidators()
+}
 
-	// Warning or errors can be collected in a slice type
-	var diags diag.Diagnostics
+func (d *cloudAccountGcpDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
+	d.configure(req, resp)
+}
 
-	accounts, err := c.GetCloudAccountsGcp()
+func (d *cloudAccountGcpDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	var cfg cloudAccountGcpDataSourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() || !d.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+
+	accounts, err := d.client("").GetCloudAccountsGcp()
 	if err != nil {
-		return handleReadError(d, err, diags)
+		readFailed(ctx, resp, err)
+		return
+	}
+	account, ok := cloudAccountGcpLookup.find(accounts, cfg.ID.ValueString(), cfg.Name.ValueString(), cfg.Context.ValueString(), &resp.Diagnostics)
+	if !ok {
+		return
 	}
 
-	var account *models.V1GcpAccount
-	filteredAccounts := make([]*models.V1GcpAccount, 0)
-	for _, a := range accounts {
-		if v, ok := d.GetOk("id"); ok && v.(string) == a.Metadata.UID {
-			account = a
-			break
-		} else if v, ok := d.GetOk("name"); ok && v.(string) == a.Metadata.Name {
-			filteredAccounts = append(filteredAccounts, a)
-		}
-	}
-
-	if len(filteredAccounts) > 1 {
-		if accContext, ok := d.GetOk("context"); ok && accContext != "" {
-			for _, ac := range filteredAccounts {
-				if ac.Metadata.Annotations["scope"] == accContext {
-					account = ac
-					break
-				}
-			}
-		} else {
-			diags = append(diags, diag.Diagnostic{
-				Severity: diag.Error,
-				Summary:  "Found multiple cloud accounts",
-				Detail:   fmt.Sprintf("more than 1 account found for name - '%s'. Kindly re-try with `context` set, Allowed value `project` or `tenant`", d.Get("name").(string)),
-			})
-			return diags
-		}
-	} else if len(filteredAccounts) == 1 {
-		account = filteredAccounts[0]
-	}
-
-	if account == nil {
-		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Error,
-			Summary:  "Unable to find gcp cloud account",
-			Detail:   "Unable to find the specified gcp cloud account",
-		})
-		return diags
-	}
-
-	d.SetId(account.Metadata.UID)
-	if err := d.Set("name", account.Metadata.Name); err != nil {
-		return diag.FromErr(err)
-	}
-
-	return diags
+	// context is null when not set or empty (the SDK v2 provider stored "" as null).
+	resp.Diagnostics.Append(resp.State.Set(ctx, &cloudAccountGcpDataSourceModel{
+		ID:      types.StringValue(account.Metadata.UID),
+		Name:    types.StringValue(account.Metadata.Name),
+		Context: cloudAccountContextState(cfg.Context),
+	})...)
 }

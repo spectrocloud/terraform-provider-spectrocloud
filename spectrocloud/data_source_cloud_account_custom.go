@@ -2,104 +2,104 @@ package spectrocloud
 
 import (
 	"context"
-	"fmt"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
 )
 
-func dataSourceCloudAccountCustom() *schema.Resource {
-	return &schema.Resource{
-		ReadContext: dataSourceCloudAccountCustomRead,
-		Description: "Data source for looking up a custom cloud account by ID or name.",
+var (
+	_ datasource.DataSource                     = &cloudAccountCustomDataSource{}
+	_ datasource.DataSourceWithConfigure        = &cloudAccountCustomDataSource{}
+	_ datasource.DataSourceWithConfigValidators = &cloudAccountCustomDataSource{}
+)
 
-		Schema: map[string]*schema.Schema{
-			"id": {
-				Type:         schema.TypeString,
-				Optional:     true,
-				Computed:     true,
-				ExactlyOneOf: []string{"id", "name"},
-				Description:  "The unique identifier of the cloud account. Either `id` or `name` must be provided.",
+// NewCloudAccountCustomDataSource returns the spectrocloud_cloudaccount_custom data source.
+func NewCloudAccountCustomDataSource() datasource.DataSource {
+	return &cloudAccountCustomDataSource{}
+}
+
+type cloudAccountCustomDataSource struct {
+	frameworkDataSource
+}
+
+type cloudAccountCustomDataSourceModel struct {
+	ID      types.String `tfsdk:"id"`
+	Name    types.String `tfsdk:"name"`
+	Context types.String `tfsdk:"context"`
+	Cloud   types.String `tfsdk:"cloud"`
+}
+
+var cloudAccountCustomLookup = cloudAccountLookup[*models.V1CustomAccount]{
+	meta:            func(a *models.V1CustomAccount) *models.V1ObjectMeta { return a.Metadata },
+	multipleSummary: "Found multiple cloud accounts",
+	multipleDetail:  "more than 1 account found for name - '%s'. Kindly re-try with `context` set, Allowed value `project` or `tenant`",
+	notFoundSummary: "Unable to find cloud account",
+	notFoundDetail:  "Unable to find the specified aws cloud account",
+}
+
+func (d *cloudAccountCustomDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_cloudaccount_custom"
+}
+
+func (d *cloudAccountCustomDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		Description: "Data source for looking up a custom cloud account by ID or name.",
+		Attributes: map[string]schema.Attribute{
+			"id": schema.StringAttribute{
+				Optional:    true,
+				Computed:    true,
+				Description: "The unique identifier of the cloud account. Either `id` or `name` must be provided.",
 			},
-			"name": {
-				Type:         schema.TypeString,
-				Optional:     true,
-				Computed:     true,
-				ExactlyOneOf: []string{"id", "name"},
-				Description:  "The name of the cloud account. Either `id` or `name` must be provided.",
+			"name": schema.StringAttribute{
+				Optional:    true,
+				Computed:    true,
+				Description: "The name of the cloud account. Either `id` or `name` must be provided.",
 			},
-			"cloud": {
-				Type:        schema.TypeString,
+			"context": schema.StringAttribute{
+				Optional:    true,
+				Validators:  cloudAccountContextValidators(),
+				Description: "The context of the cluster. Allowed values are `project` or `tenant` or ``. ",
+			},
+			"cloud": schema.StringAttribute{
 				Required:    true,
 				Description: "The custom cloud provider name (e.g., `nutanix`).",
-			},
-			"context": {
-				Type:         schema.TypeString,
-				Optional:     true,
-				Default:      "",
-				ValidateFunc: validation.StringInSlice([]string{"", "project", "tenant"}, false),
-				Description:  "The context of the cluster. Allowed values are `project` or `tenant` or ``. ",
 			},
 		},
 	}
 }
 
-func dataSourceCloudAccountCustomRead(_ context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	c := getV1ClientWithResourceContext(m, "")
-	// Warning or errors can be collected in a slice type
-	var diags diag.Diagnostics
-	cloudType := d.Get("cloud").(string)
+func (d *cloudAccountCustomDataSource) ConfigValidators(context.Context) []datasource.ConfigValidator {
+	return cloudAccountConfigValidators()
+}
 
-	accounts, err := c.GetCustomCloudAccountList(cloudType)
+func (d *cloudAccountCustomDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
+	d.configure(req, resp)
+}
+
+func (d *cloudAccountCustomDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	var cfg cloudAccountCustomDataSourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() || !d.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+
+	accounts, err := d.client("").GetCustomCloudAccountList(cfg.Cloud.ValueString())
 	if err != nil {
-		return handleReadError(d, err, diags)
+		readFailed(ctx, resp, err)
+		return
 	}
-	var account *models.V1CustomAccount
-	filteredAccounts := make([]*models.V1CustomAccount, 0)
-	for _, a := range accounts {
-		if v, ok := d.GetOk("id"); ok && v.(string) == a.Metadata.UID {
-			account = a
-			break
-		} else if v, ok := d.GetOk("name"); ok && v.(string) == a.Metadata.Name {
-			filteredAccounts = append(filteredAccounts, a)
-		}
+	account, ok := cloudAccountCustomLookup.find(accounts, cfg.ID.ValueString(), cfg.Name.ValueString(), cfg.Context.ValueString(), &resp.Diagnostics)
+	if !ok {
+		return
 	}
 
-	if len(filteredAccounts) > 1 {
-		if accContext, ok := d.GetOk("context"); ok && accContext != "" {
-			for _, ac := range filteredAccounts {
-				if ac.Metadata.Annotations["scope"] == accContext {
-					account = ac
-					break
-				}
-			}
-		} else {
-			diags = append(diags, diag.Diagnostic{
-				Severity: diag.Error,
-				Summary:  "Found multiple cloud accounts",
-				Detail:   fmt.Sprintf("more than 1 account found for name - '%s'. Kindly re-try with `context` set, Allowed value `project` or `tenant`", d.Get("name").(string)),
-			})
-			return diags
-		}
-	} else if len(filteredAccounts) == 1 {
-		account = filteredAccounts[0]
-	}
-
-	if account == nil {
-		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Error,
-			Summary:  "Unable to find cloud account",
-			Detail:   "Unable to find the specified aws cloud account",
-		})
-		return diags
-	}
-
-	d.SetId(account.Metadata.UID)
-	err = d.Set("name", account.Metadata.Name)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	return diags
+	// context is null when not set or empty (the SDK v2 provider stored "" as null).
+	resp.Diagnostics.Append(resp.State.Set(ctx, &cloudAccountCustomDataSourceModel{
+		ID:      types.StringValue(account.Metadata.UID),
+		Name:    types.StringValue(account.Metadata.Name),
+		Context: cloudAccountContextState(cfg.Context),
+		Cloud:   cfg.Cloud,
+	})...)
 }

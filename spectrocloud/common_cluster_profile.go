@@ -494,3 +494,15 @@ func getPacksContent(packs []*models.V1PackRef, c *client.V1Client, d *schema.Re
 	}
 	return packManifests, nil, false
 }
+
+func GetDiagPacks(d *schema.ResourceData, err error) ([]*models.V1PackManifestEntity, diag.Diagnostics, bool) {
+	diagPacks := make([]*models.V1PackManifestEntity, 0)
+	for _, pack := range d.Get("pack").([]interface{}) {
+		if p, e := toClusterProfilePackCreate(pack); e != nil {
+			return nil, diag.FromErr(err), true
+		} else {
+			diagPacks = append(diagPacks, p)
+		}
+	}
+	return diagPacks, nil, false
+}

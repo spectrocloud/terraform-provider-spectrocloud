@@ -1,25 +1,28 @@
 package spectrocloud
 
 import (
-	"context"
-	"github.com/stretchr/testify/assert"
 	"testing"
+
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	"github.com/stretchr/testify/assert"
 )
 
-func TestDataSourcePCGRead(t *testing.T) {
-	resourceData := dataSourcePCG().TestResourceData()
-	_ = resourceData.Set("name", "test-pcg-name")
-	diags := dataSourcePCGRead(context.Background(), resourceData, unitTestMockAPIClient)
+func TestPCGDataSourceRead(t *testing.T) {
+	resp := readFrameworkDataSource(t, NewPCGDataSource(), unitTestMockAPIClient,
+		map[string]tftypes.Value{"name": strVal("test-pcg-name")})
 
-	assert.Len(t, diags, 0)
-	assert.Equal(t, "test-pcg-name", resourceData.Get("name").(string))
-	assert.NotEmpty(t, resourceData.Id())
+	requireNoDiags(t, resp)
+	assert.Equal(t, "test-pcg-name", stateString(t, resp, "name"))
+	assert.NotEmpty(t, stateString(t, resp, "id"))
 }
 
-func TestDataSourcePCGRead_MissingName(t *testing.T) {
-	resourceData := dataSourcePCG().TestResourceData()
-
-	diags := dataSourcePCGRead(context.Background(), resourceData, unitTestMockAPIClient)
-
-	assert.Empty(t, diags)
+func TestPCGDataSourceReadWithoutNameIsEmpty(t *testing.T) {
+	for name, config := range map[string]map[string]tftypes.Value{
+		"only id": {"id": strVal("pcg-uid")},
+		"neither": nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			requireNoResult(t, readFrameworkDataSource(t, NewPCGDataSource(), unitTestMockAPIClient, config))
+		})
+	}
 }

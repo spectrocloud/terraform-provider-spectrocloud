@@ -70,34 +70,6 @@ func TestResolveRegistryUIDToName_NonEmpty(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// dataSourcePermissionRead (36%)
-// ---------------------------------------------------------------------------
-
-func TestDataSourcePermissionRead_WithValues(t *testing.T) {
-	defer func() { _ = recover() }()
-
-	d := dataSourcePermission().TestResourceData()
-	// Populate resource + scope to hit the SDK-call branch.
-	_ = d.Set("resource", "cluster")
-	_ = d.Set("scope", "project")
-	_ = dataSourcePermissionRead(context.Background(), d, unitTestMockAPIClient)
-}
-
-// ---------------------------------------------------------------------------
-// Data source cluster profile (33%)
-// ---------------------------------------------------------------------------
-
-func TestDataSourceClusterProfileRead_WithID(t *testing.T) {
-	defer func() { _ = recover() }()
-
-	d := dataSourceClusterProfile().TestResourceData()
-	d.SetId("test-profile-uid")
-	_ = d.Set("name", "test-profile")
-	_ = d.Set("context", "project")
-	_ = dataSourceClusterProfileRead(context.Background(), d, unitTestMockAPIClient)
-}
-
-// ---------------------------------------------------------------------------
 // EKS Create attempt with recover
 // ---------------------------------------------------------------------------
 

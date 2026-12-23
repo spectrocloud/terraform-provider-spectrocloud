@@ -3,99 +3,112 @@ package spectrocloud
 import (
 	"context"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
 )
 
-func dataSourceClusterConfigPolicy() *schema.Resource {
-	return &schema.Resource{
-		ReadContext: dataSourceClusterConfigPolicyRead,
+var (
+	_ datasource.DataSource              = &clusterConfigPolicyDataSource{}
+	_ datasource.DataSourceWithConfigure = &clusterConfigPolicyDataSource{}
+)
+
+var policyScheduleType = types.ObjectType{AttrTypes: map[string]attr.Type{
+	"name":         types.StringType,
+	"start_cron":   types.StringType,
+	"duration_hrs": types.Int64Type,
+}}
+
+// NewClusterConfigPolicyDataSource returns the spectrocloud_cluster_config_policy data source.
+func NewClusterConfigPolicyDataSource() datasource.DataSource {
+	return &clusterConfigPolicyDataSource{}
+}
+
+type clusterConfigPolicyDataSource struct {
+	frameworkDataSource
+}
+
+func (d *clusterConfigPolicyDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_cluster_config_policy"
+}
+
+func (d *clusterConfigPolicyDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	resp.Schema = schema.Schema{
 		Description: "Data source for retrieving information about a cluster config policy (maintenance policy).",
-		Schema: map[string]*schema.Schema{
-			"name": {
-				Type:        schema.TypeString,
+		Attributes: map[string]schema.Attribute{
+			// The SDK v2 provider added `id` to every schema, as optional and computed.
+			"id": schema.StringAttribute{
+				Optional: true,
+				Computed: true,
+			},
+			"name": schema.StringAttribute{
 				Required:    true,
 				Description: "The name of the cluster config policy.",
 			},
-			"context": {
-				Type:         schema.TypeString,
-				Optional:     true,
-				Default:      "project",
-				ValidateFunc: validation.StringInSlice([]string{"project", "tenant"}, false),
+			"context": schema.StringAttribute{
+				Optional:   true,
+				Validators: []validator.String{stringvalidator.OneOf("project", "tenant")},
 				Description: "The context of the cluster config policy. Allowed values are `project` or `tenant`. " +
 					"Default value is `project`. " + PROJECT_NAME_NUANCE,
 			},
-			"tags": {
-				Type:     schema.TypeSet,
-				Computed: true,
-				Set:      schema.HashString,
-				Elem: &schema.Schema{
-					Type: schema.TypeString,
-				},
+			"tags": schema.SetAttribute{
+				Computed:    true,
+				ElementType: types.StringType,
 				Description: "Set of tag strings assigned to the cluster config policy.",
 			},
-			"schedules": {
-				Type:        schema.TypeList,
+			"schedules": schema.ListAttribute{
 				Computed:    true,
+				ElementType: policyScheduleType,
 				Description: "List of maintenance schedules for the policy.",
-				Elem: &schema.Resource{
-					Schema: map[string]*schema.Schema{
-						"name": {
-							Type:        schema.TypeString,
-							Computed:    true,
-							Description: "Name of the upgrade schedule.",
-						},
-						"start_cron": {
-							Type:        schema.TypeString,
-							Computed:    true,
-							Description: "Cron expression for the start time of the schedule.",
-						},
-						"duration_hrs": {
-							Type:        schema.TypeInt,
-							Computed:    true,
-							Description: "Specifies the time window in hours during which the system is allowed to start upgrades on eligible clusters.",
-						},
-					},
-				},
 			},
 		},
 	}
 }
 
-func dataSourceClusterConfigPolicyRead(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	c := getV1ClientWithResourceContext(m, d.Get("context").(string))
-	var diags diag.Diagnostics
+func (d *clusterConfigPolicyDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
+	d.configure(req, resp)
+}
 
-	name := d.Get("name").(string)
-	policySummary, err := c.GetClusterConfigPolicyByName(name)
+func (d *clusterConfigPolicyDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	var name, configContext types.String
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("name"), &name)...)
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("context"), &configContext)...)
+	if resp.Diagnostics.HasError() || !d.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+
+	policyContext := defaultConfigContext
+	if !configContext.IsNull() {
+		policyContext = configContext.ValueString()
+	}
+	c := d.client(policyContext)
+
+	summary, err := c.GetClusterConfigPolicyByName(name.ValueString())
 	if err != nil {
-		return handleReadError(d, err, diags)
+		readFailed(ctx, resp, err)
+		return
 	}
-
-	policy, err := c.GetClusterConfigPolicy(policySummary.Metadata.UID)
+	policy, err := c.GetClusterConfigPolicy(summary.Metadata.UID)
 	if err != nil {
-		return handleReadError(d, err, diags)
+		readFailed(ctx, resp, err)
+		return
 	}
 
-	d.SetId(policy.Metadata.UID)
-
-	if err := d.Set("name", policy.Metadata.Name); err != nil {
-		return diag.FromErr(err)
+	values := map[string]interface{}{
+		"id":      policy.Metadata.UID,
+		"name":    policy.Metadata.Name,
+		"context": policyContext,
+		"tags":    flattenTags(policy.Metadata.Labels),
 	}
-
-	if err := d.Set("tags", flattenTags(policy.Metadata.Labels)); err != nil {
-		return diag.FromErr(err)
-	}
-
 	if policy.Spec != nil {
-		if err := d.Set("schedules", flattenClusterConfigPolicySchedulesForDataSource(policy.Spec.Schedules)); err != nil {
-			return diag.FromErr(err)
-		}
+		values["schedules"] = flattenClusterConfigPolicySchedulesForDataSource(policy.Spec.Schedules)
 	}
-
-	return diags
+	resp.Diagnostics.Append(setStateFromMap(ctx, &resp.State, values)...)
 }
 
 // flattenClusterConfigPolicySchedulesForDataSource returns a slice for use with TypeList in data sources

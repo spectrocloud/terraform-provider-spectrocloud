@@ -1,9 +1,13 @@
 package main
 
 import (
+	"context"
 	"flag"
+	"log"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/plugin"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov5/tf5server"
+	"github.com/hashicorp/terraform-plugin-mux/tf5muxserver"
+
 	"github.com/spectrocloud/terraform-provider-spectrocloud/spectrocloud"
 )
 
@@ -26,17 +30,31 @@ var (
 	// commit  string = ""
 )
 
+const providerAddr = "registry.terraform.io/spectrocloud/spectrocloud"
+
 func main() {
 	var debugMode bool
 
 	flag.BoolVar(&debugMode, "debug", false, "set to true to run the provider with support for debuggers like delve")
 	flag.Parse()
 
-	opts := &plugin.ServeOpts{
-		Debug:        debugMode,
-		ProviderAddr: "registry.terraform.io/spectrocloud/spectrocloud",
-		ProviderFunc: spectrocloud.New(version),
+	// The provider is served by two servers behind one mux: the SDK v2 provider
+	// and the Plugin Framework provider. Each resource and data source is served
+	// by exactly one of them; they move to the Framework a few at a time. The
+	// SDK v2 provider is still served, so it reports client configuration errors
+	// and the Framework provider stays quiet about them.
+	ctx := context.Background()
+	muxServer, err := tf5muxserver.NewMuxServer(ctx, spectrocloud.ProviderServers(version, false)...)
+	if err != nil {
+		log.Fatal(err)
 	}
 
-	plugin.Serve(opts)
+	var serveOpts []tf5server.ServeOpt
+	if debugMode {
+		serveOpts = append(serveOpts, tf5server.WithManagedDebug())
+	}
+
+	if err := tf5server.Serve(providerAddr, muxServer.ProviderServer, serveOpts...); err != nil {
+		log.Fatal(err)
+	}
 }

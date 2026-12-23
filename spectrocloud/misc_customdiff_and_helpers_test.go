@@ -244,16 +244,6 @@ func TestResolveRegistryNameToUID_NonEmpty(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// GetCommonRegistryOci (0%)
-// ---------------------------------------------------------------------------
-
-func TestGetCommonRegistryOci_EmptyID(t *testing.T) {
-	d := resourceRegistryOciEcr().TestResourceData()
-	_, err := GetCommonRegistryOci(d, unitTestMockAPIClient)
-	require.Error(t, err)
-}
-
-// ---------------------------------------------------------------------------
 // resourceClusterProfile:1133 getRegistryIsSyncSupported at 0%
 // ---------------------------------------------------------------------------
 

@@ -2,23 +2,50 @@ package spectrocloud
 
 import (
 	"context"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-	"github.com/stretchr/testify/assert"
 	"testing"
+
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	"github.com/stretchr/testify/assert"
 )
 
-func TestDataSourceProjectRead(t *testing.T) {
-	d := schema.TestResourceDataRaw(t, map[string]*schema.Schema{
-		"name": {
-			Type:     schema.TypeString,
-			Required: true,
-		},
-	}, map[string]interface{}{
-		"name": "Default",
-	})
+func TestProjectDataSourceMetadata(t *testing.T) {
+	var resp datasource.MetadataResponse
+	NewProjectDataSource().Metadata(context.Background(), datasource.MetadataRequest{ProviderTypeName: "spectrocloud"}, &resp)
+	assert.Equal(t, "spectrocloud_project", resp.TypeName)
+}
 
-	diags := dataSourceProjectRead(context.Background(), d, unitTestMockAPIClient)
+func TestProjectDataSourceReadByName(t *testing.T) {
+	resp := readFrameworkDataSource(t, NewProjectDataSource(), unitTestMockAPIClient,
+		map[string]tftypes.Value{"name": strVal("Default")})
 
-	assert.Empty(t, diags)
-	assert.Equal(t, "Default", d.Get("name"))
+	requireNoDiags(t, resp)
+	assert.Equal(t, "Default", stateString(t, resp, "name"))
+	assert.NotEmpty(t, stateString(t, resp, "id"))
+}
+
+func TestProjectDataSourceReadByNameNotFound(t *testing.T) {
+	resp := readFrameworkDataSource(t, NewProjectDataSource(), unitTestMockAPIClient,
+		map[string]tftypes.Value{"name": strVal("no-such-project")})
+
+	requireErrorSummary(t, resp, "project 'no-such-project' not found")
+}
+
+// Without a name nothing is looked up and the API is not called: the result is
+// empty (a null object), as with the SDK v2 data source. This includes the case of only an id.
+func TestProjectDataSourceReadWithoutNameIsNull(t *testing.T) {
+	for name, config := range map[string]map[string]tftypes.Value{
+		"only id": {"id": strVal("proj-123")},
+		"neither": nil,
+	} {
+		t.Run(name, func(t *testing.T) {
+			resp := readFrameworkDataSource(t, NewProjectDataSource(), unitTestMockAPINegativeClient, config)
+			requireNoResult(t, resp)
+		})
+	}
+}
+
+func TestProjectDataSourceReadProviderNotConfigured(t *testing.T) {
+	resp := readFrameworkDataSource(t, NewProjectDataSource(), nil, map[string]tftypes.Value{"name": strVal("Default")})
+	requireErrorSummary(t, resp, "Provider not configured")
 }

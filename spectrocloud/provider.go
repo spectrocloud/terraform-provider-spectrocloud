@@ -2,16 +2,13 @@ package spectrocloud
 
 import (
 	"context"
-	"crypto/tls"
-	"net/http"
+	"errors"
 	"os"
 	"time"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
-
-	"github.com/spectrocloud/palette-sdk-go/client"
 )
 
 // make a constant string describing which project will be specified.
@@ -126,9 +123,6 @@ func New(version string) func() *schema.Provider {
 				},
 			},
 			ResourcesMap: map[string]*schema.Resource{
-				"spectrocloud_team": resourceTeam(),
-
-				"spectrocloud_project": resourceProject(),
 
 				"spectrocloud_macros": resourceMacros(),
 
@@ -141,34 +135,26 @@ func New(version string) func() *schema.Provider {
 				"spectrocloud_cluster_profile":        resourceClusterProfile(),
 				"spectrocloud_cluster_profile_import": resourceClusterProfileImportFeature(),
 
-				"spectrocloud_cloudaccount_custom":  resourceCloudAccountCustom(),
 				"spectrocloud_cluster_custom_cloud": resourceClusterCustomCloud(),
 
-				"spectrocloud_cloudaccount_aws": resourceCloudAccountAws(),
-				"spectrocloud_cluster_aws":      resourceClusterAws(),
+				"spectrocloud_cluster_aws": resourceClusterAws(),
 
-				"spectrocloud_cloudaccount_maas": resourceCloudAccountMaas(),
-				"spectrocloud_cluster_maas":      resourceClusterMaas(),
+				"spectrocloud_cluster_maas": resourceClusterMaas(),
 
 				"spectrocloud_cluster_eks": resourceClusterEks(),
 
-				"spectrocloud_cloudaccount_azure": resourceCloudAccountAzure(),
-				"spectrocloud_cluster_azure":      resourceClusterAzure(),
+				"spectrocloud_cluster_azure": resourceClusterAzure(),
 
 				"spectrocloud_cluster_aks": resourceClusterAks(),
 
 				"spectrocloud_cluster_brownfield": resourceClusterBrownfield(),
 
-				"spectrocloud_cloudaccount_gcp": resourceCloudAccountGcp(),
-
 				"spectrocloud_cluster_gcp": resourceClusterGcp(),
 				"spectrocloud_cluster_gke": resourceClusterGke(),
 
-				"spectrocloud_cloudaccount_apache_cloudstack": resourceCloudAccountApacheCloudStack(),
-				"spectrocloud_cluster_apache_cloudstack":      resourceClusterApacheCloudStack(),
+				"spectrocloud_cluster_apache_cloudstack": resourceClusterApacheCloudStack(),
 
-				"spectrocloud_cloudaccount_vsphere": resourceCloudAccountVsphere(),
-				"spectrocloud_cluster_vsphere":      resourceClusterVsphere(),
+				"spectrocloud_cluster_vsphere": resourceClusterVsphere(),
 
 				"spectrocloud_cluster_edge_native": resourceClusterEdgeNative(),
 
@@ -192,17 +178,11 @@ func New(version string) func() *schema.Provider {
 
 				"spectrocloud_backup_storage_location": resourceBackupStorageLocation(),
 
-				"spectrocloud_registry_oci":  resourceRegistryOciEcr(),
-				"spectrocloud_registry_helm": resourceRegistryHelm(),
-				"spectrocloud_registry_pack": resourceRegistryPack(),
-
 				"spectrocloud_appliance": resourceAppliance(),
 
 				"spectrocloud_workspace":          resourceWorkspace(),
 				"spectrocloud_alert":              resourceAlert(),
 				"spectrocloud_ssh_key":            resourceSSHKey(),
-				"spectrocloud_user":               resourceUser(),
-				"spectrocloud_role":               resourceRole(),
 				"spectrocloud_password_policy":    resourcePasswordPolicy(),
 				"spectrocloud_resource_limit":     resourceResourceLimit(),
 				"spectrocloud_developer_setting":  resourceDeveloperSetting(),
@@ -213,59 +193,8 @@ func New(version string) func() *schema.Provider {
 				"spectrocloud_rate_config":        resourceRateConfig(),
 				"spectrocloud_hardened_images":    resourceHardenedImages(),
 			},
-			DataSourcesMap: map[string]*schema.Resource{
-				"spectrocloud_permission": dataSourcePermission(),
-
-				"spectrocloud_rate_config": dataSourceRateConfig(),
-
-				"spectrocloud_hardened_images": dataSourceHardenedImages(),
-
-				"spectrocloud_team": dataSourceTeam(),
-
-				"spectrocloud_user":    dataSourceUser(),
-				"spectrocloud_project": dataSourceProject(),
-
-				"spectrocloud_filter": dataSourceFilter(),
-
-				"spectrocloud_cluster_config_template": dataSourceClusterConfigTemplate(),
-				"spectrocloud_cluster_config_policy":   dataSourceClusterConfigPolicy(),
-
-				"spectrocloud_role": dataSourceRole(),
-
-				"spectrocloud_pack":        dataSourcePack(),
-				"spectrocloud_pack_simple": dataSourcePackSimple(),
-
-				"spectrocloud_cluster_profile": dataSourceClusterProfile(),
-
-				"spectrocloud_cloudaccount_aws": dataSourceCloudAccountAws(),
-
-				"spectrocloud_cloudaccount_azure":             dataSourceCloudAccountAzure(),
-				"spectrocloud_cloudaccount_gcp":               dataSourceCloudAccountGcp(),
-				"spectrocloud_cloudaccount_vsphere":           dataSourceCloudAccountVsphere(),
-				"spectrocloud_cloudaccount_apache_cloudstack": dataSourceCloudAccountApacheCloudStack(),
-				"spectrocloud_cloudaccount_maas":              dataSourceCloudAccountMaas(),
-				"spectrocloud_cloudaccount_custom":            dataSourceCloudAccountCustom(),
-
-				"spectrocloud_backup_storage_location": dataSourceBackupStorageLocation(),
-
-				"spectrocloud_registry_pack": dataSourceRegistryPack(),
-				"spectrocloud_registry_helm": dataSourceRegistryHelm(),
-				"spectrocloud_registry_oci":  dataSourceRegistryOci(),
-				"spectrocloud_registry":      dataSourceRegistry(), // registry datasource for all types.
-
-				"spectrocloud_appliance":                   dataSourceAppliance(),
-				"spectrocloud_appliances":                  dataSourceAppliances(),
-				"spectrocloud_cluster":                     dataSourceCluster(),
-				"spectrocloud_cluster_group":               dataSourceClusterGroup(),
-				"spectrocloud_application_profile":         dataSourceApplicationProfile(),
-				"spectrocloud_workspace":                   dataSourceWorkspace(),
-				"spectrocloud_private_cloud_gateway":       dataSourcePCG(),
-				"spectrocloud_ippool":                      dataSourcePrivateCloudGatewayIpPool(),
-				"spectrocloud_privatecloudgateway_dns_map": dataSourcePrivateCloudGatewayDNSMap(),
-				"spectrocloud_ssh_key":                     dataSourceSSHKey(),
-				"spectrocloud_registration_token":          dataSourceRegistrationToken(),
-				"spectrocloud_macros":                      dataSourceMacros(),
-			},
+			// Every data source is served by the Plugin Framework provider (NewFrameworkProvider).
+			DataSourcesMap:       map[string]*schema.Resource{},
 			ConfigureContextFunc: providerConfigureFunc(version),
 		}
 
@@ -305,93 +234,47 @@ func providerTimeouts(d *schema.ResourceData) (request, responseIdle time.Durati
 	return request, responseIdle
 }
 
-func providerConfigure(ctx context.Context, d *schema.ResourceData, version string) (interface{}, diag.Diagnostics) {
-	var diags diag.Diagnostics
-
+func providerConfigure(_ context.Context, d *schema.ResourceData, version string) (interface{}, diag.Diagnostics) {
 	configureFeatureFlags(d)
 
-	host := d.Get("host").(string)
-	projectName := d.Get("project_name").(string)
-
-	insecure := d.Get("ignore_insecure_tls_error").(bool)
-
-	if insecure {
-		// #nosec G402
-		http.DefaultTransport.(*http.Transport).TLSClientConfig = &tls.Config{InsecureSkipVerify: true}
+	settings := providerSettings{
+		Host:        d.Get("host").(string),
+		ProjectName: d.Get("project_name").(string),
+		Insecure:    d.Get("ignore_insecure_tls_error").(bool),
 	}
-
-	apiKey := ""
-	if d.Get("api_key") != nil {
-		apiKey = d.Get("api_key").(string)
+	if v, ok := d.Get("api_key").(string); ok {
+		settings.APIKey = v
 	}
-	if apiKey == "" {
-		diags = append(diags, diag.Diagnostic{
-			Severity: diag.Error,
-			Summary:  "Unable to create Spectro Cloud client",
-			Detail:   "Unable to authenticate user for authenticated Spectro Cloud client",
-		})
-		return nil, diags
+	settings.RetryAttempts = 10
+	if v, ok := d.Get("retry_attempts").(int); ok {
+		settings.RetryAttempts = v
 	}
-
-	retryAttempts := 10
-	if d.Get("retry_attempts") != nil {
-		retryAttempts = d.Get("retry_attempts").(int)
+	if v, ok := d.Get("trace").(bool); ok {
+		settings.Trace = v
 	}
-
-	transportDebug := false
-	if d.Get("trace") != nil {
-		transportDebug = d.Get("trace").(bool)
-	}
-
-	clientOpts := []func(*client.V1Client){
-		client.WithPaletteURI(host),
-		client.WithAPIKey(apiKey),
-		client.WithInsecureSkipVerify(insecure),
-		client.WithRetries(retryAttempts),
-		client.WithClientHeader(resolveClientHeader(version)),
-	}
-	requestTimeout, responseIdleTimeout := providerTimeouts(d)
-	clientOpts = append(clientOpts,
-		client.WithRequestTimeout(requestTimeout),
-		client.WithResponseIdleTimeout(responseIdleTimeout),
-	)
-	if transportDebug {
-		clientOpts = append(clientOpts, client.WithTransportDebug())
-	}
-
-	// Build the tenant-scoped client first and resolve the project UID off
-	// it; the project-scoped client (if any) is a second, independent
-	// client built from the same options, never derived by mutating the
-	// tenant one. Both are fully scoped here, once, before any resource
-	// CRUD runs - see ProviderMeta and getV1ClientWithResourceContext.
-	tenantClient := client.New(clientOpts...)
-
-	uid, err := tenantClient.GetProjectUID(projectName)
-	if err != nil {
-		return nil, diag.FromErr(err)
-	}
-
-	projectClient := tenantClient
-	if uid != "" {
-		projectClient = client.New(clientOpts...)
-		client.WithScopeProject(uid)(projectClient)
-	}
-
+	settings.RequestTimeout, settings.ResponseIdleTimeout = providerTimeouts(d)
 	if v, ok := d.GetOk("feature_preview"); ok {
-		fp := v.(map[string]interface{})
-		for key, val := range fp {
+		settings.FeaturePreview = map[string]bool{}
+		for key, val := range v.(map[string]interface{}) {
 			switch b := val.(type) {
 			case bool:
-				ProviderFeaturePreview[key] = b
+				settings.FeaturePreview[key] = b
 			case string:
-				ProviderFeaturePreview[key] = b == "true"
+				settings.FeaturePreview[key] = b == "true"
 			}
 		}
 	}
 
-	return &ProviderMeta{
-		Project:    projectClient,
-		Tenant:     tenantClient,
-		ProjectUID: uid,
-	}, diags
+	pm, err := newProviderMeta(settings, version)
+	if err != nil {
+		if errors.Is(err, errMissingAPIKey) {
+			return nil, diag.Diagnostics{{
+				Severity: diag.Error,
+				Summary:  "Unable to create Spectro Cloud client",
+				Detail:   "Unable to authenticate user for authenticated Spectro Cloud client",
+			}}
+		}
+		return nil, diag.FromErr(err)
+	}
+	return pm, nil
 }

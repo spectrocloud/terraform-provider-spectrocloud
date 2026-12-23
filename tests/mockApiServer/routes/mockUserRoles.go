@@ -110,7 +110,8 @@ func UserRolesRoutes() []Route {
 			Method: "POST",
 			Path:   "/v1/users/{uid}/resourceRoles",
 			Response: ResponseData{
-				StatusCode: http.StatusCreated,
+				// The API answers 204; the generated client rejects any other status.
+				StatusCode: http.StatusNoContent,
 				Payload:    nil,
 			},
 		},

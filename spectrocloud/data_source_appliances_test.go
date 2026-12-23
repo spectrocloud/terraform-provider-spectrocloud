@@ -1,53 +1,33 @@
 package spectrocloud
 
 import (
-	"context"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-	"github.com/stretchr/testify/assert"
 	"testing"
+
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	"github.com/stretchr/testify/assert"
 )
 
-func prepareBaseDataSourceAppliancesSchema() *schema.ResourceData {
-	d := dataSourceAppliances().TestResourceData()
-	d.SetId("test123")
-	err := d.Set("context", "project")
-	if err != nil {
-		return nil
-	}
-	err = d.Set("tags", map[string]string{"test": "true"})
-	if err != nil {
-		return nil
-	}
-	err = d.Set("status", "ready")
-	if err != nil {
-		return nil
-	}
-	err = d.Set("health", "healthy")
-	if err != nil {
-		return nil
-	}
-	err = d.Set("architecture", "amd")
-	if err != nil {
-		return nil
-	}
-	return d
+func TestAppliancesDataSourceRead(t *testing.T) {
+	tags := tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, map[string]tftypes.Value{"test": strVal("true")})
+	resp := readFrameworkDataSource(t, NewAppliancesDataSource(), unitTestMockAPIClient, map[string]tftypes.Value{
+		"context": strVal("project"), "tags": tags, "status": strVal("ready"), "health": strVal("healthy"), "architecture": strVal("amd"),
+	})
+
+	requireNoDiags(t, resp)
+	assert.Equal(t, "project", stateString(t, resp, "context"))
+	assert.Equal(t, "appliance-test-true", stateString(t, resp, "id"))
+	assert.NotNil(t, stateStrings(t, resp, "ids"), "ids must be a known list")
 }
 
-func TestDataSourceAppliancesReadFunc(t *testing.T) {
-	d := prepareBaseDataSourceAppliancesSchema()
-	var diags diag.Diagnostics
+func TestAppliancesDataSourceReadDefaults(t *testing.T) {
+	resp := readFrameworkDataSource(t, NewAppliancesDataSource(), unitTestMockAPIClient, nil)
 
-	var ctx context.Context
-	diags = dataSourcesApplianceRead(ctx, d, unitTestMockAPIClient)
-	assert.Equal(t, 0, len(diags))
+	requireNoDiags(t, resp)
+	assert.Equal(t, "project", stateString(t, resp, "context"), "context defaults to project")
+	assert.Equal(t, "appliance", stateString(t, resp, "id"))
 }
 
-func TestDataSourceAppliancesReadNegativeFunc(t *testing.T) {
-	d := prepareBaseDataSourceAppliancesSchema()
-	var diags diag.Diagnostics
-
-	var ctx context.Context
-	diags = dataSourcesApplianceRead(ctx, d, unitTestMockAPINegativeClient)
-	assertFirstDiagMessage(t, diags, "No edge host found")
+func TestAppliancesDataSourceReadNegative(t *testing.T) {
+	resp := readFrameworkDataSource(t, NewAppliancesDataSource(), unitTestMockAPINegativeClient, nil)
+	requireErrorContains(t, resp, "No edge host found")
 }
