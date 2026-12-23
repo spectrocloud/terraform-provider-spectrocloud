@@ -4,225 +4,209 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
+	"github.com/spectrocloud/palette-sdk-go/client/herr"
 )
 
-func resourceCloudAccountCustom() *schema.Resource {
-	return &schema.Resource{
-		CreateContext: resourceCloudAccountCustomCreate,
-		ReadContext:   resourceCloudAccountCustomRead,
-		UpdateContext: resourceCloudAccountCustomUpdate,
-		DeleteContext: resourceCloudAccountCustomDelete,
-		Importer: &schema.ResourceImporter{
-			StateContext: resourceAccountCustomImport,
-		},
+var (
+	_ resource.Resource                = &cloudAccountCustomResource{}
+	_ resource.ResourceWithConfigure   = &cloudAccountCustomResource{}
+	_ resource.ResourceWithImportState = &cloudAccountCustomResource{}
+)
+
+// NewCloudAccountCustomResource returns the spectrocloud_cloudaccount_custom resource.
+func NewCloudAccountCustomResource() resource.Resource {
+	return &cloudAccountCustomResource{}
+}
+
+type cloudAccountCustomResource struct {
+	frameworkResource
+}
+
+type cloudAccountCustomResourceModel struct {
+	ID                    types.String `tfsdk:"id"`
+	Name                  types.String `tfsdk:"name"`
+	Cloud                 types.String `tfsdk:"cloud"`
+	Context               types.String `tfsdk:"context"`
+	PrivateCloudGatewayID types.String `tfsdk:"private_cloud_gateway_id"`
+	Credentials           types.Map    `tfsdk:"credentials"`
+}
+
+func (r *cloudAccountCustomResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_cloudaccount_custom"
+}
+
+func (r *cloudAccountCustomResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
+	contextAttr := accountContextAttribute("The context of the custom cloud configuration. Allowed values are `project` or `tenant`. " +
+		"Default value is `project`. " + PROJECT_NAME_NUANCE)
+	contextAttr.PlanModifiers = []planmodifier.String{stringplanmodifier.RequiresReplace()}
+
+	resp.Schema = schema.Schema{
 		Description: "Resource for managing custom cloud accounts in Spectro Cloud.",
-		Schema: map[string]*schema.Schema{
-			"name": {
-				Type:        schema.TypeString,
+		Attributes: map[string]schema.Attribute{
+			"id": resourceIDAttribute(),
+			"name": schema.StringAttribute{
 				Required:    true,
 				Description: "The name of the cloud account.",
 			},
-			"cloud": {
-				Type:        schema.TypeString,
-				ForceNew:    true,
-				Required:    true,
-				Description: "The cloud provider name.",
+			"cloud": schema.StringAttribute{
+				Required:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
+				Description:   "The cloud provider name.",
 			},
-			"context": {
-				Type:         schema.TypeString,
-				Optional:     true,
-				Default:      "project",
-				ForceNew:     true,
-				ValidateFunc: validation.StringInSlice([]string{"", "project", "tenant"}, false),
-				Description: "The context of the custom cloud configuration. Allowed values are `project` or `tenant`. " +
-					"Default value is `project`. " + PROJECT_NAME_NUANCE,
+			"context": contextAttr,
+			"private_cloud_gateway_id": schema.StringAttribute{
+				Required:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
+				Description:   "ID of the private cloud gateway, which serves as the connection point to establish connectivity with the cloud infrastructure.",
 			},
-			"private_cloud_gateway_id": {
-				Type:        schema.TypeString,
-				Required:    true,
-				ForceNew:    true,
-				Description: "ID of the private cloud gateway, which serves as the connection point to establish connectivity with the cloud infrastructure.",
-			},
-			"credentials": {
-				Type:        schema.TypeMap,
+			"credentials": schema.MapAttribute{
+				ElementType: types.StringType,
 				Optional:    true,
 				Sensitive:   true,
 				Description: "Map of credential key to credential value strings required for accessing the cloud.",
-				Elem: &schema.Schema{
-					Type: schema.TypeString,
-				},
 			},
 		},
 	}
 }
 
-func resourceCloudAccountCustomCreate(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	resourceContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, resourceContext)
-	var diags diag.Diagnostics
+func (r *cloudAccountCustomResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
+	r.configure(req, resp)
+}
 
-	//accountContext := d.Get("context").(string)
-	cloudType := d.Get("cloud").(string)
-
-	// For custom cloud we need to validate cloud type id isCustom for all actions.
-	err := c.ValidateCustomCloudType(d.Get("cloud").(string))
-	if err != nil {
-		return diag.FromErr(err)
+func (r *cloudAccountCustomResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	var plan cloudAccountCustomResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
 	}
-	account, err := toCloudAccountCustom(d)
+
+	c := r.client(accountContext(plan.Context))
+	cloudType := plan.Cloud.ValueString()
+
+	// For custom cloud we need to validate that the cloud type is a custom one.
+	if err := c.ValidateCustomCloudType(cloudType); err != nil {
+		addAPIError(&resp.Diagnostics, err)
+		return
+	}
+	account, err := customCloudAccountEntity(ctx, plan)
 	if err != nil {
-		return diag.FromErr(err)
+		addAPIError(&resp.Diagnostics, err)
+		return
 	}
 	uid, err := c.CreateAccountCustomCloud(account, cloudType)
 	if err != nil {
-		return diag.FromErr(err)
+		addAPIError(&resp.Diagnostics, err)
+		return
 	}
-	d.SetId(uid)
-	resourceCloudAccountCustomRead(ctx, d, m)
-
-	return diags
+	plan.ID = types.StringValue(uid)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
-func resourceCloudAccountCustomRead(_ context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	resourceContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, resourceContext)
+func (r *cloudAccountCustomResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var state cloudAccountCustomResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
+	}
 
-	var diags diag.Diagnostics
-	cloudType := d.Get("cloud").(string)
-
-	account, err := c.GetCustomCloudAccount(d.Id(), cloudType)
+	account, err := r.client(accountContext(state.Context)).GetCustomCloudAccount(state.ID.ValueString(), state.Cloud.ValueString())
 	if err != nil {
-		return handleReadError(d, err, diags)
-	} else if account == nil {
-		// Deleted - Terraform will recreate it
-		d.SetId("")
-		return diags
+		if herr.IsNotFound(err) {
+			resp.State.RemoveResource(ctx)
+			return
+		}
+		addAPIError(&resp.Diagnostics, err)
+		return
 	}
-	diagnostics, done := flattenCloudAccountCustom(d, account)
-	if done {
-		return diagnostics
+	if account == nil {
+		resp.State.RemoveResource(ctx)
+		return
 	}
 
-	return diags
+	state.Name = types.StringValue(account.Metadata.Name)
+	if scope, ok := account.Metadata.Annotations["scope"]; ok {
+		state.Context = types.StringValue(scope)
+	}
+	state.PrivateCloudGatewayID = types.StringValue(account.Metadata.Annotations[OverlordUID])
+	state.Cloud = types.StringValue(account.Kind)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
-func resourceCloudAccountCustomUpdate(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	resourceContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, resourceContext)
-
-	// Warning or errors can be collected in a slice type
-	var diags diag.Diagnostics
-	cloudType := d.Get("cloud").(string)
-	account, err := toCloudAccountCustom(d)
-	if err != nil {
-		return diag.FromErr(err)
+func (r *cloudAccountCustomResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan, state cloudAccountCustomResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
 	}
-	err = c.UpdateAccountCustomCloud(d.Id(), account, cloudType)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	resourceCloudAccountCustomRead(ctx, d, m)
 
-	return diags
+	account, err := customCloudAccountEntity(ctx, plan)
+	if err != nil {
+		addAPIError(&resp.Diagnostics, err)
+		return
+	}
+	if err := r.client(accountContext(plan.Context)).UpdateAccountCustomCloud(state.ID.ValueString(), account, plan.Cloud.ValueString()); err != nil {
+		addAPIError(&resp.Diagnostics, err)
+		return
+	}
+	plan.ID = state.ID
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
-func resourceCloudAccountCustomDelete(_ context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	resourceContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, resourceContext)
-
-	var diags diag.Diagnostics
-	customAccountID := d.Id()
-	cloudType := d.Get("cloud").(string)
-	err := c.DeleteCloudAccountCustomCloud(customAccountID, cloudType)
-	if err != nil {
-		return diag.FromErr(err)
+func (r *cloudAccountCustomResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var state cloudAccountCustomResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
 	}
-
-	return diags
+	if err := r.client(accountContext(state.Context)).DeleteCloudAccountCustomCloud(state.ID.ValueString(), state.Cloud.ValueString()); err != nil {
+		addAPIError(&resp.Diagnostics, err)
+	}
 }
 
-func toCloudAccountCustom(d *schema.ResourceData) (*models.V1CustomAccountEntity, error) {
-	var overlayID string
-	credentials := make(map[string]string)
-	overlayID = d.Get("private_cloud_gateway_id").(string)
+// ImportState imports by "id_or_name:scope:custom_cloud_name".
+func (r *cloudAccountCustomResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if !r.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+	accountID, scope, customCloudName, err := parseCustomCloudImportID(req.ID)
+	if err != nil {
+		resp.Diagnostics.AddError(err.Error(), "")
+		return
+	}
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("cloud"), customCloudName)...)
+	importCloudAccountState(ctx, r.client(scope), customCloudName, accountID+":"+scope, resp)
+}
 
-	// Validate that credentials are provided for create/update operations
-	credInterface, ok := d.GetOk("credentials")
-	if !ok || credInterface == nil {
+func customCloudAccountEntity(ctx context.Context, plan cloudAccountCustomResourceModel) (*models.V1CustomAccountEntity, error) {
+	// Credentials are required for create and update.
+	if plan.Credentials.IsNull() || plan.Credentials.IsUnknown() {
 		return nil, fmt.Errorf("credentials are required for custom cloud account operations")
 	}
-
-	credMap, ok := credInterface.(map[string]interface{})
-	if !ok {
+	credentials := map[string]string{}
+	if diags := plan.Credentials.ElementsAs(ctx, &credentials, false); diags.HasError() {
 		return nil, fmt.Errorf("credentials must be a map of string values")
 	}
-
-	if len(credMap) == 0 {
+	if len(credentials) == 0 {
 		return nil, fmt.Errorf("credentials cannot be empty - at least one credential key-value pair is required")
 	}
 
-	for k, v := range credMap {
-		if vStr, ok := v.(string); ok {
-			credentials[k] = vStr
-		} else {
-			return nil, fmt.Errorf("credential value for key '%s' must be a string", k)
-		}
-	}
-
-	account := &models.V1CustomAccountEntity{
+	return &models.V1CustomAccountEntity{
 		Metadata: &models.V1ObjectMetaInputEntity{
 			Annotations: map[string]string{
-				OverlordUID: overlayID,
+				OverlordUID: plan.PrivateCloudGatewayID.ValueString(),
 			},
-			Name: d.Get("name").(string),
+			Name: plan.Name.ValueString(),
 		},
 		Spec: &models.V1CustomCloudAccount{
 			Credentials: credentials,
 		},
-	}
-	return account, nil
-}
-
-func flattenCloudAccountCustom(d *schema.ResourceData, account *models.V1CustomAccount) (diag.Diagnostics, bool) {
-	if err := d.Set("name", account.Metadata.Name); err != nil {
-		return diag.FromErr(err), true
-	}
-	if err := d.Set("context", account.Metadata.Annotations["scope"]); err != nil {
-		return diag.FromErr(err), true
-	}
-	if err := d.Set("private_cloud_gateway_id", account.Metadata.Annotations[OverlordUID]); err != nil {
-		return diag.FromErr(err), true
-	}
-	if err := d.Set("cloud", account.Kind); err != nil {
-		return diag.FromErr(err), true
-	}
-
-	return nil, false
-}
-
-func resourceAccountCustomImport(ctx context.Context, d *schema.ResourceData, m interface{}) ([]*schema.ResourceData, error) {
-	cloudAccountID, scope, customCloudName, err := ParseResourceCustomCloudImportID(d)
-	if err != nil {
-		return nil, err
-	}
-	d.SetId(cloudAccountID + ":" + scope)
-	_ = d.Set("context", scope)
-	_ = d.Set("cloud", customCloudName)
-	c := getV1ClientWithResourceContext(m, scope)
-
-	err = GetCommonAccount(d, c, customCloudName)
-	if err != nil {
-		return nil, err
-	}
-
-	diags := resourceCloudAccountCustomRead(ctx, d, m)
-	if diags.HasError() {
-		return nil, fmt.Errorf("could not read cluster for import: %v", diags)
-	}
-
-	return []*schema.ResourceData{d}, nil
+	}, nil
 }

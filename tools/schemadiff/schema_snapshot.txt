@@ -390,10 +390,10 @@ resource spectrocloud_backup_storage_location :: timeouts{} | single min=0 max=0
 resource spectrocloud_cloudaccount_apache_cloudstack :: @version | 0
 resource spectrocloud_cloudaccount_apache_cloudstack :: api_key | String required,sensitive
 resource spectrocloud_cloudaccount_apache_cloudstack :: api_url | String required
-resource spectrocloud_cloudaccount_apache_cloudstack :: context | String optional
-resource spectrocloud_cloudaccount_apache_cloudstack :: domain | String optional
+resource spectrocloud_cloudaccount_apache_cloudstack :: context | String optional,computed
+resource spectrocloud_cloudaccount_apache_cloudstack :: domain | String optional,computed
 resource spectrocloud_cloudaccount_apache_cloudstack :: id | String optional,computed
-resource spectrocloud_cloudaccount_apache_cloudstack :: insecure | Bool optional
+resource spectrocloud_cloudaccount_apache_cloudstack :: insecure | Bool optional,computed
 resource spectrocloud_cloudaccount_apache_cloudstack :: name | String required
 resource spectrocloud_cloudaccount_apache_cloudstack :: private_cloud_gateway_id | String required
 resource spectrocloud_cloudaccount_apache_cloudstack :: secret_key | String required,sensitive
@@ -402,25 +402,25 @@ resource spectrocloud_cloudaccount_aws :: arn | String optional
 resource spectrocloud_cloudaccount_aws :: aws_access_key | String optional
 resource spectrocloud_cloudaccount_aws :: aws_secret_key | String optional,sensitive
 resource spectrocloud_cloudaccount_aws :: aws_secured_access_key | String optional,sensitive
-resource spectrocloud_cloudaccount_aws :: context | String optional
+resource spectrocloud_cloudaccount_aws :: context | String optional,computed
 resource spectrocloud_cloudaccount_aws :: external_id | String optional,sensitive
 resource spectrocloud_cloudaccount_aws :: id | String optional,computed
 resource spectrocloud_cloudaccount_aws :: name | String required
-resource spectrocloud_cloudaccount_aws :: partition | String optional
+resource spectrocloud_cloudaccount_aws :: partition | String optional,computed
 resource spectrocloud_cloudaccount_aws :: permission_boundary_arn | String optional
 resource spectrocloud_cloudaccount_aws :: policy_arns | Set[String] optional
 resource spectrocloud_cloudaccount_aws :: private_cloud_gateway_id | String optional
 resource spectrocloud_cloudaccount_aws :: role_arn | String optional
-resource spectrocloud_cloudaccount_aws :: type | String optional
+resource spectrocloud_cloudaccount_aws :: type | String optional,computed
 resource spectrocloud_cloudaccount_azure :: @version | 0
 resource spectrocloud_cloudaccount_azure :: azure_client_id | String required
 resource spectrocloud_cloudaccount_azure :: azure_client_secret | String optional,sensitive
 resource spectrocloud_cloudaccount_azure :: azure_tenant_id | String required
-resource spectrocloud_cloudaccount_azure :: cloud | String optional
-resource spectrocloud_cloudaccount_azure :: context | String optional
-resource spectrocloud_cloudaccount_azure :: disable_properties_request | Bool optional
+resource spectrocloud_cloudaccount_azure :: cloud | String optional,computed
+resource spectrocloud_cloudaccount_azure :: context | String optional,computed
+resource spectrocloud_cloudaccount_azure :: disable_properties_request | Bool optional,computed
 resource spectrocloud_cloudaccount_azure :: id | String optional,computed
-resource spectrocloud_cloudaccount_azure :: identity_type | String optional
+resource spectrocloud_cloudaccount_azure :: identity_type | String optional,computed
 resource spectrocloud_cloudaccount_azure :: management_identity_resource_id | String computed
 resource spectrocloud_cloudaccount_azure :: name | String required
 resource spectrocloud_cloudaccount_azure :: private_cloud_gateway_id | String optional
@@ -428,29 +428,29 @@ resource spectrocloud_cloudaccount_azure :: tenant_name | String optional
 resource spectrocloud_cloudaccount_azure :: tls_cert | String optional
 resource spectrocloud_cloudaccount_custom :: @version | 0
 resource spectrocloud_cloudaccount_custom :: cloud | String required
-resource spectrocloud_cloudaccount_custom :: context | String optional
+resource spectrocloud_cloudaccount_custom :: context | String optional,computed
 resource spectrocloud_cloudaccount_custom :: credentials | Map[String] optional,sensitive
 resource spectrocloud_cloudaccount_custom :: id | String optional,computed
 resource spectrocloud_cloudaccount_custom :: name | String required
 resource spectrocloud_cloudaccount_custom :: private_cloud_gateway_id | String required
 resource spectrocloud_cloudaccount_gcp :: @version | 0
-resource spectrocloud_cloudaccount_gcp :: context | String optional
+resource spectrocloud_cloudaccount_gcp :: context | String optional,computed
 resource spectrocloud_cloudaccount_gcp :: gcp_json_credentials | String required,sensitive
 resource spectrocloud_cloudaccount_gcp :: id | String optional,computed
 resource spectrocloud_cloudaccount_gcp :: name | String required
 resource spectrocloud_cloudaccount_maas :: @version | 0
-resource spectrocloud_cloudaccount_maas :: context | String optional
+resource spectrocloud_cloudaccount_maas :: context | String optional,computed
 resource spectrocloud_cloudaccount_maas :: id | String optional,computed
 resource spectrocloud_cloudaccount_maas :: maas_api_endpoint | String required
 resource spectrocloud_cloudaccount_maas :: maas_api_key | String required,sensitive
 resource spectrocloud_cloudaccount_maas :: name | String required
 resource spectrocloud_cloudaccount_maas :: private_cloud_gateway_id | String required
 resource spectrocloud_cloudaccount_vsphere :: @version | 0
-resource spectrocloud_cloudaccount_vsphere :: context | String optional
+resource spectrocloud_cloudaccount_vsphere :: context | String optional,computed
 resource spectrocloud_cloudaccount_vsphere :: id | String optional,computed
 resource spectrocloud_cloudaccount_vsphere :: name | String required
 resource spectrocloud_cloudaccount_vsphere :: private_cloud_gateway_id | String required
-resource spectrocloud_cloudaccount_vsphere :: vsphere_ignore_insecure_error | Bool optional
+resource spectrocloud_cloudaccount_vsphere :: vsphere_ignore_insecure_error | Bool optional,computed
 resource spectrocloud_cloudaccount_vsphere :: vsphere_password | String required,sensitive
 resource spectrocloud_cloudaccount_vsphere :: vsphere_username | String required
 resource spectrocloud_cloudaccount_vsphere :: vsphere_vcenter | String required
@@ -2422,8 +2422,8 @@ resource spectrocloud_registry_helm :: credentials.credential_type | String requ
 resource spectrocloud_registry_helm :: credentials.password | String optional,sensitive
 resource spectrocloud_registry_helm :: credentials.tls_config.ca | String optional
 resource spectrocloud_registry_helm :: credentials.tls_config.certificate | String optional
-resource spectrocloud_registry_helm :: credentials.tls_config.enabled | Bool optional
-resource spectrocloud_registry_helm :: credentials.tls_config.insecure_skip_verify | Bool optional
+resource spectrocloud_registry_helm :: credentials.tls_config.enabled | Bool optional,computed
+resource spectrocloud_registry_helm :: credentials.tls_config.insecure_skip_verify | Bool optional,computed
 resource spectrocloud_registry_helm :: credentials.tls_config.key | String optional,sensitive
 resource spectrocloud_registry_helm :: credentials.tls_config{} | list min=0 max=1
 resource spectrocloud_registry_helm :: credentials.token | String optional,sensitive
@@ -2438,41 +2438,41 @@ resource spectrocloud_registry_helm :: timeouts.create | String optional
 resource spectrocloud_registry_helm :: timeouts.delete | String optional
 resource spectrocloud_registry_helm :: timeouts.update | String optional
 resource spectrocloud_registry_helm :: timeouts{} | single min=0 max=0
-resource spectrocloud_registry_helm :: wait_for_sync | Bool optional
+resource spectrocloud_registry_helm :: wait_for_sync | Bool optional,computed
 resource spectrocloud_registry_oci :: @version | 2
-resource spectrocloud_registry_oci :: base_content_path | String optional
+resource spectrocloud_registry_oci :: base_content_path | String optional,computed
 resource spectrocloud_registry_oci :: credentials.access_key | String optional,sensitive
 resource spectrocloud_registry_oci :: credentials.arn | String optional
 resource spectrocloud_registry_oci :: credentials.credential_type | String required
 resource spectrocloud_registry_oci :: credentials.external_id | String optional
 resource spectrocloud_registry_oci :: credentials.password | String optional,sensitive
 resource spectrocloud_registry_oci :: credentials.secret_key | String optional,sensitive
-resource spectrocloud_registry_oci :: credentials.tls_config.certificate | String optional
-resource spectrocloud_registry_oci :: credentials.tls_config.insecure_skip_verify | Bool optional
+resource spectrocloud_registry_oci :: credentials.tls_config.certificate | String optional,computed
+resource spectrocloud_registry_oci :: credentials.tls_config.insecure_skip_verify | Bool optional,computed
 resource spectrocloud_registry_oci :: credentials.tls_config{} | list min=0 max=1
 resource spectrocloud_registry_oci :: credentials.username | String optional
 resource spectrocloud_registry_oci :: credentials{} | list min=1 max=1
 resource spectrocloud_registry_oci :: endpoint | String required
-resource spectrocloud_registry_oci :: endpoint_suffix | String optional
+resource spectrocloud_registry_oci :: endpoint_suffix | String optional,computed
 resource spectrocloud_registry_oci :: id | String optional,computed
 resource spectrocloud_registry_oci :: is_private | Bool required
-resource spectrocloud_registry_oci :: is_synchronization | Bool optional
+resource spectrocloud_registry_oci :: is_synchronization | Bool optional,computed
 resource spectrocloud_registry_oci :: name | String required
-resource spectrocloud_registry_oci :: provider_type | String optional
+resource spectrocloud_registry_oci :: provider_type | String optional,computed
 resource spectrocloud_registry_oci :: timeouts.create | String optional
 resource spectrocloud_registry_oci :: timeouts.delete | String optional
 resource spectrocloud_registry_oci :: timeouts.update | String optional
 resource spectrocloud_registry_oci :: timeouts{} | single min=0 max=0
 resource spectrocloud_registry_oci :: type | String required
 resource spectrocloud_registry_oci :: wait_for_status_message | String optional,computed
-resource spectrocloud_registry_oci :: wait_for_sync | Bool optional
+resource spectrocloud_registry_oci :: wait_for_sync | Bool optional,computed
 resource spectrocloud_registry_pack :: @version | 0
-resource spectrocloud_registry_pack :: credentials.credential_type | String optional
+resource spectrocloud_registry_pack :: credentials.credential_type | String optional,computed
 resource spectrocloud_registry_pack :: credentials.password | String required,sensitive
 resource spectrocloud_registry_pack :: credentials.tls_config.ca | String optional
 resource spectrocloud_registry_pack :: credentials.tls_config.certificate | String optional
-resource spectrocloud_registry_pack :: credentials.tls_config.enabled | Bool optional
-resource spectrocloud_registry_pack :: credentials.tls_config.insecure_skip_verify | Bool optional
+resource spectrocloud_registry_pack :: credentials.tls_config.enabled | Bool optional,computed
+resource spectrocloud_registry_pack :: credentials.tls_config.insecure_skip_verify | Bool optional,computed
 resource spectrocloud_registry_pack :: credentials.tls_config.key | String optional,sensitive
 resource spectrocloud_registry_pack :: credentials.tls_config{} | list min=0 max=1
 resource spectrocloud_registry_pack :: credentials.username | String required
@@ -2484,7 +2484,7 @@ resource spectrocloud_registry_pack :: timeouts.create | String optional
 resource spectrocloud_registry_pack :: timeouts.delete | String optional
 resource spectrocloud_registry_pack :: timeouts.update | String optional
 resource spectrocloud_registry_pack :: timeouts{} | single min=0 max=0
-resource spectrocloud_registry_pack :: wait_for_sync | Bool optional
+resource spectrocloud_registry_pack :: wait_for_sync | Bool optional,computed
 resource spectrocloud_resource_limit :: @version | 2
 resource spectrocloud_resource_limit :: alert | Number optional
 resource spectrocloud_resource_limit :: api_keys | Number optional
@@ -2521,7 +2521,7 @@ resource spectrocloud_role :: timeouts.create | String optional
 resource spectrocloud_role :: timeouts.delete | String optional
 resource spectrocloud_role :: timeouts.update | String optional
 resource spectrocloud_role :: timeouts{} | single min=0 max=0
-resource spectrocloud_role :: type | String optional
+resource spectrocloud_role :: type | String optional,computed
 resource spectrocloud_ssh_key :: @version | 2
 resource spectrocloud_ssh_key :: context | String optional
 resource spectrocloud_ssh_key :: id | String optional,computed

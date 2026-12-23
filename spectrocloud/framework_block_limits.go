@@ -39,6 +39,13 @@ type blockLimit struct {
 // provider, whose SDK v2 schema had MinItems or MaxItems.
 var frameworkBlockLimits = []blockLimit{
 	{kind: dataSourceLimit, typeName: "spectrocloud_pack", path: "advance_filters", min: 0, max: 1},
+	{kind: resourceLimit, typeName: "spectrocloud_registry_helm", path: "credentials", min: 1, max: 1},
+	{kind: resourceLimit, typeName: "spectrocloud_registry_helm", path: "credentials.tls_config", min: 0, max: 1},
+	{kind: resourceLimit, typeName: "spectrocloud_registry_oci", path: "credentials", min: 1, max: 1},
+	{kind: resourceLimit, typeName: "spectrocloud_registry_oci", path: "credentials.tls_config", min: 0, max: 1},
+	{kind: resourceLimit, typeName: "spectrocloud_registry_pack", path: "credentials", min: 1, max: 1},
+	{kind: resourceLimit, typeName: "spectrocloud_registry_pack", path: "credentials.tls_config", min: 0, max: 1},
+	{kind: resourceLimit, typeName: "spectrocloud_user", path: "workspace_role.workspace", min: 1, max: 0},
 }
 
 // blockLimitServer wraps a provider server and restores block limits in the

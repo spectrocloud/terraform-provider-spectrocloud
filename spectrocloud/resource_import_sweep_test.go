@@ -119,19 +119,6 @@ func TestClusterCustomCloudImport_InvalidFormat(t *testing.T) {
 // Non-cluster resource imports — one t.Run per resource, error-branch only
 // ---------------------------------------------------------------------------
 
-func TestResourceTeamImport(t *testing.T) {
-	t.Run("uid lookup succeeds", func(t *testing.T) {
-		// Mock returns a fixed team for any GET /v1/teams/{uid}, so any
-		// non-empty ID exercises the happy path.
-		d := resourceTeam().TestResourceData()
-		d.SetId("team-123")
-		got, err := resourceTeamImport(context.Background(), d, unitTestMockAPIClient)
-		require.NoError(t, err)
-		require.Len(t, got, 1)
-		assert.Equal(t, "team-name", got[0].Get("name"))
-	})
-}
-
 func TestResourceFilterImport(t *testing.T) {
 	t.Run("empty id errors", func(t *testing.T) {
 		d := resourceFilter().TestResourceData()
@@ -175,26 +162,6 @@ func TestResourceSSHKeyImport(t *testing.T) {
 		got, err := resourceSSHKeyImport(context.Background(), d, unitTestMockAPIClient)
 		require.NoError(t, err)
 		require.Len(t, got, 1)
-	})
-}
-
-func TestResourceRegistryHelmImport(t *testing.T) {
-	t.Run("empty id errors", func(t *testing.T) {
-		d := resourceRegistryHelm().TestResourceData()
-		d.SetId("")
-		_, err := resourceRegistryHelmImport(context.Background(), d, unitTestMockAPIClient)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "required")
-	})
-}
-
-func TestResourceRegistryOciImport(t *testing.T) {
-	t.Run("empty id errors", func(t *testing.T) {
-		d := resourceRegistryOciEcr().TestResourceData()
-		d.SetId("")
-		_, err := resourceRegistryOciImport(context.Background(), d, unitTestMockAPIClient)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "required")
 	})
 }
 
@@ -250,26 +217,6 @@ func TestResourceClusterGroupImport(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "invalid import ID format")
 	})
-}
-
-// ---------------------------------------------------------------------------
-// Cloud account imports — resourceAccountAwsImport / resourceAccountGcpImport
-// share GetCommonAccount, which validates that d.Id() and the cloud kind
-// resolve. Empty ID → error.
-// ---------------------------------------------------------------------------
-
-func TestResourceAccountAwsImport_EmptyID(t *testing.T) {
-	d := resourceCloudAccountAws().TestResourceData()
-	d.SetId("")
-	_, err := resourceAccountAwsImport(context.Background(), d, unitTestMockAPIClient)
-	require.Error(t, err)
-}
-
-func TestResourceAccountGcpImport_EmptyID(t *testing.T) {
-	d := resourceCloudAccountGcp().TestResourceData()
-	d.SetId("")
-	_, err := resourceAccountGcpImport(context.Background(), d, unitTestMockAPIClient)
-	require.Error(t, err)
 }
 
 // ---------------------------------------------------------------------------

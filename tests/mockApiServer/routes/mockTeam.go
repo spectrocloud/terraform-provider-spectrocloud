@@ -1,8 +1,10 @@
 package routes
 
 import (
-	"github.com/spectrocloud/palette-sdk-go/api/models"
 	"net/http"
+	"strconv"
+
+	"github.com/spectrocloud/palette-sdk-go/api/models"
 )
 
 func TeamRoutes() []Route {
@@ -137,6 +139,44 @@ func TeamRoutes() []Route {
 			Response: ResponseData{
 				StatusCode: 204,
 				Payload:    nil,
+			},
+		},
+	}
+}
+
+func TeamNegativeRoutes() []Route {
+	return []Route{
+		{
+			Method: "POST",
+			Path:   "/v1/teams",
+			Response: ResponseData{
+				StatusCode: http.StatusConflict,
+				Payload:    getError(strconv.Itoa(http.StatusConflict), "Team already exists"),
+			},
+		},
+		{
+			// ResourceNotFound is the code a read treats as "deleted outside Terraform".
+			Method: "GET",
+			Path:   "/v1/teams/{uid}",
+			Response: ResponseData{
+				StatusCode: http.StatusNotFound,
+				Payload:    getError("ResourceNotFound", "Team not found"),
+			},
+		},
+		{
+			Method: "PUT",
+			Path:   "/v1/teams/{uid}",
+			Response: ResponseData{
+				StatusCode: http.StatusBadRequest,
+				Payload:    getError(strconv.Itoa(http.StatusBadRequest), "Invalid team update"),
+			},
+		},
+		{
+			Method: "DELETE",
+			Path:   "/v1/teams/{uid}",
+			Response: ResponseData{
+				StatusCode: http.StatusNotFound,
+				Payload:    getError(strconv.Itoa(http.StatusNotFound), "Team not found"),
 			},
 		},
 	}
