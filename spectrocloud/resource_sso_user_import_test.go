@@ -157,29 +157,6 @@ func TestSSOCustomDiffValidation(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// resourceUserImport
-// ---------------------------------------------------------------------------
-
-func TestResourceUserImport_EmptyID(t *testing.T) {
-	d := resourceUser().TestResourceData()
-	_, err := resourceUserImport(context.Background(), d, unitTestMockAPIClient)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "required")
-}
-
-func TestResourceUserImport_ByUID(t *testing.T) {
-	// The user mock returns a fixture at "12345" via /v1/users/summary + /v1/users/{uid}.
-	d := resourceUser().TestResourceData()
-	d.SetId("12345")
-	_, err := resourceUserImport(context.Background(), d, unitTestMockAPIClient)
-	// The mock may miss GetUserByID; either way we exercise both the
-	// try-UID branch and the fall-through to GetUserByEmail.
-	_ = err
-}
-
-// (isUserNotFound is already covered by resource_import_parser_helpers_test.go.)
-
-// ---------------------------------------------------------------------------
 // PlatformSetting validateContextDependencies
 // ---------------------------------------------------------------------------
 

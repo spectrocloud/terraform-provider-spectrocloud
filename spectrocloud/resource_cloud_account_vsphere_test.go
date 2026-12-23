@@ -4,140 +4,105 @@ import (
 	"context"
 	"testing"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-
-	"github.com/spectrocloud/palette-sdk-go/api/models"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/stretchr/testify/assert"
-
-	"github.com/spectrocloud/terraform-provider-spectrocloud/types"
+	"github.com/stretchr/testify/require"
 )
 
-func TestToVsphereAccount_TableDriven(t *testing.T) {
-	tests := []struct {
-		name   string
-		rdSet  map[string]interface{}
-		verify func(t *testing.T, rd *schema.ResourceData, acc *models.V1VsphereAccount)
-	}{
-		{
-			name: "base account",
-			rdSet: map[string]interface{}{
-				"name": "vsphere_unit_test_acc", "vsphere_vcenter": "vcenter.example.com",
-				"vsphere_username": "testuser", "vsphere_password": "testpass",
-				"vsphere_ignore_insecure_error": false, "private_cloud_gateway_id": "12345",
-			},
-			verify: func(t *testing.T, rd *schema.ResourceData, acc *models.V1VsphereAccount) {
-				assert.Equal(t, rd.Get("name"), acc.Metadata.Name)
-				assert.Equal(t, rd.Get("vsphere_vcenter"), *acc.Spec.VcenterServer)
-				assert.Equal(t, rd.Get("vsphere_username"), *acc.Spec.Username)
-				assert.Equal(t, rd.Get("vsphere_password"), *acc.Spec.Password)
-				assert.Equal(t, rd.Get("vsphere_ignore_insecure_error"), acc.Spec.Insecure)
-				assert.Equal(t, rd.Get("private_cloud_gateway_id"), acc.Metadata.Annotations[OverlordUID])
-				assert.Equal(t, rd.Id(), acc.Metadata.UID)
-			},
-		},
-		{
-			name: "ignore insecure error with tenant context",
-			rdSet: map[string]interface{}{
-				"name": "vsphere_unit_test_acc", "context": "tenant",
-				"vsphere_vcenter": "vcenter.example.com", "vsphere_username": "testuser",
-				"vsphere_password": "testpass", "vsphere_ignore_insecure_error": true,
-				"private_cloud_gateway_id": "67890",
-			},
-			verify: func(t *testing.T, rd *schema.ResourceData, acc *models.V1VsphereAccount) {
-				assert.Equal(t, rd.Get("name"), acc.Metadata.Name)
-				assert.Equal(t, "tenant", acc.Metadata.Annotations["scope"])
-				assert.Equal(t, rd.Get("vsphere_vcenter"), *acc.Spec.VcenterServer)
-				assert.Equal(t, rd.Get("vsphere_ignore_insecure_error"), acc.Spec.Insecure)
-				assert.Equal(t, rd.Get("private_cloud_gateway_id"), acc.Metadata.Annotations[OverlordUID])
-				assert.Equal(t, rd.Id(), acc.Metadata.UID)
-			},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			rd := resourceCloudAccountVsphere().TestResourceData()
-			for k, v := range tt.rdSet {
-				rd.Set(k, v)
-			}
-			acc := toVsphereAccount(rd)
-			tt.verify(t, rd, acc)
-		})
-	}
+func newVsphereAccountHarness(t *testing.T, meta any) *resourceHarness {
+	return newResourceHarness(t, NewCloudAccountVsphereResource(), meta)
 }
 
-func TestFlattenVsphereCloudAccount_TableDriven(t *testing.T) {
-	tests := []struct {
-		name    string
-		account *models.V1VsphereAccount
-		expect  map[string]interface{}
-	}{
-		{
-			name: "base account",
-			account: &models.V1VsphereAccount{
-				Metadata: &models.V1ObjectMeta{
-					Name:        "test_account",
-					Annotations: map[string]string{OverlordUID: "12345"},
-					UID:         "abcdef",
-				},
-				Spec: &models.V1VsphereCloudAccount{
-					VcenterServer: types.Ptr("vcenter.example.com"),
-					Username:      types.Ptr("testuser"),
-					Insecure:      true,
-				},
-			},
-			expect: map[string]interface{}{
-				"name": "test_account", "private_cloud_gateway_id": "12345",
-				"vsphere_vcenter": "vcenter.example.com", "vsphere_username": "testuser",
-				"vsphere_ignore_insecure_error": true,
-			},
-		},
+func vsphereAccountConfig(extra map[string]tftypes.Value) map[string]tftypes.Value {
+	config := map[string]tftypes.Value{
+		"name": strVal("vsphere-account"), "context": strVal("project"), "private_cloud_gateway_id": strVal("pcg-id"),
+		"vsphere_vcenter": strVal("vcenter.example.com"), "vsphere_username": strVal("user"), "vsphere_password": strVal("pass"),
+		"vsphere_ignore_insecure_error": boolVal(false),
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			rd := resourceCloudAccountVsphere().TestResourceData()
-			diags, hasError := flattenVsphereCloudAccount(rd, tt.account)
-			assert.Nil(t, diags)
-			assert.False(t, hasError)
-			for k, want := range tt.expect {
-				assert.Equal(t, want, rd.Get(k), "field %s", k)
-			}
-		})
+	for k, v := range extra {
+		config[k] = v
 	}
+	return config
 }
 
-func prepareResourceCloudAccountVsphere() *schema.ResourceData {
-	d := resourceCloudAccountVsphere().TestResourceData()
-	d.SetId("test-vsphere-account-id-1")
-	_ = d.Set("name", "test-vsphere-account-1")
-	_ = d.Set("context", "project")
-	_ = d.Set("private_cloud_gateway_id", "pcg-id")
-	_ = d.Set("vsphere_vcenter", "test-vcenter")
-	_ = d.Set("vsphere_username", "test-uname")
-	_ = d.Set("vsphere_password", "test-pwd")
-	_ = d.Set("vsphere_ignore_insecure_error", false)
-	return d
+func TestVsphereAccountEntity(t *testing.T) {
+	entity := vsphereAccountEntity("uid-1", cloudAccountVsphereResourceModel{
+		Name: types.StringValue("vsphere-account"), Context: types.StringValue("tenant"), PrivateCloudGatewayID: types.StringValue("pcg-id"),
+		VsphereVcenter: types.StringValue("vcenter.example.com"), VsphereUsername: types.StringValue("user"),
+		VspherePassword: types.StringValue("pass"), VsphereIgnoreInsecureError: types.BoolValue(true),
+	})
+	assert.Equal(t, "vsphere-account", entity.Metadata.Name)
+	assert.Equal(t, "uid-1", entity.Metadata.UID)
+	assert.Equal(t, map[string]string{"scope": "tenant", OverlordUID: "pcg-id"}, entity.Metadata.Annotations)
+	assert.Equal(t, "vcenter.example.com", *entity.Spec.VcenterServer)
+	assert.Equal(t, "user", *entity.Spec.Username)
+	assert.Equal(t, "pass", *entity.Spec.Password)
+	assert.True(t, entity.Spec.Insecure)
 }
 
-func TestResourceCloudAccountVsphereCRUD_TableDriven(t *testing.T) {
-	ctx := context.Background()
-	tests := []struct {
-		name string
-		op   func(context.Context, *schema.ResourceData, interface{}) diag.Diagnostics
-	}{
-		{name: "Create", op: resourceCloudAccountVsphereCreate},
-		{name: "Read", op: resourceCloudAccountVsphereRead},
-		{name: "Update", op: resourceCloudAccountVsphereUpdate},
-		{name: "Delete", op: resourceCloudAccountVsphereDelete},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			d := prepareResourceCloudAccountVsphere()
-			diags := tt.op(ctx, d, unitTestMockAPIClient)
-			assert.Len(t, diags, 0)
-			if tt.name != "Delete" {
-				assert.Equal(t, "test-vsphere-account-id-1", d.Id())
-			}
-		})
+func TestVsphereAccountSchema(t *testing.T) {
+	var meta resource.MetadataResponse
+	NewCloudAccountVsphereResource().Metadata(context.Background(), resource.MetadataRequest{ProviderTypeName: "spectrocloud"}, &meta)
+	assert.Equal(t, "spectrocloud_cloudaccount_vsphere", meta.TypeName)
+
+	h := newVsphereAccountHarness(t, nil)
+	attrs := h.schema.Schema.Attributes
+	assert.True(t, attrs["vsphere_password"].IsSensitive())
+	assert.True(t, attrs["context"].IsComputed())
+	assert.True(t, attrs["vsphere_ignore_insecure_error"].IsComputed(), "it defaults to false")
+}
+
+func TestVsphereAccountCreate(t *testing.T) {
+	h := newVsphereAccountHarness(t, unitTestMockAPIClient)
+	resp := h.create(vsphereAccountConfig(nil))
+	requireNoResourceDiags(t, resp.Diagnostics)
+	assert.NotEmpty(t, attrString(t, resp.State, "id"))
+	assert.Equal(t, "pass", attrString(t, resp.State, "vsphere_password"))
+}
+
+func TestVsphereAccountCreateError(t *testing.T) {
+	h := newVsphereAccountHarness(t, unitTestMockAPINegativeClient)
+	resp := h.create(vsphereAccountConfig(nil))
+	require.True(t, resp.Diagnostics.HasError())
+	assert.True(t, resp.State.Raw.IsNull())
+}
+
+func vsphereAccountState(h *resourceHarness) tftypes.Value {
+	return h.value(map[string]tftypes.Value{
+		"id": strVal("test-vsphere-account-id-1"), "name": strVal("old"), "context": strVal("project"),
+		"private_cloud_gateway_id": strVal("old-pcg"), "vsphere_vcenter": strVal("old-vc"), "vsphere_username": strVal("old-user"),
+		"vsphere_password": strVal("kept-pass"), "vsphere_ignore_insecure_error": boolVal(false),
+	})
+}
+
+func TestVsphereAccountRead(t *testing.T) {
+	h := newVsphereAccountHarness(t, unitTestMockAPIClient)
+	resp := h.read(vsphereAccountState(h))
+	requireNoResourceDiags(t, resp.Diagnostics)
+	assert.Equal(t, "test-vsphere-account-1", attrString(t, resp.State, "name"))
+	assert.Equal(t, "kept-pass", attrString(t, resp.State, "vsphere_password"), "the API never returns the password")
+}
+
+func TestVsphereAccountUpdateAndDelete(t *testing.T) {
+	h := newVsphereAccountHarness(t, unitTestMockAPIClient)
+	state := vsphereAccountState(h)
+	upd := h.update(vsphereAccountConfig(nil), state)
+	requireNoResourceDiags(t, upd.Diagnostics)
+	assert.Equal(t, "test-vsphere-account-id-1", attrString(t, upd.State, "id"))
+	assert.Equal(t, "vsphere-account", attrString(t, upd.State, "name"))
+
+	requireNoResourceDiags(t, h.delete(state).Diagnostics)
+}
+
+func TestVsphereAccountImport(t *testing.T) {
+	h := newVsphereAccountHarness(t, unitTestMockAPIClient)
+	ok := h.importState("test-import-acc-id:project")
+	requireNoResourceDiags(t, ok.Diagnostics)
+	assert.Equal(t, "test-import-acc-id", attrString(t, ok.State, "id"))
+
+	for _, bad := range []string{"", "no-colon", "id:staging"} {
+		assert.True(t, h.importState(bad).Diagnostics.HasError(), "import ID %q must be rejected", bad)
 	}
 }

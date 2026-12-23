@@ -3,38 +3,51 @@ package spectrocloud
 import (
 	"context"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
+	"github.com/spectrocloud/palette-sdk-go/client/herr"
 )
 
-func resourceCloudAccountGcp() *schema.Resource {
-	return &schema.Resource{
-		CreateContext: resourceCloudAccountGcpCreate,
-		ReadContext:   resourceCloudAccountGcpRead,
-		UpdateContext: resourceCloudAccountGcpUpdate,
-		DeleteContext: resourceCloudAccountGcpDelete,
-		Importer: &schema.ResourceImporter{
-			StateContext: resourceAccountGcpImport,
-		},
+var (
+	_ resource.Resource                = &cloudAccountGcpResource{}
+	_ resource.ResourceWithConfigure   = &cloudAccountGcpResource{}
+	_ resource.ResourceWithImportState = &cloudAccountGcpResource{}
+)
+
+// NewCloudAccountGcpResource returns the spectrocloud_cloudaccount_gcp resource.
+func NewCloudAccountGcpResource() resource.Resource {
+	return &cloudAccountGcpResource{}
+}
+
+type cloudAccountGcpResource struct {
+	frameworkResource
+}
+
+type cloudAccountGcpResourceModel struct {
+	ID                 types.String `tfsdk:"id"`
+	Name               types.String `tfsdk:"name"`
+	Context            types.String `tfsdk:"context"`
+	GcpJSONCredentials types.String `tfsdk:"gcp_json_credentials"`
+}
+
+func (r *cloudAccountGcpResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_cloudaccount_gcp"
+}
+
+func (r *cloudAccountGcpResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
+	resp.Schema = schema.Schema{
 		Description: "Resource for managing GCP cloud account credentials in Spectro Cloud.",
-		Schema: map[string]*schema.Schema{
-			"name": {
-				Type:        schema.TypeString,
+		Attributes: map[string]schema.Attribute{
+			"id": resourceIDAttribute(),
+			"name": schema.StringAttribute{
 				Required:    true,
 				Description: "The name of the GCP account.",
 			},
-			"context": {
-				Type:         schema.TypeString,
-				Optional:     true,
-				Default:      "project",
-				ValidateFunc: validation.StringInSlice([]string{"", "project", "tenant"}, false),
-				Description: "The context of the GCP configuration. " +
-					"Allowed values are `project` or `tenant`. Default value is `project`. " + PROJECT_NAME_NUANCE,
-			},
-			"gcp_json_credentials": {
-				Type:        schema.TypeString,
+			"context": accountContextAttribute("The context of the GCP configuration. " +
+				"Allowed values are `project` or `tenant`. Default value is `project`. " + PROJECT_NAME_NUANCE),
+			"gcp_json_credentials": schema.StringAttribute{
 				Required:    true,
 				Sensitive:   true,
 				Description: "The GCP credentials in JSON format. These credentials are required to authenticate and manage.",
@@ -43,96 +56,102 @@ func resourceCloudAccountGcp() *schema.Resource {
 	}
 }
 
-func resourceCloudAccountGcpCreate(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	resourceContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, resourceContext)
-
-	// Warning or errors can be collected in a slice type
-	var diags diag.Diagnostics
-
-	account := toGcpAccount(d)
-	uid, err := c.CreateCloudAccountGcp(account)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	d.SetId(uid)
-
-	resourceCloudAccountGcpRead(ctx, d, m)
-
-	return diags
+func (r *cloudAccountGcpResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
+	r.configure(req, resp)
 }
 
-func resourceCloudAccountGcpRead(_ context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	resourceContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, resourceContext)
+func (r *cloudAccountGcpResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	var plan cloudAccountGcpResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
+	}
 
-	var diags diag.Diagnostics
-
-	uid := d.Id()
-	account, err := c.GetCloudAccountGcp(uid)
+	uid, err := r.client(accountContext(plan.Context)).CreateCloudAccountGcp(gcpAccountEntity("", plan))
 	if err != nil {
-		return handleReadError(d, err, diags)
-	} else if account == nil {
-		// Deleted - Terraform will recreate it
-		d.SetId("")
-		return diags
+		addAPIError(&resp.Diagnostics, err)
+		return
 	}
-
-	if err := d.Set("name", account.Metadata.Name); err != nil {
-		return diag.FromErr(err)
-	}
-	if err := d.Set("context", account.Metadata.Annotations["scope"]); err != nil {
-		return diag.FromErr(err)
-	}
-
-	return diags
+	plan.ID = types.StringValue(uid)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
-func resourceCloudAccountGcpUpdate(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	resourceContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, resourceContext)
-
-	// Warning or errors can be collected in a slice type
-	var diags diag.Diagnostics
-
-	account := toGcpAccount(d)
-
-	err := c.UpdateCloudAccountGcp(account)
-	if err != nil {
-		return diag.FromErr(err)
+func (r *cloudAccountGcpResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var state cloudAccountGcpResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
 	}
 
-	resourceCloudAccountGcpRead(ctx, d, m)
-
-	return diags
-}
-
-func resourceCloudAccountGcpDelete(_ context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	resourceContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, resourceContext)
-
-	var diags diag.Diagnostics
-
-	cloudAccountID := d.Id()
-	//AccountContext := d.Get("context").(string)
-	err := c.DeleteCloudAccountGcp(cloudAccountID)
+	account, err := r.client(accountContext(state.Context)).GetCloudAccountGcp(state.ID.ValueString())
 	if err != nil {
-		return diag.FromErr(err)
+		if herr.IsNotFound(err) {
+			resp.State.RemoveResource(ctx)
+			return
+		}
+		addAPIError(&resp.Diagnostics, err)
+		return
+	}
+	if account == nil {
+		resp.State.RemoveResource(ctx)
+		return
 	}
 
-	return diags
+	state.Name = types.StringValue(account.Metadata.Name)
+	if scope, ok := account.Metadata.Annotations["scope"]; ok {
+		state.Context = types.StringValue(scope)
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
-func toGcpAccount(d *schema.ResourceData) *models.V1GcpAccountEntity {
-	account := &models.V1GcpAccountEntity{
+func (r *cloudAccountGcpResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan, state cloudAccountGcpResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+
+	if err := r.client(accountContext(plan.Context)).UpdateCloudAccountGcp(gcpAccountEntity(state.ID.ValueString(), plan)); err != nil {
+		addAPIError(&resp.Diagnostics, err)
+		return
+	}
+	plan.ID = state.ID
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+func (r *cloudAccountGcpResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var state cloudAccountGcpResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+	if err := r.client(accountContext(state.Context)).DeleteCloudAccountGcp(state.ID.ValueString()); err != nil {
+		addAPIError(&resp.Diagnostics, err)
+	}
+}
+
+func (r *cloudAccountGcpResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if !r.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+	// The import ID carries the scope, which selects the client; it is "id_or_name:scope".
+	scope, _, err := parseAccountImportID(req.ID)
+	if err != nil {
+		resp.Diagnostics.AddError(err.Error(), "")
+		return
+	}
+	importCloudAccountState(ctx, r.client(scope), "gcp", req.ID, resp)
+}
+
+func gcpAccountEntity(uid string, plan cloudAccountGcpResourceModel) *models.V1GcpAccountEntity {
+	return &models.V1GcpAccountEntity{
 		Metadata: &models.V1ObjectMeta{
-			Name: d.Get("name").(string),
-			UID:  d.Id(),
+			Name: plan.Name.ValueString(),
+			UID:  uid,
 		},
 		Spec: &models.V1GcpAccountEntitySpec{
-			JSONCredentials: d.Get("gcp_json_credentials").(string),
+			JSONCredentials: plan.GcpJSONCredentials.ValueString(),
 		},
 	}
-	return account
 }

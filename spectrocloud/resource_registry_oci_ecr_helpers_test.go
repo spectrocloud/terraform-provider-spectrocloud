@@ -3,6 +3,7 @@ package spectrocloud
 import (
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
 	"github.com/stretchr/testify/assert"
 )
@@ -17,25 +18,17 @@ import (
 // - getOciRegistrySyncStatus (both ecr + basic dispatch branches)
 
 func TestOciEcrSecretKeyForRead(t *testing.T) {
-	// No prior state, no API value → empty.
-	d := resourceRegistryOciEcr().TestResourceData()
-	assert.Equal(t, "", ociEcrSecretKeyForRead(d, ""))
+	// No prior secret, no API value → empty.
+	assert.Equal(t, "", ociEcrSecretKeyForRead(types.StringNull(), ""))
 
-	// No prior state, real API value → return API value.
-	assert.Equal(t, "sk-abc", ociEcrSecretKeyForRead(d, "sk-abc"))
+	// No prior secret, real API value → return API value.
+	assert.Equal(t, "sk-abc", ociEcrSecretKeyForRead(types.StringNull(), "sk-abc"))
 
-	// No prior state, masked API value → empty.
-	assert.Equal(t, "", ociEcrSecretKeyForRead(d, "sk-***"))
+	// No prior secret, masked API value → empty.
+	assert.Equal(t, "", ociEcrSecretKeyForRead(types.StringNull(), "sk-***"))
 
-	// Prior state with secret_key → prefer state over API.
-	_ = d.Set("credentials", []interface{}{
-		map[string]interface{}{
-			"credential_type": "secret",
-			"access_key":      "ak-1",
-			"secret_key":      "state-sk",
-		},
-	})
-	assert.Equal(t, "state-sk", ociEcrSecretKeyForRead(d, "sk-different"))
+	// Prior secret → prefer state over API.
+	assert.Equal(t, "state-sk", ociEcrSecretKeyForRead(types.StringValue("state-sk"), "sk-different"))
 }
 
 // TestResourceOciRegistrySyncRefreshFunc — exercises every branch of

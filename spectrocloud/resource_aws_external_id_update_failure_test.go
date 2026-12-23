@@ -11,9 +11,9 @@ import (
 )
 
 // PLT-2553: Palette rejects an STS external ID that is not the tenant's own. When it rejects an update, state must keep
-// the previous external_id. Neither resource below can correct it on refresh: the AWS cloud account never reads
-// external_id back, and the audit trail keeps the value from state because Palette returns it masked. Without this, the
-// next plan would show no changes even though Palette still has the old value.
+// the previous external_id. The audit trail cannot correct it on refresh: it keeps the value from state because
+// Palette returns it masked. Without this, the next plan would show no changes even though Palette still has the old
+// value. The same holds for the AWS cloud account, see TestAwsAccountUpdateFailureKeepsPriorExternalID.
 
 // applyFailedUpdate plans prior -> config and applies it with the negative mock API, which rejects the update.
 func applyFailedUpdate(t *testing.T, res *schema.Resource, prior, config map[string]interface{}) *terraform.InstanceState {
@@ -34,20 +34,6 @@ func applyFailedUpdate(t *testing.T, res *schema.Resource, prior, config map[str
 	require.NotNil(t, newState)
 	assert.Equal(t, "resource-uid", newState.ID)
 	return newState
-}
-
-func TestCloudAccountAwsUpdateFailureKeepsPriorExternalID(t *testing.T) {
-	account := func(externalID string) map[string]interface{} {
-		return map[string]interface{}{
-			"name":        "aws-sts-account",
-			"context":     "project",
-			"type":        "sts",
-			"arn":         "arn:aws:iam::123456789012:role/palette",
-			"external_id": externalID,
-		}
-	}
-	newState := applyFailedUpdate(t, resourceCloudAccountAws(), account("tenant-external-id"), account("rejected-external-id"))
-	assert.Equal(t, "tenant-external-id", newState.Attributes["external_id"])
 }
 
 func TestAuditTrailUpdateFailureKeepsPriorExternalID(t *testing.T) {

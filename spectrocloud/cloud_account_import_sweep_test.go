@@ -10,47 +10,9 @@ import (
 )
 
 ////
-// Sweeps the remaining 0% import functions on cloud accounts (Apache
-// CloudStack, Azure, MaaS, vSphere), clusters (apache_cloudstack,
+// Sweeps the remaining 0% import functions on clusters (apache_cloudstack,
 // brownfield, config_policy, config_template), plus a handful of pure
 // helpers.
-
-// ---------------------------------------------------------------------------
-// Cloud account imports — all use GetCommonAccount which requires
-// ParseResourceID's "id:scope" format. We test each with:
-//   1. invalid ID format → error (ParseResourceID branch)
-//   2. valid format but non-existent → GetCloudAccount branch
-// The account-type-specific imports only differ in the type constant
-// they pass to GetCommonAccount.
-// ---------------------------------------------------------------------------
-
-func TestResourceAccountApacheCloudStackImport_InvalidID(t *testing.T) {
-	d := resourceCloudAccountApacheCloudStack().TestResourceData()
-	d.SetId("no-colon")
-	_, err := resourceAccountApacheCloudStackImport(context.Background(), d, unitTestMockAPIClient)
-	require.Error(t, err)
-}
-
-func TestResourceAccountAzureImport_InvalidID(t *testing.T) {
-	d := resourceCloudAccountAzure().TestResourceData()
-	d.SetId("no-colon")
-	_, err := resourceAccountAzureImport(context.Background(), d, unitTestMockAPIClient)
-	require.Error(t, err)
-}
-
-func TestResourceAccountMaasImport_InvalidID(t *testing.T) {
-	d := resourceCloudAccountMaas().TestResourceData()
-	d.SetId("no-colon")
-	_, err := resourceAccountMaasImport(context.Background(), d, unitTestMockAPIClient)
-	require.Error(t, err)
-}
-
-func TestResourceAccountVsphereImport_InvalidID(t *testing.T) {
-	d := resourceCloudAccountVsphere().TestResourceData()
-	d.SetId("no-colon")
-	_, err := resourceAccountVsphereImport(context.Background(), d, unitTestMockAPIClient)
-	require.Error(t, err)
-}
 
 // ---------------------------------------------------------------------------
 // Cluster imports

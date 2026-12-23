@@ -82,6 +82,8 @@ func getHelmRegistryPayload() *models.V1HelmRegistry {
 // pre-existing helm registry test keeps passing unmodified.
 func helmRegistryFixtureFor(uid string) (*models.V1HelmRegistry, int) {
 	switch uid {
+	case HelmRegistryMissingUID:
+		return nil, http.StatusNotFound
 	case "test-helm-private-uid":
 		r := getHelmRegistryPayload()
 		r.Spec.IsPrivate = true
@@ -114,6 +116,10 @@ func helmRegistryFixtureFor(uid string) (*models.V1HelmRegistry, int) {
 func helmRegistryGetHandler(w http.ResponseWriter, r *http.Request) {
 	uid := mux.Vars(r)["uid"]
 	payload, status := helmRegistryFixtureFor(uid)
+	if status == http.StatusNotFound {
+		writePackRegistryNotFound(w)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
@@ -149,6 +155,9 @@ func ecrRegistryFixtureFor(uid string) (*models.V1EcrRegistry, int) {
 	}
 
 	switch uid {
+	case EcrRegistryMissingUID, OciRegistryName:
+		// OciRegistryName is looked up by name: it is not an ECR UID.
+		return nil, http.StatusNotFound
 	case "ecr-uid-secret-plain":
 		r := base()
 		r.Spec.Credentials = &models.V1AwsCloudAccount{
@@ -217,6 +226,10 @@ func ecrRegistryFixtureFor(uid string) (*models.V1EcrRegistry, int) {
 func ecrRegistryGetHandler(w http.ResponseWriter, r *http.Request) {
 	uid := mux.Vars(r)["uid"]
 	payload, status := ecrRegistryFixtureFor(uid)
+	if status == http.StatusNotFound {
+		writePackRegistryNotFound(w)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
@@ -261,6 +274,8 @@ func basicRegistryFixtureFor(uid string) (*models.V1BasicOciRegistry, int) {
 	}
 
 	switch uid {
+	case BasicRegistryMissingUID, OciRegistryName:
+		return nil, http.StatusNotFound
 	case "basic-uid-noauth":
 		r := base()
 		r.Spec.Auth = &models.V1RegistryAuth{
@@ -286,6 +301,10 @@ func basicRegistryFixtureFor(uid string) (*models.V1BasicOciRegistry, int) {
 func basicRegistryGetHandler(w http.ResponseWriter, r *http.Request) {
 	uid := mux.Vars(r)["uid"]
 	payload, status := basicRegistryFixtureFor(uid)
+	if status == http.StatusNotFound {
+		writePackRegistryNotFound(w)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(payload)
@@ -323,6 +342,13 @@ func ociRegistrySyncStatusFixtureFor(uid string) *models.V1RegistrySyncStatus {
 }
 
 const (
+	// HelmRegistryMissingUID, EcrRegistryMissingUID and BasicRegistryMissingUID are registries that no longer exist.
+	HelmRegistryMissingUID = "helm-uid-missing"
+	// OciRegistryName is the name of the registry the OCI summary lists. It is not the UID of any registry.
+	OciRegistryName         = "test-registry-oci"
+	EcrRegistryMissingUID   = "ecr-uid-missing"
+	BasicRegistryMissingUID = "basic-uid-missing"
+
 	// OciEcrOnlyRegistryUID is an ECR-type OCI registry (like Palette Registry): the basic
 	// sync-status endpoint 404s for it and only the ECR one answers.
 	OciEcrOnlyRegistryUID = "oci-ecr-only-registry"
@@ -529,9 +555,9 @@ func RegistriesRoutes() []Route {
 						{
 							Metadata: &models.V1ObjectMeta{
 								Name: "test-registry-oci",
-								UID:  generateRandomStringUID(),
+								UID:  "test-registry-oci-uid",
 							},
-							Spec:   nil,
+							Spec:   &models.V1OciRegistrySpec{RegistryType: "basic"},
 							Status: nil,
 						},
 					},
@@ -675,12 +701,24 @@ func RegistriesRoutes() []Route {
 func RegistriesNegativeRoutes() []Route {
 	return []Route{
 		{
-			Method: "GET",
-			Path:   "/v1/registries/helm/{uid}",
-			Response: ResponseData{
-				StatusCode: http.StatusOK,
-				Payload:    getHelmRegistryPayload(),
-			},
+			Method:  "GET",
+			Path:    "/v1/registries/helm/{uid}",
+			Handler: helmRegistryNegativeGetHandler,
 		},
 	}
+}
+
+// HelmRegistryErrorUID is the Helm registry the negative mock server fails to read with a server error.
+const HelmRegistryErrorUID = "helm-uid-error"
+
+// helmRegistryNegativeGetHandler returns the default Helm registry, except for HelmRegistryErrorUID which fails.
+func helmRegistryNegativeGetHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if mux.Vars(r)["uid"] == HelmRegistryErrorUID {
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = w.Write([]byte(`{"code":"InternalError","message":"internal error"}`))
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(getHelmRegistryPayload())
 }

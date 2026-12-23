@@ -108,6 +108,31 @@ func UserRoutes() []Route {
 func UserNegativeRoutes() []Route {
 	return []Route{
 		{
+			Method: "POST",
+			Path:   "/v1/users",
+			Response: ResponseData{
+				StatusCode: http.StatusConflict,
+				Payload:    getError(strconv.Itoa(http.StatusConflict), "User already exists"),
+			},
+		},
+		{
+			// No user matches the email, which a read treats as "deleted outside Terraform".
+			Method: "POST",
+			Path:   "/v2/users/summary",
+			Response: ResponseData{
+				StatusCode: http.StatusOK,
+				Payload:    &models.V2UsersSummaryList{Items: []*models.V2UserSummary{}},
+			},
+		},
+		{
+			Method: "DELETE",
+			Path:   "/v1/users/{uid}",
+			Response: ResponseData{
+				StatusCode: http.StatusNotFound,
+				Payload:    getError("UserNotFound", "Specified user not found"),
+			},
+		},
+		{
 			Method: "GET",
 			Path:   "/v1/users",
 			Response: ResponseData{

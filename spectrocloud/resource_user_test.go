@@ -1,1852 +1,359 @@
 package spectrocloud
 
 import (
-	"fmt"
+	"context"
 	"testing"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/listplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
-	"github.com/spectrocloud/palette-sdk-go/client"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-// Shared schema definitions for user role tests (match resource_user.go)
+// These mirror the fixtures in tests/mockApiServer/routes/mockUserRoles.go.
+const (
+	mockUserUIDForTest   = "test-user-uid"
+	mockUserEmailForTest = "test@spectrocloud.com"
+)
+
 var (
-	testUserResourceRoleSchema = map[string]*schema.Schema{
-		"resource_role": {
-			Type: schema.TypeSet,
-			Set:  resourceUserResourceRoleMappingHash,
-			Elem: &schema.Resource{
-				Schema: map[string]*schema.Schema{
-					"project_ids": {
-						Type:     schema.TypeSet,
-						Set:      schema.HashString,
-						Required: true,
-						Elem:     &schema.Schema{Type: schema.TypeString},
-					},
-					"filter_ids": {
-						Type:     schema.TypeSet,
-						Set:      schema.HashString,
-						Required: true,
-						Elem:     &schema.Schema{Type: schema.TypeString},
-					},
-					"role_ids": {
-						Type:     schema.TypeSet,
-						Set:      schema.HashString,
-						Required: true,
-						Elem:     &schema.Schema{Type: schema.TypeString},
-					},
-				},
-			},
-		},
-	}
-	testUserProjectRoleSchema = map[string]*schema.Schema{
-		"project_role": {
-			Type: schema.TypeSet,
-			Set:  resourceUserProjectRoleMappingHash,
-			Elem: &schema.Resource{
-				Schema: map[string]*schema.Schema{
-					"project_id": {
-						Type:     schema.TypeString,
-						Required: true,
-					},
-					"role_ids": {
-						Type:     schema.TypeSet,
-						Set:      schema.HashString,
-						Required: true,
-						Elem:     &schema.Schema{Type: schema.TypeString},
-					},
-				},
-			},
-		},
-	}
-	testUserTenantRoleSchema = map[string]*schema.Schema{
-		"tenant_role": {
-			Type:     schema.TypeSet,
-			Set:      schema.HashString,
-			Optional: true,
-			Elem:     &schema.Schema{Type: schema.TypeString},
-		},
-	}
-	testUserWorkspaceRoleSchema = map[string]*schema.Schema{
-		"workspace_role": {
-			Type: schema.TypeSet,
-			Set:  resourceUserWorkspaceRoleMappingHash,
-			Elem: &schema.Resource{
-				Schema: map[string]*schema.Schema{
-					"project_id": {
-						Type:     schema.TypeString,
-						Required: true,
-					},
-					"workspace": {
-						Type:     schema.TypeSet,
-						Set:      resourceUserWorkspaceRoleMappingHashInternal,
-						Required: true,
-						Elem: &schema.Resource{
-							Schema: map[string]*schema.Schema{
-								"id": {
-									Type:     schema.TypeString,
-									Required: true,
-								},
-								"role_ids": {
-									Type:     schema.TypeSet,
-									Set:      schema.HashString,
-									Required: true,
-									Elem:     &schema.Schema{Type: schema.TypeString},
-								},
-							},
-						},
-					},
-				},
-			},
-		},
-	}
+	userProjectRoleTfType = tftypes.Object{AttributeTypes: map[string]tftypes.Type{
+		"project_id": tftypes.String, "role_ids": tftypes.Set{ElementType: tftypes.String},
+	}}
+	userWorkspaceTfType = tftypes.Object{AttributeTypes: map[string]tftypes.Type{
+		"id": tftypes.String, "role_ids": tftypes.Set{ElementType: tftypes.String},
+	}}
+	userWorkspaceRoleTfType = tftypes.Object{AttributeTypes: map[string]tftypes.Type{
+		"project_id": tftypes.String, "workspace": tftypes.Set{ElementType: userWorkspaceTfType},
+	}}
+	userResourceRoleTfType = tftypes.Object{AttributeTypes: map[string]tftypes.Type{
+		"project_ids": tftypes.Set{ElementType: tftypes.String},
+		"filter_ids":  tftypes.Set{ElementType: tftypes.String},
+		"role_ids":    tftypes.Set{ElementType: tftypes.String},
+	}}
 )
 
-func TestConvertSummaryToIDS(t *testing.T) {
+func objectSet(elem tftypes.Object, elems ...tftypes.Value) tftypes.Value {
+	return tftypes.NewValue(tftypes.Set{ElementType: elem}, elems)
+}
+
+func newUserHarness(t *testing.T, meta any) *resourceHarness {
+	return newResourceHarness(t, NewUserResource(), meta)
+}
+
+func userConfig(extra map[string]tftypes.Value) map[string]tftypes.Value {
+	config := map[string]tftypes.Value{
+		"first_name": strVal("test"), "last_name": strVal("spectro"), "email": strVal(mockUserEmailForTest),
+	}
+	for k, v := range extra {
+		config[k] = v
+	}
+	return config
+}
+
+func userWithRolesConfig() map[string]tftypes.Value {
+	return userConfig(map[string]tftypes.Value{
+		"team_ids":    stringsValue(tftypes.String, false, "team-a"),
+		"tenant_role": setOfStrings("tenant-role"),
+		"project_role": objectSet(userProjectRoleTfType, tftypes.NewValue(userProjectRoleTfType, map[string]tftypes.Value{
+			"project_id": strVal("project-1"), "role_ids": setOfStrings("admin"),
+		})),
+		"workspace_role": objectSet(userWorkspaceRoleTfType, tftypes.NewValue(userWorkspaceRoleTfType, map[string]tftypes.Value{
+			"project_id": strVal("project-1"),
+			"workspace": objectSet(userWorkspaceTfType, tftypes.NewValue(userWorkspaceTfType, map[string]tftypes.Value{
+				"id": strVal("ws-1"), "role_ids": setOfStrings("ws-admin"),
+			})),
+		})),
+		"resource_role": objectSet(userResourceRoleTfType, tftypes.NewValue(userResourceRoleTfType, map[string]tftypes.Value{
+			"project_ids": setOfStrings("project-1"), "filter_ids": setOfStrings("filter-1"), "role_ids": setOfStrings("res-admin"),
+		})),
+	})
+}
+
+func userState(h *resourceHarness) tftypes.Value {
+	return h.value(map[string]tftypes.Value{
+		"id": strVal(mockUserUIDForTest), "first_name": strVal("old"), "last_name": strVal("name"), "email": strVal(mockUserEmailForTest),
+		"team_ids":       stringsValue(tftypes.String, false, "team-a"),
+		"tenant_role":    setOfStrings("old-tenant"),
+		"project_role":   objectSet(userProjectRoleTfType),
+		"workspace_role": objectSet(userWorkspaceRoleTfType),
+		"resource_role":  objectSet(userResourceRoleTfType),
+	})
+}
+
+func TestUserSchema(t *testing.T) {
+	var meta resource.MetadataResponse
+	NewUserResource().Metadata(context.Background(), resource.MetadataRequest{ProviderTypeName: "spectrocloud"}, &meta)
+	assert.Equal(t, "spectrocloud_user", meta.TypeName)
+
+	h := newUserHarness(t, nil)
+	assert.Equal(t, int64(2), h.schema.Schema.Version, "the schema version is kept from SDK v2")
+	assert.True(t, h.schema.Schema.Attributes["team_ids"].IsComputed(), "team_ids is optional and computed, as in SDK v2")
+	for _, block := range []string{"project_role", "workspace_role", "resource_role", "timeouts"} {
+		assert.Contains(t, h.schema.Schema.Blocks, block)
+	}
+}
+
+func TestUserEntity(t *testing.T) {
+	ctx := context.Background()
+	teams := types.ListValueMust(types.StringType, []attr.Value{types.StringValue("a"), types.StringValue("b")})
+
+	user, diags := userEntity(ctx, userResourceModel{
+		FirstName: types.StringValue("John"), LastName: types.StringValue("Doe"), Email: types.StringValue("john@example.com"), TeamIDs: teams,
+	})
+	require.False(t, diags.HasError())
+	assert.Equal(t, &models.V1UserEntity{
+		Metadata: &models.V1ObjectMeta{Name: "John Doe"},
+		Spec:     &models.V1UserSpecEntity{EmailID: "john@example.com", FirstName: "John", LastName: "Doe", Teams: []string{"a", "b"}},
+	}, user)
+
+	user, diags = userEntity(ctx, userResourceModel{
+		FirstName: types.StringValue("John"), LastName: types.StringValue("Doe"), Email: types.StringValue("john@example.com"),
+		TeamIDs: types.ListUnknown(types.StringType),
+	})
+	require.False(t, diags.HasError())
+	assert.Nil(t, user.Spec.Teams, "no team ids are sent when none are configured")
+}
+
+func TestUserRolePatches(t *testing.T) {
+	ctx := context.Background()
+	roles := func(values ...string) types.Set {
+		elems := make([]attr.Value, len(values))
+		for i, v := range values {
+			elems[i] = types.StringValue(v)
+		}
+		return types.SetValueMust(types.StringType, elems)
+	}
+
+	patch, diags := userProjectRolePatch(ctx, types.SetNull(types.ObjectType{AttrTypes: userProjectRoleAttrTypes}))
+	require.False(t, diags.HasError())
+	assert.Nil(t, patch, "no project roles configured")
+
+	projects := types.SetValueMust(types.ObjectType{AttrTypes: userProjectRoleAttrTypes}, []attr.Value{
+		types.ObjectValueMust(userProjectRoleAttrTypes, map[string]attr.Value{"project_id": types.StringValue("p1"), "role_ids": roles("r1", "r2")}),
+	})
+	patch, diags = userProjectRolePatch(ctx, projects)
+	require.False(t, diags.HasError())
+	require.Len(t, patch.Projects, 1)
+	assert.Equal(t, "p1", patch.Projects[0].ProjectUID)
+	assert.ElementsMatch(t, []string{"r1", "r2"}, patch.Projects[0].Roles)
+
+	workspaces := types.SetValueMust(types.ObjectType{AttrTypes: userWorkspaceRoleAttrTypes}, []attr.Value{
+		types.ObjectValueMust(userWorkspaceRoleAttrTypes, map[string]attr.Value{
+			"project_id": types.StringValue("p1"),
+			"workspace": types.SetValueMust(types.ObjectType{AttrTypes: userWorkspaceAttrTypes}, []attr.Value{
+				types.ObjectValueMust(userWorkspaceAttrTypes, map[string]attr.Value{"id": types.StringValue("ws1"), "role_ids": roles("wr")}),
+			}),
+		}),
+	})
+	wsPatch, diags := userWorkspaceRolePatch(ctx, workspaces)
+	require.False(t, diags.HasError())
+	require.Len(t, wsPatch.Workspaces, 1)
+	assert.Equal(t, &models.V1WorkspaceRolesPatch{UID: "ws1", Roles: []string{"wr"}}, wsPatch.Workspaces[0])
+
+	wsPatch, diags = userWorkspaceRolePatch(ctx, types.SetNull(types.ObjectType{AttrTypes: userWorkspaceRoleAttrTypes}))
+	require.False(t, diags.HasError())
+	assert.Empty(t, wsPatch.Workspaces)
+
+	resourceRoles := types.SetValueMust(types.ObjectType{AttrTypes: userResourceRoleAttrTypes}, []attr.Value{
+		types.ObjectValueMust(userResourceRoleAttrTypes, map[string]attr.Value{
+			"project_ids": roles("p1"), "filter_ids": roles("f1"), "role_ids": roles("r1"),
+		}),
+	})
+	entities, diags := userResourceRoleEntities(ctx, resourceRoles)
+	require.False(t, diags.HasError())
+	assert.Equal(t, []*models.V1ResourceRolesUpdateEntity{{FilterRefs: []string{"f1"}, ProjectUids: []string{"p1"}, Roles: []string{"r1"}}}, entities)
+}
+
+func TestFlattenUserTeamIDs(t *testing.T) {
+	uidSummaries := func(uids ...string) []*models.V1UIDSummary {
+		out := make([]*models.V1UIDSummary, 0, len(uids))
+		for _, u := range uids {
+			out = append(out, &models.V1UIDSummary{UID: u})
+		}
+		return out
+	}
 	tests := []struct {
 		name     string
-		input    []*models.V1UIDSummary
+		prior    []string
+		teams    []*models.V1UIDSummary
 		expected []string
 	}{
-		{
-			name: "Multiple UIDs",
-			input: []*models.V1UIDSummary{
-				{UID: "uid1"},
-				{UID: "uid2"},
-				{UID: "uid3"},
-			},
-			expected: []string{"uid1", "uid2", "uid3"},
-		},
-		{
-			name:     "Empty input",
-			input:    []*models.V1UIDSummary{},
-			expected: []string(nil),
-		},
-		{
-			name: "Single UID",
-			input: []*models.V1UIDSummary{
-				{UID: "singleUID"},
-			},
-			expected: []string{"singleUID"},
-		},
-		{
-			name:     "Nil input",
-			input:    nil,
-			expected: []string(nil),
-		},
+		{"no prior, no teams", nil, nil, nil},
+		{"no prior, teams from spectrocloud_team", nil, uidSummaries("a", "b"), []string{"a", "b"}},
+		{"prior kept, extra team ignored", []string{"a"}, uidSummaries("b", "a"), []string{"a"}},
+		{"prior order preserved", []string{"b", "a"}, uidSummaries("a", "b"), []string{"b", "a"}},
+		{"prior team removed outside terraform", []string{"a", "b"}, uidSummaries("a"), []string{"a"}},
+		{"all prior teams removed", []string{"a"}, nil, []string{}},
+		{"teams without a UID are skipped", nil, append(uidSummaries("a"), nil, &models.V1UIDSummary{}), []string{"a"}},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := convertSummaryToIDS(tt.input)
-			assert.Equal(t, tt.expected, result)
+			assert.Equal(t, tt.expected, flattenUserTeamIDs(tt.prior, tt.teams))
 		})
 	}
 }
 
-func TestConvertToStrings(t *testing.T) {
+// Changing configured team_ids replaces the user; membership managed on spectrocloud_team does not.
+func TestUserTeamIDsRequireReplace(t *testing.T) {
+	list := func(values ...string) types.List {
+		elems := make([]attr.Value, len(values))
+		for i, v := range values {
+			elems[i] = types.StringValue(v)
+		}
+		return types.ListValueMust(types.StringType, elems)
+	}
+	h := newUserHarness(t, nil)
+	existing := h.tfState(userState(h)).Raw
+	created := tftypes.NewValue(h.objType, nil)
+
 	tests := []struct {
-		name     string
-		input    []interface{}
-		expected []string
+		name            string
+		stateRaw        tftypes.Value
+		config, plan    types.List
+		state           types.List
+		requiresReplace bool
 	}{
-		{
-			name:     "All strings",
-			input:    []interface{}{"one", "two", "three"},
-			expected: []string{"one", "two", "three"},
-		},
-		{
-			name:     "Mixed types",
-			input:    []interface{}{"one", 2, "three", 4.0, true},
-			expected: []string{"one", "three"},
-		},
-		{
-			name:     "No strings",
-			input:    []interface{}{1, 2, 3, 4.5, false},
-			expected: []string(nil),
-		},
-		{
-			name:     "Empty input",
-			input:    []interface{}{},
-			expected: []string(nil),
-		},
-		{
-			name:     "Nil input",
-			input:    nil,
-			expected: []string(nil),
-		},
+		{"not configured", existing, types.ListNull(types.StringType), list("a"), list("a"), false},
+		{"unchanged", existing, list("a"), list("a"), list("a"), false},
+		{"changed", existing, list("b"), list("b"), list("a"), true},
+		{"empty configured over nothing", existing, list(), list(), types.ListNull(types.StringType), false},
+		{"new resource", created, list("a"), list("a"), types.ListNull(types.StringType), false},
 	}
-
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := convertToStrings(tt.input)
-			assert.Equal(t, tt.expected, result)
+			resp := &listplanmodifier.RequiresReplaceIfFuncResponse{}
+			userTeamIDsRequireReplace(context.Background(), planmodifier.ListRequest{
+				State:       h.tfState(tt.stateRaw),
+				ConfigValue: tt.config, PlanValue: tt.plan, StateValue: tt.state,
+			}, resp)
+			assert.Equal(t, tt.requiresReplace, resp.RequiresReplace)
 		})
 	}
 }
 
-func TestToUser(t *testing.T) {
-	resourceData := schema.TestResourceDataRaw(t, map[string]*schema.Schema{
-		"first_name": {Type: schema.TypeString, Required: true},
-		"last_name":  {Type: schema.TypeString, Required: true},
-		"email":      {Type: schema.TypeString, Required: true},
-		"team_ids":   {Type: schema.TypeList, Optional: true, Elem: &schema.Schema{Type: schema.TypeString}},
-	}, map[string]interface{}{
-		"first_name": "John",
-		"last_name":  "Doe",
-		"email":      "johndoe@example.com",
-		"team_ids":   []interface{}{"team1", "team2"},
+func TestUserCreate(t *testing.T) {
+	h := newUserHarness(t, unitTestMockAPIClient)
+	resp := h.create(userConfig(nil))
+	requireNoResourceDiags(t, resp.Diagnostics)
+	assert.Equal(t, mockUserUIDForTest, attrString(t, resp.State, "id"))
+	assert.Equal(t, "test", attrString(t, resp.State, "first_name"))
+	assert.Nil(t, attrStrings(t, resp.State, "team_ids"), "the team ids Palette reports are not known after create")
+}
+
+func TestUserCreateWithRoles(t *testing.T) {
+	h := newUserHarness(t, unitTestMockAPIClient)
+	resp := h.create(userWithRolesConfig())
+	requireNoResourceDiags(t, resp.Diagnostics)
+	assert.Equal(t, mockUserUIDForTest, attrString(t, resp.State, "id"))
+	assert.Equal(t, []string{"team-a"}, attrStrings(t, resp.State, "team_ids"))
+	assert.Equal(t, []string{"tenant-role"}, attrStrings(t, resp.State, "tenant_role"))
+}
+
+func TestUserCreateConflict(t *testing.T) {
+	h := newUserHarness(t, unitTestMockAPINegativeClient)
+	resp := h.create(userConfig(nil))
+	require.True(t, resp.Diagnostics.HasError())
+	assert.Contains(t, resp.Diagnostics[0].Summary(), "already exists")
+	assert.True(t, resp.State.Raw.IsNull())
+}
+
+func TestUserRead(t *testing.T) {
+	h := newUserHarness(t, unitTestMockAPIClient)
+	resp := h.read(userState(h))
+	requireNoResourceDiags(t, resp.Diagnostics)
+	assert.Equal(t, "test", attrString(t, resp.State, "first_name"))
+	assert.Equal(t, "spectro", attrString(t, resp.State, "last_name"))
+	assert.Equal(t, mockUserEmailForTest, attrString(t, resp.State, "email"))
+	assert.Nil(t, attrStrings(t, resp.State, "tenant_role"), "no tenant roles is null, as the config has none")
+
+	for _, name := range []string{"project_role", "workspace_role", "resource_role"} {
+		var set types.Set
+		require.False(t, resp.State.GetAttribute(context.Background(), path.Root(name), &set).HasError())
+		assert.False(t, set.IsNull(), "%s is an empty set, not null", name)
+		assert.Empty(t, set.Elements())
+	}
+	// The team Palette reports is not one of the prior team ids, so it is dropped.
+	assert.Equal(t, []string{}, attrStrings(t, resp.State, "team_ids"))
+}
+
+func TestUserReadNotFoundRemovesResource(t *testing.T) {
+	h := newUserHarness(t, unitTestMockAPINegativeClient)
+	resp := h.read(userState(h))
+	requireNoResourceDiags(t, resp.Diagnostics)
+	assert.True(t, resp.State.Raw.IsNull(), "a user deleted outside Terraform is planned for creation again")
+}
+
+func TestUserUpdateAndDelete(t *testing.T) {
+	h := newUserHarness(t, unitTestMockAPIClient)
+	state := userState(h)
+
+	// Changing every kind of role exercises all the update calls.
+	upd := h.update(userWithRolesConfig(), state)
+	requireNoResourceDiags(t, upd.Diagnostics)
+	assert.Equal(t, mockUserUIDForTest, attrString(t, upd.State, "id"))
+	assert.Equal(t, []string{"tenant-role"}, attrStrings(t, upd.State, "tenant_role"))
+
+	// A user without team ids in the config keeps the team ids of the state.
+	noTeams := userConfig(nil)
+	upd = h.update(noTeams, state)
+	requireNoResourceDiags(t, upd.Diagnostics)
+	assert.Equal(t, []string{"team-a"}, attrStrings(t, upd.State, "team_ids"))
+
+	requireNoResourceDiags(t, h.delete(state).Diagnostics)
+}
+
+func TestUserUpdateClearsRoles(t *testing.T) {
+	h := newUserHarness(t, unitTestMockAPIClient)
+	populated := h.value(map[string]tftypes.Value{
+		"id": strVal(mockUserUIDForTest), "first_name": strVal("test"), "last_name": strVal("spectro"), "email": strVal(mockUserEmailForTest),
+		"project_role": objectSet(userProjectRoleTfType, tftypes.NewValue(userProjectRoleTfType, map[string]tftypes.Value{
+			"project_id": strVal("project-1"), "role_ids": setOfStrings("admin"),
+		})),
+		"workspace_role": objectSet(userWorkspaceRoleTfType, tftypes.NewValue(userWorkspaceRoleTfType, map[string]tftypes.Value{
+			"project_id": strVal("project-1"),
+			"workspace": objectSet(userWorkspaceTfType, tftypes.NewValue(userWorkspaceTfType, map[string]tftypes.Value{
+				"id": strVal("ws-1"), "role_ids": setOfStrings("ws-admin"),
+			})),
+		})),
+		"resource_role": objectSet(userResourceRoleTfType),
 	})
-
-	user := toUser(resourceData)
-
-	expectedUser := &models.V1UserEntity{
-		Metadata: &models.V1ObjectMeta{
-			Name: "John Doe",
-		},
-		Spec: &models.V1UserSpecEntity{
-			EmailID:   "johndoe@example.com",
-			FirstName: "John",
-			LastName:  "Doe",
-			Teams:     []string{"team1", "team2"},
-		},
-	}
-
-	assert.Equal(t, expectedUser, user)
+	upd := h.update(userConfig(map[string]tftypes.Value{
+		"project_role":   objectSet(userProjectRoleTfType),
+		"workspace_role": objectSet(userWorkspaceRoleTfType),
+		"resource_role":  objectSet(userResourceRoleTfType),
+	}), populated)
+	requireNoResourceDiags(t, upd.Diagnostics)
 }
 
-func TestToUserNoTeams(t *testing.T) {
-	resourceData := schema.TestResourceDataRaw(t, map[string]*schema.Schema{
-		"first_name": {Type: schema.TypeString, Required: true},
-		"last_name":  {Type: schema.TypeString, Required: true},
-		"email":      {Type: schema.TypeString, Required: true},
-		"team_ids":   {Type: schema.TypeList, Optional: true, Elem: &schema.Schema{Type: schema.TypeString}},
-	}, map[string]interface{}{
-		"first_name": "Alice",
-		"last_name":  "Smith",
-		"email":      "alice@example.com",
-	})
-
-	user := toUser(resourceData)
-
-	expectedUser := &models.V1UserEntity{
-		Metadata: &models.V1ObjectMeta{
-			Name: "Alice Smith",
-		},
-		Spec: &models.V1UserSpecEntity{
-			EmailID:   "alice@example.com",
-			FirstName: "Alice",
-			LastName:  "Smith",
-			Teams:     nil,
-		},
-	}
-
-	assert.Equal(t, expectedUser, user)
+func TestUserDeleteError(t *testing.T) {
+	h := newUserHarness(t, unitTestMockAPINegativeClient)
+	del := h.delete(userState(h))
+	require.True(t, del.Diagnostics.HasError())
 }
 
-func TestSetToStringArray(t *testing.T) {
-	// Create a schema.Set with some string values
-	input := schema.NewSet(schema.HashString, []interface{}{"id1", "id2", "id3"})
+func TestUserImport(t *testing.T) {
+	h := newUserHarness(t, unitTestMockAPIClient)
 
-	// Call the function with the set
-	result := setToStringArray(input)
+	empty := h.importState("")
+	require.True(t, empty.Diagnostics.HasError())
+	assert.Contains(t, empty.Diagnostics[0].Summary(), "required")
 
-	// Define the expected output
-	expected := []string{"id1", "id2", "id3"}
-
-	// Assert that the result matches the expected output
-	assert.ElementsMatch(t, expected, result)
+	byUID := h.importState("12345")
+	requireNoResourceDiags(t, byUID.Diagnostics)
+	assert.Equal(t, "12345", attrString(t, byUID.State, "id"))
+	assert.Equal(t, mockUserEmailForTest, attrString(t, byUID.State, "email"))
 }
 
-func TestSetToStringArrayEmptySet(t *testing.T) {
-	// Create an empty schema.Set
-	input := schema.NewSet(schema.HashString, []interface{}{})
-
-	// Call the function with the empty set
-	result := setToStringArray(input)
-
-	// Define the expected output for an empty set
-	expected := []string{}
-
-	// Assert that the result matches the expected output
-	assert.Equal(t, expected, result)
-}
-
-func TestToUserWorkspaceRoleMappingEmpty(t *testing.T) {
-	d := schema.TestResourceDataRaw(t, testUserWorkspaceRoleSchema, map[string]interface{}{"workspace_role": []interface{}{}})
-
-	result := toUserWorkspaceRoleMapping(d)
-	expected := &models.V1WorkspacesRolesPatch{Workspaces: []*models.V1WorkspaceRolesPatch{}}
-
-	assert.Equal(t, expected, result)
-}
-
-func TestToUserResourceRoleMapping(t *testing.T) {
-	tests := []struct {
-		name     string
-		setup    func() *schema.ResourceData
-		expected []*models.V1ResourceRolesUpdateEntity
-	}{
-		{
-			name: "Multiple resource roles",
-			setup: func() *schema.ResourceData {
-				return schema.TestResourceDataRaw(t, testUserResourceRoleSchema, map[string]interface{}{
-					"resource_role": []interface{}{
-						map[string]interface{}{
-							"project_ids": []interface{}{"project1"},
-							"filter_ids":  []interface{}{"filter1"},
-							"role_ids":    []interface{}{"role1"},
-						},
-						map[string]interface{}{
-							"project_ids": []interface{}{"project2", "project3"},
-							"filter_ids":  []interface{}{"filter2", "filter3"},
-							"role_ids":    []interface{}{"role2"},
-						},
-					},
-				})
-			},
-			expected: []*models.V1ResourceRolesUpdateEntity{
-				{
-					ProjectUids: []string{"project1"},
-					FilterRefs:  []string{"filter1"},
-					Roles:       []string{"role1"},
-				},
-				{
-					ProjectUids: []string{"project2", "project3"},
-					FilterRefs:  []string{"filter2", "filter3"},
-					Roles:       []string{"role2"},
-				},
-			},
-		},
-		{
-			name: "Single project, multiple filters and roles",
-			setup: func() *schema.ResourceData {
-				return schema.TestResourceDataRaw(t, testUserResourceRoleSchema, map[string]interface{}{
-					"resource_role": []interface{}{
-						map[string]interface{}{
-							"project_ids": []interface{}{"project1"},
-							"filter_ids":  []interface{}{"filter1", "filter2", "filter3"},
-							"role_ids":    []interface{}{"role1", "role2"},
-						},
-					},
-				})
-			},
-			expected: []*models.V1ResourceRolesUpdateEntity{
-				{
-					ProjectUids: []string{"project1"},
-					FilterRefs:  []string{"filter1", "filter2", "filter3"},
-					Roles:       []string{"role1", "role2"},
-				},
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			resourceData := tt.setup()
-			result := toUserResourceRoleMapping(resourceData)
-
-			if tt.expected == nil {
-				assert.Nil(t, result)
-			} else {
-				assert.Equal(t, len(tt.expected), len(result), "Result length should match expected length")
-
-				// Helper function to check if two entities match
-				entitiesMatch := func(e1, e2 *models.V1ResourceRolesUpdateEntity) bool {
-					projectMatch := len(e1.ProjectUids) == len(e2.ProjectUids)
-					if projectMatch {
-						e1ProjMap := make(map[string]bool)
-						for _, p := range e1.ProjectUids {
-							e1ProjMap[p] = true
-						}
-						for _, p := range e2.ProjectUids {
-							if !e1ProjMap[p] {
-								projectMatch = false
-								break
-							}
-						}
-					}
-
-					filterMatch := len(e1.FilterRefs) == len(e2.FilterRefs)
-					if filterMatch {
-						e1FilterMap := make(map[string]bool)
-						for _, f := range e1.FilterRefs {
-							e1FilterMap[f] = true
-						}
-						for _, f := range e2.FilterRefs {
-							if !e1FilterMap[f] {
-								filterMatch = false
-								break
-							}
-						}
-					}
-
-					roleMatch := len(e1.Roles) == len(e2.Roles)
-					if roleMatch {
-						e1RoleMap := make(map[string]bool)
-						for _, r := range e1.Roles {
-							e1RoleMap[r] = true
-						}
-						for _, r := range e2.Roles {
-							if !e1RoleMap[r] {
-								roleMatch = false
-								break
-							}
-						}
-					}
-
-					return projectMatch && filterMatch && roleMatch
-				}
-
-				// For multiple items, compare sets without relying on order
-				if len(tt.expected) > 1 {
-					// Create a map to track which expected entities have been matched
-					matched := make([]bool, len(tt.expected))
-
-					for _, resultEntity := range result {
-						found := false
-						for i, expectedEntity := range tt.expected {
-							if !matched[i] && entitiesMatch(expectedEntity, resultEntity) {
-								matched[i] = true
-								found = true
-								break
-							}
-						}
-						assert.True(t, found, "Result entity should match one of the expected entities")
-					}
-
-					// Ensure all expected entities were matched
-					for i, m := range matched {
-						assert.True(t, m, "Expected entity at index %d should be matched", i)
-					}
-				} else {
-					// For single item, compare directly
-					if len(tt.expected) > 0 && len(result) > 0 {
-						assert.True(t, entitiesMatch(tt.expected[0], result[0]), "Entities should match")
-					}
-				}
-			}
-		})
-	}
-}
-
-func TestToUserProjectRoleMapping(t *testing.T) {
-	tests := []struct {
-		name     string
-		setup    func() *schema.ResourceData
-		expected *models.V1ProjectRolesPatch
-	}{
-		{
-			name: "Single project role with multiple roles",
-			setup: func() *schema.ResourceData {
-				return schema.TestResourceDataRaw(t, testUserProjectRoleSchema, map[string]interface{}{
-					"project_role": []interface{}{
-						map[string]interface{}{
-							"project_id": "project1",
-							"role_ids":   []interface{}{"role1", "role2", "role3"},
-						},
-					},
-				})
-			},
-			expected: &models.V1ProjectRolesPatch{
-				Projects: []*models.V1ProjectRolesPatchProjectsItems0{
-					{
-						ProjectUID: "project1",
-						Roles:      []string{"role1", "role2", "role3"},
-					},
-				},
-			},
-		},
-		{
-			name: "Multiple project roles",
-			setup: func() *schema.ResourceData {
-				return schema.TestResourceDataRaw(t, testUserProjectRoleSchema, map[string]interface{}{
-					"project_role": []interface{}{
-						map[string]interface{}{
-							"project_id": "project1",
-							"role_ids":   []interface{}{"role1"},
-						},
-						map[string]interface{}{
-							"project_id": "project2",
-							"role_ids":   []interface{}{"role2", "role3"},
-						},
-					},
-				})
-			},
-			expected: &models.V1ProjectRolesPatch{
-				Projects: []*models.V1ProjectRolesPatchProjectsItems0{
-					{
-						ProjectUID: "project1",
-						Roles:      []string{"role1"},
-					},
-					{
-						ProjectUID: "project2",
-						Roles:      []string{"role2", "role3"},
-					},
-				},
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			resourceData := tt.setup()
-			result := toUserProjectRoleMapping(resourceData)
-
-			if tt.expected == nil {
-				assert.Nil(t, result)
-			} else {
-				assert.NotNil(t, result)
-				assert.Equal(t, len(tt.expected.Projects), len(result.Projects), "Projects length should match")
-
-				// Helper function to check if two project items match
-				projectsMatch := func(p1, p2 *models.V1ProjectRolesPatchProjectsItems0) bool {
-					if p1.ProjectUID != p2.ProjectUID {
-						return false
-					}
-					if len(p1.Roles) != len(p2.Roles) {
-						return false
-					}
-					p1RoleMap := make(map[string]bool)
-					for _, r := range p1.Roles {
-						p1RoleMap[r] = true
-					}
-					for _, r := range p2.Roles {
-						if !p1RoleMap[r] {
-							return false
-						}
-					}
-					return true
-				}
-
-				// For multiple items, compare sets without relying on order
-				if len(tt.expected.Projects) > 1 {
-					matched := make([]bool, len(tt.expected.Projects))
-
-					for _, resultProject := range result.Projects {
-						found := false
-						for i, expectedProject := range tt.expected.Projects {
-							if !matched[i] && projectsMatch(expectedProject, resultProject) {
-								matched[i] = true
-								found = true
-								break
-							}
-						}
-						assert.True(t, found, "Result project should match one of the expected projects")
-					}
-
-					// Ensure all expected projects were matched
-					for i, m := range matched {
-						assert.True(t, m, "Expected project at index %d should be matched", i)
-					}
-				} else {
-					// For single item, compare directly
-					if len(tt.expected.Projects) > 0 && len(result.Projects) > 0 {
-						assert.True(t, projectsMatch(tt.expected.Projects[0], result.Projects[0]), "Projects should match")
-					}
-				}
-			}
-		})
-	}
-}
-
-func TestFlattenUserResourceRoleMapping(t *testing.T) {
-	tests := []struct {
-		name        string
-		userUID     string
-		setupMock   func() *client.V1Client
-		expectError bool
-		verify      func(t *testing.T, d *schema.ResourceData)
-	}{
-		{
-			name:    "API error handling - route not found in mock server (Batch 2b: now succeeds)",
-			userUID: "user-123",
-			setupMock: func() *client.V1Client {
-				// Use the mock API client from TestMain
-				// Note: Mock server may not have /v1/users/{uid}/resource-roles route
-				return getV1ClientWithResourceContext(unitTestMockAPIClient, "tenant")
-			},
-			expectError: false,
-			verify: func(t *testing.T, d *schema.ResourceData) {
-				// Verify that when API call fails, error is returned
-				// and user UID remains set
-				assert.Equal(t, "user-123", d.Id(), "User UID should remain set")
-			},
-		},
-		{
-			name:    "API error handling with negative client",
-			userUID: "user-999",
-			setupMock: func() *client.V1Client {
-				// Use negative client for error testing
-				return getV1ClientWithResourceContext(unitTestMockAPINegativeClient, "tenant")
-			},
-			expectError: true,
-			verify: func(t *testing.T, d *schema.ResourceData) {
-				// Verify error is properly returned
-				assert.Equal(t, "user-999", d.Id(), "User UID should remain set")
-			},
-		},
-		{
-			name:    "Function structure verification with nil client",
-			userUID: "user-nil",
-			setupMock: func() *client.V1Client {
-				// Use nil client to verify function structure
-				// This will panic, but we catch it to verify the function processes correctly
-				var c *client.V1Client = nil
-				return c
-			},
-			expectError: true,
-			verify: func(t *testing.T, d *schema.ResourceData) {
-				// Verify function structure is correct
-				assert.Equal(t, "user-nil", d.Id(), "User UID should be set")
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Create mock ResourceData with correct schema
-			d := schema.TestResourceDataRaw(t, testUserResourceRoleSchema, map[string]interface{}{})
-
-			// Set the user UID
-			d.SetId(tt.userUID)
-
-			// Get mock client
-			c := tt.setupMock()
-
-			// Call the function with panic recovery for nil client
-			var err error
-			func() {
-				defer func() {
-					if r := recover(); r != nil {
-						// Panic expected with nil client - this verifies function structure
-						err = fmt.Errorf("panic: %v", r)
-					}
-				}()
-				err = flattenUserResourceRoleMapping(d, c)
-			}()
-
-			// Verify error handling
-			if tt.expectError {
-				assert.Error(t, err, "Expected error when API route is not available or client is nil")
-				// Verify custom verify function if provided
-				if tt.verify != nil {
-					tt.verify(t, d)
-				}
-				return
-			}
-			assert.NoError(t, err)
-
-			// Verify the state was set (only if no error)
-			if tt.verify != nil {
-				tt.verify(t, d)
-			}
-
-			// Verify resource_role field exists in state (only if no error)
-			resourceRoles := d.Get("resource_role")
-			assert.NotNil(t, resourceRoles, "resource_role should be set in state")
-		})
-	}
-}
-
-func TestDeleteUserResourceRoles(t *testing.T) {
-	tests := []struct {
-		name        string
-		userUID     string
-		expectError bool
-	}{
-		{
-			name:        "Delete resource roles for user",
-			userUID:     "user-123",
-			expectError: false,
-		},
-		{
-			name:        "Delete resource roles for different user",
-			userUID:     "user-456",
-			expectError: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Create a nil client - the function will attempt to call the API
-			// but since we're testing the logic flow, we'll catch any panics
-			// In a production test, you'd use a proper mock client
-			var c *client.V1Client = nil
-
-			// Test that the function processes the input structure correctly
-			// Note: This will panic on the API call, but we can test the logic
-			// by using recover to catch panics and verify they're from API calls, not logic errors
-			func() {
-				defer func() {
-					if r := recover(); r != nil {
-						// Panic is expected due to nil client, but we've verified
-						// the function processed the input structure correctly
-						// In a real test, you'd use a mock client
-					}
-				}()
-				err := deleteUserResourceRoles(c, tt.userUID)
-				// Function returns nil on success or error if deletion fails
-				// With nil client, it will panic before returning
-				if !tt.expectError {
-					// If we reach here without panic, function should return nil
-					// (though with nil client we expect panic)
-					assert.Nil(t, err)
-				}
-			}()
-		})
-	}
-}
-
-func TestToUserTenantRoleMapping(t *testing.T) {
-	tests := []struct {
-		name     string
-		setup    func() *schema.ResourceData
-		expected *models.V1UserRoleUIDs
-	}{
-		{
-			name: "Single tenant role",
-			setup: func() *schema.ResourceData {
-				return schema.TestResourceDataRaw(t, testUserTenantRoleSchema, map[string]interface{}{
-					"tenant_role": []interface{}{"role1"},
-				})
-			},
-			expected: &models.V1UserRoleUIDs{
-				Roles: []string{"role1"},
-			},
-		},
-		{
-			name: "Multiple tenant roles",
-			setup: func() *schema.ResourceData {
-				return schema.TestResourceDataRaw(t, testUserTenantRoleSchema, map[string]interface{}{
-					"tenant_role": []interface{}{"role1", "role2", "role3"},
-				})
-			},
-			expected: &models.V1UserRoleUIDs{
-				Roles: []string{"role1", "role2", "role3"},
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			resourceData := tt.setup()
-			result := toUserTenantRoleMapping(resourceData)
-
-			assert.NotNil(t, result, "Result should not be nil")
-			assert.Equal(t, len(tt.expected.Roles), len(result.Roles), "Roles length should match")
-
-			// Compare roles as sets (order-independent)
-			expectedRoleMap := make(map[string]bool)
-			for _, r := range tt.expected.Roles {
-				expectedRoleMap[r] = true
-			}
-
-			resultRoleMap := make(map[string]bool)
-			for _, r := range result.Roles {
-				resultRoleMap[r] = true
-			}
-
-			assert.Equal(t, len(expectedRoleMap), len(resultRoleMap), "Role maps should have same length")
-
-			for role := range expectedRoleMap {
-				assert.True(t, resultRoleMap[role], "Role %s should be present in result", role)
-			}
-
-			for role := range resultRoleMap {
-				assert.True(t, expectedRoleMap[role], "Role %s should be present in expected", role)
-			}
-		})
-	}
-}
-
-func TestToUserWorkspaceRoleMapping(t *testing.T) {
-	tests := []struct {
-		name     string
-		setup    func() *schema.ResourceData
-		expected *models.V1WorkspacesRolesPatch
-	}{
-		{
-			name: "Single workspace role with single workspace and multiple roles",
-			setup: func() *schema.ResourceData {
-				return schema.TestResourceDataRaw(t, testUserWorkspaceRoleSchema, map[string]interface{}{
-					"workspace_role": []interface{}{
-						map[string]interface{}{
-							"project_id": "project1",
-							"workspace": []interface{}{
-								map[string]interface{}{
-									"id":       "workspace1",
-									"role_ids": []interface{}{"role1", "role2", "role3"},
-								},
-							},
-						},
-					},
-				})
-			},
-			expected: &models.V1WorkspacesRolesPatch{
-				Workspaces: []*models.V1WorkspaceRolesPatch{
-					{
-						UID:   "workspace1",
-						Roles: []string{"role1", "role2", "role3"},
-					},
-				},
-			},
-		},
-		{
-			name: "Multiple workspace roles (different projects)",
-			setup: func() *schema.ResourceData {
-				return schema.TestResourceDataRaw(t, testUserWorkspaceRoleSchema, map[string]interface{}{
-					"workspace_role": []interface{}{
-						map[string]interface{}{
-							"project_id": "project1",
-							"workspace": []interface{}{
-								map[string]interface{}{
-									"id":       "workspace1",
-									"role_ids": []interface{}{"role1"},
-								},
-							},
-						},
-						map[string]interface{}{
-							"project_id": "project2",
-							"workspace": []interface{}{
-								map[string]interface{}{
-									"id":       "workspace2",
-									"role_ids": []interface{}{"role2"},
-								},
-							},
-						},
-					},
-				})
-			},
-			expected: &models.V1WorkspacesRolesPatch{
-				Workspaces: []*models.V1WorkspaceRolesPatch{
-					{
-						UID:   "workspace1",
-						Roles: []string{"role1"},
-					},
-					{
-						UID:   "workspace2",
-						Roles: []string{"role2"},
-					},
-				},
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			resourceData := tt.setup()
-			result := toUserWorkspaceRoleMapping(resourceData)
-
-			assert.NotNil(t, result, "Result should not be nil")
-			assert.Equal(t, len(tt.expected.Workspaces), len(result.Workspaces), "Workspaces length should match")
-
-			// Helper function to check if two workspace items match
-			workspacesMatch := func(w1, w2 *models.V1WorkspaceRolesPatch) bool {
-				if w1.UID != w2.UID {
-					return false
-				}
-				if len(w1.Roles) != len(w2.Roles) {
-					return false
-				}
-				w1RoleMap := make(map[string]bool)
-				for _, r := range w1.Roles {
-					w1RoleMap[r] = true
-				}
-				for _, r := range w2.Roles {
-					if !w1RoleMap[r] {
-						return false
-					}
-				}
-				return true
-			}
-
-			// For multiple items, compare sets without relying on order
-			if len(tt.expected.Workspaces) > 1 {
-				matched := make([]bool, len(tt.expected.Workspaces))
-
-				for _, resultWorkspace := range result.Workspaces {
-					found := false
-					for i, expectedWorkspace := range tt.expected.Workspaces {
-						if !matched[i] && workspacesMatch(expectedWorkspace, resultWorkspace) {
-							matched[i] = true
-							found = true
-							break
-						}
-					}
-					assert.True(t, found, "Result workspace should match one of the expected workspaces")
-				}
-
-				// Ensure all expected workspaces were matched
-				for i, m := range matched {
-					assert.True(t, m, "Expected workspace at index %d should be matched", i)
-				}
-			} else {
-				// For single item, compare directly
-				if len(tt.expected.Workspaces) > 0 && len(result.Workspaces) > 0 {
-					assert.True(t, workspacesMatch(tt.expected.Workspaces[0], result.Workspaces[0]), "Workspaces should match")
-				}
-			}
-		})
-	}
-}
-
-func TestDeleteWorkspaceResourceRoles(t *testing.T) {
-	tests := []struct {
-		name        string
-		setup       func() (*schema.Set, string)
-		expectError bool
-	}{
-		{
-			name: "Single workspace role with multiple workspaces",
-			setup: func() (*schema.Set, string) {
-				workspaceRoleSet := schema.NewSet(resourceUserWorkspaceRoleMappingHash, []interface{}{
-					map[string]interface{}{
-						"project_id": "project1",
-						"workspace": schema.NewSet(resourceUserWorkspaceRoleMappingHashInternal, []interface{}{
-							map[string]interface{}{
-								"id":       "workspace1",
-								"role_ids": schema.NewSet(schema.HashString, []interface{}{"role1"}),
-							},
-							map[string]interface{}{
-								"id":       "workspace2",
-								"role_ids": schema.NewSet(schema.HashString, []interface{}{"role2", "role3"}),
-							},
-						}),
-					},
-				})
-				return workspaceRoleSet, "user-123"
-			},
-			expectError: false,
-		},
-		{
-			name: "Multiple workspace roles (different projects)",
-			setup: func() (*schema.Set, string) {
-				workspaceRoleSet := schema.NewSet(resourceUserWorkspaceRoleMappingHash, []interface{}{
-					map[string]interface{}{
-						"project_id": "project1",
-						"workspace": schema.NewSet(resourceUserWorkspaceRoleMappingHashInternal, []interface{}{
-							map[string]interface{}{
-								"id":       "workspace1",
-								"role_ids": schema.NewSet(schema.HashString, []interface{}{"role1"}),
-							},
-						}),
-					},
-					map[string]interface{}{
-						"project_id": "project2",
-						"workspace": schema.NewSet(resourceUserWorkspaceRoleMappingHashInternal, []interface{}{
-							map[string]interface{}{
-								"id":       "workspace2",
-								"role_ids": schema.NewSet(schema.HashString, []interface{}{"role2"}),
-							},
-						}),
-					},
-				})
-				return workspaceRoleSet, "user-123"
-			},
-			expectError: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			oldWs, userUID := tt.setup()
-
-			// Create a nil client - the function will attempt to call the API
-			// but since we're testing the logic flow, we'll catch any panics
-			// In a production test, you'd use a proper mock client
-			var c *client.V1Client = nil
-
-			// Test that the function processes the input structure correctly
-			// Note: This will panic on the API call, but we can test the logic
-			// by using recover to catch panics and verify they're from API calls, not logic errors
-			func() {
-				defer func() {
-					if r := recover(); r != nil {
-						// Panic is expected due to nil client, but we've verified
-						// the function processed the input structure correctly
-						// In a real test, you'd use a mock client
-					}
-				}()
-				err := deleteWorkspaceResourceRoles(c, oldWs, userUID)
-				// Function always returns nil (errors are ignored)
-				assert.Nil(t, err)
-			}()
-		})
-	}
-}
-func TestDeleteProjectResourceRoles(t *testing.T) {
-	tests := []struct {
-		name        string
-		setup       func() (*schema.Set, string)
-		expectError bool
-	}{
-		{
-			name: "Single project role",
-			setup: func() (*schema.Set, string) {
-				projectRoleSet := schema.NewSet(resourceUserProjectRoleMappingHash, []interface{}{
-					map[string]interface{}{
-						"project_id": "project1",
-						"role_ids":   schema.NewSet(schema.HashString, []interface{}{"role1", "role2"}),
-					},
-				})
-				return projectRoleSet, "user-123"
-			},
-			expectError: false,
-		},
-		{
-			name: "Three project roles",
-			setup: func() (*schema.Set, string) {
-				projectRoleSet := schema.NewSet(resourceUserProjectRoleMappingHash, []interface{}{
-					map[string]interface{}{
-						"project_id": "project1",
-						"role_ids":   schema.NewSet(schema.HashString, []interface{}{"role1"}),
-					},
-					map[string]interface{}{
-						"project_id": "project2",
-						"role_ids":   schema.NewSet(schema.HashString, []interface{}{"role2"}),
-					},
-					map[string]interface{}{
-						"project_id": "project3",
-						"role_ids":   schema.NewSet(schema.HashString, []interface{}{"role3", "role4"}),
-					},
-				})
-				return projectRoleSet, "user-999"
-			},
-			expectError: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			oldPs, userUID := tt.setup()
-
-			// Create a nil client - the function will attempt to call the API
-			// but since we're testing the logic flow, we'll catch any panics
-			// In a production test, you'd use a proper mock client
-			var c *client.V1Client = nil
-
-			// Test that the function processes the input structure correctly
-			// Note: This will panic on the API call, but we can test the logic
-			// by using recover to catch panics and verify they're from API calls, not logic errors
-			func() {
-				defer func() {
-					if r := recover(); r != nil {
-						// Panic is expected due to nil client, but we've verified
-						// the function processed the input structure correctly
-						// In a real test, you'd use a mock client
-					}
-				}()
-				err := deleteProjectResourceRoles(c, oldPs, userUID)
-				// Function always returns nil (errors are ignored)
-				assert.Nil(t, err)
-			}()
-		})
-	}
-}
-
-func TestFlattenUserWorkspaceRoleMapping(t *testing.T) {
-	tests := []struct {
-		name        string
-		userUID     string
-		setupMock   func() *client.V1Client
-		expectError bool
-		verify      func(t *testing.T, d *schema.ResourceData)
-	}{
-		{
-			name:    "API error handling - route not found in mock server (Batch 2b: now succeeds)",
-			userUID: "user-123",
-			setupMock: func() *client.V1Client {
-				// Use the mock API client from TestMain
-				// Note: Mock server may not have /v1/workspaces/users/{userUid}/roles route
-				return getV1ClientWithResourceContext(unitTestMockAPIClient, "tenant")
-			},
-			expectError: false,
-			verify: func(t *testing.T, d *schema.ResourceData) {
-				// Verify that when API call fails, error is returned
-				// and user UID remains set
-				assert.Equal(t, "user-123", d.Id(), "User UID should remain set")
-			},
-		},
-		{
-			name:    "API error handling - empty workspace roles (Batch 2b: now succeeds)",
-			userUID: "user-456",
-			setupMock: func() *client.V1Client {
-				// Use mock API client - route may not exist
-				return getV1ClientWithResourceContext(unitTestMockAPIClient, "tenant")
-			},
-			expectError: false,
-			verify: func(t *testing.T, d *schema.ResourceData) {
-				// Verify error handling works correctly
-				assert.Equal(t, "user-456", d.Id(), "User UID should remain set")
-			},
-		},
-		{
-			name:    "API error handling with negative client",
-			userUID: "user-999",
-			setupMock: func() *client.V1Client {
-				// Use negative client for error testing
-				return getV1ClientWithResourceContext(unitTestMockAPINegativeClient, "tenant")
-			},
-			expectError: true,
-			verify: func(t *testing.T, d *schema.ResourceData) {
-				// Verify error is properly returned
-				assert.Equal(t, "user-999", d.Id(), "User UID should remain set")
-			},
-		},
-		{
-			name:    "Function structure verification with nil client",
-			userUID: "user-nil",
-			setupMock: func() *client.V1Client {
-				// Use nil client to verify function structure
-				// This will panic, but we catch it to verify the function processes correctly
-				var c *client.V1Client = nil
-				return c
-			},
-			expectError: true,
-			verify: func(t *testing.T, d *schema.ResourceData) {
-				// Verify function structure is correct
-				assert.Equal(t, "user-nil", d.Id(), "User UID should be set")
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Create mock ResourceData with correct schema
-			d := schema.TestResourceDataRaw(t, testUserWorkspaceRoleSchema, map[string]interface{}{})
-
-			// Set the user UID
-			d.SetId(tt.userUID)
-
-			// Get mock client
-			c := tt.setupMock()
-
-			// Call the function with panic recovery for nil client
-			var err error
-			func() {
-				defer func() {
-					if r := recover(); r != nil {
-						// Panic expected with nil client - this verifies function structure
-						err = fmt.Errorf("panic: %v", r)
-					}
-				}()
-				err = flattenUserWorkspaceRoleMapping(d, c)
-			}()
-
-			// Verify error handling
-			if tt.expectError {
-				assert.Error(t, err, "Expected error when API route is not available or client is nil")
-				// Verify custom verify function if provided
-				if tt.verify != nil {
-					tt.verify(t, d)
-				}
-				return
-			}
-			assert.NoError(t, err)
-
-			// Verify the state was set (only if no error)
-			if tt.verify != nil {
-				tt.verify(t, d)
-			}
-
-			// Verify workspace_role field exists in state (only if no error)
-			workspaceRoles := d.Get("workspace_role")
-			assert.NotNil(t, workspaceRoles, "workspace_role should be set in state")
-		})
-	}
-}
-
-func TestFlattenUserTenantRoleMapping(t *testing.T) {
-	tests := []struct {
-		name        string
-		userUID     string
-		setupMock   func() *client.V1Client
-		expectError bool
-		verify      func(t *testing.T, d *schema.ResourceData)
-	}{
-		{
-			name:    "API error handling - route not found in mock server (Batch 2b: now succeeds)",
-			userUID: "user-123",
-			setupMock: func() *client.V1Client {
-				// Use the mock API client from TestMain
-				// Note: Mock server may not have /v1/users/{uid}/roles route
-				return getV1ClientWithResourceContext(unitTestMockAPIClient, "tenant")
-			},
-			expectError: false,
-			verify: func(t *testing.T, d *schema.ResourceData) {
-				// Verify that when API call fails, error is returned
-				// and user UID remains set
-				assert.Equal(t, "user-123", d.Id(), "User UID should remain set")
-			},
-		},
-		{
-			name:    "API error handling - empty tenant roles (Batch 2b: now succeeds)",
-			userUID: "user-456",
-			setupMock: func() *client.V1Client {
-				// Use mock API client - route may not exist
-				return getV1ClientWithResourceContext(unitTestMockAPIClient, "tenant")
-			},
-			expectError: false,
-			verify: func(t *testing.T, d *schema.ResourceData) {
-				// Verify error handling works correctly
-				assert.Equal(t, "user-456", d.Id(), "User UID should remain set")
-			},
-		},
-		{
-			name:    "API error handling with negative client",
-			userUID: "user-999",
-			setupMock: func() *client.V1Client {
-				// Use negative client for error testing
-				return getV1ClientWithResourceContext(unitTestMockAPINegativeClient, "tenant")
-			},
-			expectError: true,
-			verify: func(t *testing.T, d *schema.ResourceData) {
-				// Verify error is properly returned
-				assert.Equal(t, "user-999", d.Id(), "User UID should remain set")
-			},
-		},
-		{
-			name:    "Function structure verification with nil client",
-			userUID: "user-nil",
-			setupMock: func() *client.V1Client {
-				// Use nil client to verify function structure
-				// This will panic, but we catch it to verify the function processes correctly
-				var c *client.V1Client = nil
-				return c
-			},
-			expectError: true,
-			verify: func(t *testing.T, d *schema.ResourceData) {
-				// Verify function structure is correct
-				assert.Equal(t, "user-nil", d.Id(), "User UID should be set")
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Create mock ResourceData with correct schema
-			d := schema.TestResourceDataRaw(t, testUserTenantRoleSchema, map[string]interface{}{})
-
-			// Set the user UID
-			d.SetId(tt.userUID)
-
-			// Get mock client
-			c := tt.setupMock()
-
-			// Call the function with panic recovery for nil client
-			var err error
-			func() {
-				defer func() {
-					if r := recover(); r != nil {
-						// Panic expected with nil client - this verifies function structure
-						err = fmt.Errorf("panic: %v", r)
-					}
-				}()
-				err = flattenUserTenantRoleMapping(d, c)
-			}()
-
-			// Verify error handling
-			if tt.expectError {
-				assert.Error(t, err, "Expected error when API route is not available or client is nil")
-				// Verify custom verify function if provided
-				if tt.verify != nil {
-					tt.verify(t, d)
-				}
-				return
-			}
-			assert.NoError(t, err)
-
-			// Verify the state was set (only if no error)
-			if tt.verify != nil {
-				tt.verify(t, d)
-			}
-
-			// Verify tenant_role field exists in state (only if no error)
-			tenantRoles := d.Get("tenant_role")
-			assert.NotNil(t, tenantRoles, "tenant_role should be set in state")
-		})
-	}
-}
-
-func TestFlattenUserProjectRoleMapping(t *testing.T) {
-	tests := []struct {
-		name        string
-		userUID     string
-		setupMock   func() *client.V1Client
-		expectError bool
-		verify      func(t *testing.T, d *schema.ResourceData)
-	}{
-		{
-			name:    "API error handling - route not found in mock server (Batch 2b: now succeeds)",
-			userUID: "user-123",
-			setupMock: func() *client.V1Client {
-				// Use the mock API client from TestMain
-				// Note: Mock server may not have /v1/users/{uid}/projects route
-				return getV1ClientWithResourceContext(unitTestMockAPIClient, "tenant")
-			},
-			expectError: false,
-			verify: func(t *testing.T, d *schema.ResourceData) {
-				// Verify that when API call fails, error is returned
-				// and user UID remains set
-				assert.Equal(t, "user-123", d.Id(), "User UID should remain set")
-			},
-		},
-		{
-			name:    "API error handling - empty project roles (Batch 2b: now succeeds)",
-			userUID: "user-456",
-			setupMock: func() *client.V1Client {
-				// Use mock API client - route may not exist
-				return getV1ClientWithResourceContext(unitTestMockAPIClient, "tenant")
-			},
-			expectError: false,
-			verify: func(t *testing.T, d *schema.ResourceData) {
-				// Verify error handling works correctly
-				assert.Equal(t, "user-456", d.Id(), "User UID should remain set")
-			},
-		},
-		{
-			name:    "API error handling with negative client",
-			userUID: "user-999",
-			setupMock: func() *client.V1Client {
-				// Use negative client for error testing
-				return getV1ClientWithResourceContext(unitTestMockAPINegativeClient, "tenant")
-			},
-			expectError: true,
-			verify: func(t *testing.T, d *schema.ResourceData) {
-				// Verify error is properly returned
-				assert.Equal(t, "user-999", d.Id(), "User UID should remain set")
-			},
-		},
-		{
-			name:    "Function structure verification with nil client",
-			userUID: "user-nil",
-			setupMock: func() *client.V1Client {
-				// Use nil client to verify function structure
-				// This will panic, but we catch it to verify the function processes correctly
-				var c *client.V1Client = nil
-				return c
-			},
-			expectError: true,
-			verify: func(t *testing.T, d *schema.ResourceData) {
-				// Verify function structure is correct
-				assert.Equal(t, "user-nil", d.Id(), "User UID should be set")
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Create mock ResourceData with correct schema
-			d := schema.TestResourceDataRaw(t, testUserProjectRoleSchema, map[string]interface{}{})
-
-			// Set the user UID
-			d.SetId(tt.userUID)
-
-			// Get mock client
-			c := tt.setupMock()
-
-			// Call the function with panic recovery for nil client
-			var err error
-			func() {
-				defer func() {
-					if r := recover(); r != nil {
-						// Panic expected with nil client - this verifies function structure
-						err = fmt.Errorf("panic: %v", r)
-					}
-				}()
-				err = flattenUserProjectRoleMapping(d, c)
-			}()
-
-			// Verify error handling
-			if tt.expectError {
-				assert.Error(t, err, "Expected error when API route is not available or client is nil")
-				// Verify custom verify function if provided
-				if tt.verify != nil {
-					tt.verify(t, d)
-				}
-				return
-			}
-			assert.NoError(t, err)
-
-			// Verify the state was set (only if no error)
-			if tt.verify != nil {
-				tt.verify(t, d)
-			}
-
-			// Verify project_role field exists in state (only if no error)
-			projectRoles := d.Get("project_role")
-			assert.NotNil(t, projectRoles, "project_role should be set in state")
-		})
-	}
-}
-
-func TestResourceUserWorkspaceRoleMappingHashInternal(t *testing.T) {
-	tests := []struct {
-		name           string
-		workspace      map[string]interface{}
-		expectedSameAs *struct {
-			workspace map[string]interface{}
-		}
-		expectedDifferentFrom *struct {
-			workspace map[string]interface{}
-		}
-		description string
-	}{
-		{
-			name: "Workspace with multiple roles - order independence",
-			workspace: map[string]interface{}{
-				"id":       "workspace-1",
-				"role_ids": schema.NewSet(schema.HashString, []interface{}{"role-3", "role-1", "role-2"}),
-			},
-			expectedSameAs: &struct {
-				workspace map[string]interface{}
-			}{
-				workspace: map[string]interface{}{
-					"id":       "workspace-1",
-					"role_ids": schema.NewSet(schema.HashString, []interface{}{"role-1", "role-2", "role-3"}),
-				},
-			},
-			description: "Same roles in different order should produce same hash",
-		},
-		{
-			name: "Different role IDs",
-			workspace: map[string]interface{}{
-				"id":       "workspace-1",
-				"role_ids": schema.NewSet(schema.HashString, []interface{}{"role-1"}),
-			},
-			expectedDifferentFrom: &struct {
-				workspace map[string]interface{}
-			}{
-				workspace: map[string]interface{}{
-					"id":       "workspace-1",
-					"role_ids": schema.NewSet(schema.HashString, []interface{}{"role-2"}),
-				},
-			},
-			description: "Different role IDs should produce different hash",
-		},
-		{
-			name: "Workspace with many roles",
-			workspace: map[string]interface{}{
-				"id":       "workspace-1",
-				"role_ids": schema.NewSet(schema.HashString, []interface{}{"role-1", "role-2", "role-3", "role-4", "role-5"}),
-			},
-			expectedSameAs: &struct {
-				workspace map[string]interface{}
-			}{
-				workspace: map[string]interface{}{
-					"id":       "workspace-1",
-					"role_ids": schema.NewSet(schema.HashString, []interface{}{"role-5", "role-4", "role-3", "role-2", "role-1"}),
-				},
-			},
-			description: "Many roles in different order should produce same hash",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Calculate hash for the main workspace
-			hash1 := resourceUserWorkspaceRoleMappingHashInternal(tt.workspace)
-
-			// Verify hash is not zero (unless empty input)
-			if len(tt.workspace["role_ids"].(*schema.Set).List()) > 0 || tt.workspace["id"].(string) != "" {
-				assert.NotEqual(t, 0, hash1, "Hash should not be zero for non-empty workspace")
-			}
-
-			// Test same input produces same hash (deterministic)
-			if tt.expectedSameAs != nil {
-				hash2 := resourceUserWorkspaceRoleMappingHashInternal(tt.expectedSameAs.workspace)
-				assert.Equal(t, hash1, hash2, tt.description)
-			}
-
-			// Test different input produces different hash
-			if tt.expectedDifferentFrom != nil {
-				hash3 := resourceUserWorkspaceRoleMappingHashInternal(tt.expectedDifferentFrom.workspace)
-				assert.NotEqual(t, hash1, hash3, tt.description)
-			}
-
-			// Verify hash is deterministic - call multiple times
-			hash4 := resourceUserWorkspaceRoleMappingHashInternal(tt.workspace)
-			hash5 := resourceUserWorkspaceRoleMappingHashInternal(tt.workspace)
-			assert.Equal(t, hash1, hash4, "Hash should be deterministic (first call)")
-			assert.Equal(t, hash1, hash5, "Hash should be deterministic (second call)")
-			assert.Equal(t, hash4, hash5, "Hash should be deterministic (multiple calls)")
-		})
-	}
-}
-
-// TestResourceUserWorkspaceRoleMappingHashInternalEdgeCases tests edge cases and error conditions
-func TestResourceUserWorkspaceRoleMappingHashInternalEdgeCases(t *testing.T) {
-	t.Run("Workspace with single role ID", func(t *testing.T) {
-		workspace := map[string]interface{}{
-			"id":       "workspace-single",
-			"role_ids": schema.NewSet(schema.HashString, []interface{}{"role-single"}),
-		}
-		hash := resourceUserWorkspaceRoleMappingHashInternal(workspace)
-		assert.NotEqual(t, 0, hash, "Hash should not be zero")
-	})
-
-	t.Run("Workspace with duplicate role IDs in set", func(t *testing.T) {
-		// schema.Set automatically handles duplicates, but test that it works
-		workspace := map[string]interface{}{
-			"id":       "workspace-dup",
-			"role_ids": schema.NewSet(schema.HashString, []interface{}{"role-1", "role-1", "role-2"}),
-		}
-		hash1 := resourceUserWorkspaceRoleMappingHashInternal(workspace)
-
-		// Same workspace without duplicates should produce same hash
-		workspace2 := map[string]interface{}{
-			"id":       "workspace-dup",
-			"role_ids": schema.NewSet(schema.HashString, []interface{}{"role-1", "role-2"}),
-		}
-		hash2 := resourceUserWorkspaceRoleMappingHashInternal(workspace2)
-
-		assert.Equal(t, hash1, hash2, "Duplicate role IDs in set should be handled (schema.Set removes duplicates)")
-	})
-
-	t.Run("Workspace with special characters in ID", func(t *testing.T) {
-		workspace := map[string]interface{}{
-			"id":       "workspace-!@#$%^&*()",
-			"role_ids": schema.NewSet(schema.HashString, []interface{}{"role-1"}),
-		}
-		hash1 := resourceUserWorkspaceRoleMappingHashInternal(workspace)
-		hash2 := resourceUserWorkspaceRoleMappingHashInternal(workspace)
-		assert.Equal(t, hash1, hash2, "Special characters in ID should produce consistent hash")
-		assert.NotEqual(t, 0, hash1, "Hash should not be zero")
-	})
-
-	t.Run("Workspace with special characters in role IDs", func(t *testing.T) {
-		workspace := map[string]interface{}{
-			"id":       "workspace-1",
-			"role_ids": schema.NewSet(schema.HashString, []interface{}{"role-!@#", "role-$%^"}),
-		}
-		hash1 := resourceUserWorkspaceRoleMappingHashInternal(workspace)
-		hash2 := resourceUserWorkspaceRoleMappingHashInternal(workspace)
-		assert.Equal(t, hash1, hash2, "Special characters in role IDs should produce consistent hash")
-		assert.NotEqual(t, 0, hash1, "Hash should not be zero")
-	})
-
-	t.Run("Workspace with spaces in ID", func(t *testing.T) {
-		workspace := map[string]interface{}{
-			"id":       "workspace with spaces",
-			"role_ids": schema.NewSet(schema.HashString, []interface{}{"role-1"}),
-		}
-		hash1 := resourceUserWorkspaceRoleMappingHashInternal(workspace)
-		hash2 := resourceUserWorkspaceRoleMappingHashInternal(workspace)
-		assert.Equal(t, hash1, hash2, "Spaces in ID should produce consistent hash")
-		assert.NotEqual(t, 0, hash1, "Hash should not be zero")
-	})
-
-	t.Run("Different workspace IDs with same roles produce different hashes", func(t *testing.T) {
-		workspace1 := map[string]interface{}{
-			"id":       "workspace-1",
-			"role_ids": schema.NewSet(schema.HashString, []interface{}{"role-1", "role-2"}),
-		}
-		workspace2 := map[string]interface{}{
-			"id":       "workspace-2",
-			"role_ids": schema.NewSet(schema.HashString, []interface{}{"role-1", "role-2"}),
-		}
-		hash1 := resourceUserWorkspaceRoleMappingHashInternal(workspace1)
-		hash2 := resourceUserWorkspaceRoleMappingHashInternal(workspace2)
-		assert.NotEqual(t, hash1, hash2, "Different workspace IDs with same roles should produce different hashes")
-	})
-
-	t.Run("Same workspace ID with different roles produce different hashes", func(t *testing.T) {
-		workspace1 := map[string]interface{}{
-			"id":       "workspace-1",
-			"role_ids": schema.NewSet(schema.HashString, []interface{}{"role-1", "role-2"}),
-		}
-		workspace2 := map[string]interface{}{
-			"id":       "workspace-1",
-			"role_ids": schema.NewSet(schema.HashString, []interface{}{"role-3", "role-4"}),
-		}
-		hash1 := resourceUserWorkspaceRoleMappingHashInternal(workspace1)
-		hash2 := resourceUserWorkspaceRoleMappingHashInternal(workspace2)
-		assert.NotEqual(t, hash1, hash2, "Same workspace ID with different roles should produce different hashes")
-	})
-}
-
-func TestResourceUserWorkspaceRoleMappingHashEdgeCases(t *testing.T) {
-	t.Run("Empty project_id", func(t *testing.T) {
-		input := map[string]interface{}{
-			"project_id": "",
-			"workspace": schema.NewSet(resourceUserWorkspaceRoleMappingHashInternal, []interface{}{
-				map[string]interface{}{
-					"id":       "workspace-1",
-					"role_ids": schema.NewSet(schema.HashString, []interface{}{"role-1"}),
-				},
-			}),
-		}
-		hash := resourceUserWorkspaceRoleMappingHash(input)
-		// Empty project_id should still produce a valid hash
-		assert.NotEqual(t, 0, hash, "Hash should not be zero even with empty project_id")
-	})
-
-	t.Run("Empty workspace set", func(t *testing.T) {
-		input := map[string]interface{}{
-			"project_id": "project-1",
-			"workspace":  schema.NewSet(resourceUserWorkspaceRoleMappingHashInternal, []interface{}{}),
-		}
-		hash1 := resourceUserWorkspaceRoleMappingHash(input)
-		hash2 := resourceUserWorkspaceRoleMappingHash(input)
-		assert.Equal(t, hash1, hash2, "Empty workspace set should produce consistent hash")
-	})
-
-	t.Run("Workspace with empty role_ids", func(t *testing.T) {
-		input := map[string]interface{}{
-			"project_id": "project-1",
-			"workspace": schema.NewSet(resourceUserWorkspaceRoleMappingHashInternal, []interface{}{
-				map[string]interface{}{
-					"id":       "workspace-1",
-					"role_ids": schema.NewSet(schema.HashString, []interface{}{}),
-				},
-			}),
-		}
-		hash := resourceUserWorkspaceRoleMappingHash(input)
-		assert.NotEqual(t, 0, hash, "Hash should not be zero even with empty role_ids")
-	})
-
-	t.Run("Multiple workspaces with same content in different order", func(t *testing.T) {
-		ws1 := map[string]interface{}{
-			"id":       "workspace-1",
-			"role_ids": schema.NewSet(schema.HashString, []interface{}{"role-1"}),
-		}
-		ws2 := map[string]interface{}{
-			"id":       "workspace-2",
-			"role_ids": schema.NewSet(schema.HashString, []interface{}{"role-2"}),
-		}
-
-		input1 := map[string]interface{}{
-			"project_id": "project-1",
-			"workspace":  schema.NewSet(resourceUserWorkspaceRoleMappingHashInternal, []interface{}{ws1, ws2}),
-		}
-
-		input2 := map[string]interface{}{
-			"project_id": "project-1",
-			"workspace":  schema.NewSet(resourceUserWorkspaceRoleMappingHashInternal, []interface{}{ws2, ws1}),
-		}
-
-		hash1 := resourceUserWorkspaceRoleMappingHash(input1)
-		hash2 := resourceUserWorkspaceRoleMappingHash(input2)
-		assert.Equal(t, hash1, hash2, "Same workspaces in different order should produce same hash")
-	})
-
-	t.Run("Workspace with duplicate role IDs in set", func(t *testing.T) {
-		// schema.Set automatically handles duplicates, but test that it works
-		input1 := map[string]interface{}{
-			"project_id": "project-1",
-			"workspace": schema.NewSet(resourceUserWorkspaceRoleMappingHashInternal, []interface{}{
-				map[string]interface{}{
-					"id":       "workspace-1",
-					"role_ids": schema.NewSet(schema.HashString, []interface{}{"role-1", "role-1", "role-2"}),
-				},
-			}),
-		}
-
-		input2 := map[string]interface{}{
-			"project_id": "project-1",
-			"workspace": schema.NewSet(resourceUserWorkspaceRoleMappingHashInternal, []interface{}{
-				map[string]interface{}{
-					"id":       "workspace-1",
-					"role_ids": schema.NewSet(schema.HashString, []interface{}{"role-1", "role-2"}),
-				},
-			}),
-		}
-
-		hash1 := resourceUserWorkspaceRoleMappingHash(input1)
-		hash2 := resourceUserWorkspaceRoleMappingHash(input2)
-		assert.Equal(t, hash1, hash2, "Duplicate role IDs in set should be handled (schema.Set removes duplicates)")
-	})
-}
-
-func TestResourceUserResourceRoleMappingHash(t *testing.T) {
-	tests := []struct {
-		name                  string
-		input                 map[string]interface{}
-		expectedSameAs        *map[string]interface{}
-		expectedDifferentFrom *map[string]interface{}
-		description           string
-	}{
-		{
-			name: "Valid input with all fields",
-			input: map[string]interface{}{
-				"project_ids": schema.NewSet(schema.HashString, []interface{}{"project-1", "project-2"}),
-				"filter_ids":  schema.NewSet(schema.HashString, []interface{}{"filter-1", "filter-2"}),
-				"role_ids":    schema.NewSet(schema.HashString, []interface{}{"role-1", "role-2"}),
-			},
-			expectedSameAs: &map[string]interface{}{
-				"project_ids": schema.NewSet(schema.HashString, []interface{}{"project-1", "project-2"}),
-				"filter_ids":  schema.NewSet(schema.HashString, []interface{}{"filter-1", "filter-2"}),
-				"role_ids":    schema.NewSet(schema.HashString, []interface{}{"role-1", "role-2"}),
-			},
-			description: "Same input should produce same hash",
-		},
-		{
-			name: "Order independence - all fields",
-			input: map[string]interface{}{
-				"project_ids": schema.NewSet(schema.HashString, []interface{}{"project-1", "project-2"}),
-				"filter_ids":  schema.NewSet(schema.HashString, []interface{}{"filter-1", "filter-2"}),
-				"role_ids":    schema.NewSet(schema.HashString, []interface{}{"role-1", "role-2"}),
-			},
-			expectedSameAs: &map[string]interface{}{
-				"project_ids": schema.NewSet(schema.HashString, []interface{}{"project-2", "project-1"}),
-				"filter_ids":  schema.NewSet(schema.HashString, []interface{}{"filter-2", "filter-1"}),
-				"role_ids":    schema.NewSet(schema.HashString, []interface{}{"role-2", "role-1"}),
-			},
-			description: "Order of all IDs should not affect hash",
-		},
-		{
-			name: "Different project_ids produce different hash",
-			input: map[string]interface{}{
-				"project_ids": schema.NewSet(schema.HashString, []interface{}{"project-1"}),
-				"filter_ids":  schema.NewSet(schema.HashString, []interface{}{"filter-1"}),
-				"role_ids":    schema.NewSet(schema.HashString, []interface{}{"role-1"}),
-			},
-			expectedDifferentFrom: &map[string]interface{}{
-				"project_ids": schema.NewSet(schema.HashString, []interface{}{"project-2"}),
-				"filter_ids":  schema.NewSet(schema.HashString, []interface{}{"filter-1"}),
-				"role_ids":    schema.NewSet(schema.HashString, []interface{}{"role-1"}),
-			},
-			description: "Different project_ids should produce different hash",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Calculate hash for the main input
-			hash1 := resourceUserResourceRoleMappingHash(tt.input)
-
-			// Verify hash is not zero (unless all sets are empty)
-			projectCount := len(tt.input["project_ids"].(*schema.Set).List())
-			filterCount := len(tt.input["filter_ids"].(*schema.Set).List())
-			roleCount := len(tt.input["role_ids"].(*schema.Set).List())
-			if projectCount > 0 || filterCount > 0 || roleCount > 0 {
-				assert.NotEqual(t, 0, hash1, "Hash should not be zero for non-empty input")
-			}
-
-			// Test same input produces same hash (deterministic)
-			if tt.expectedSameAs != nil {
-				hash2 := resourceUserResourceRoleMappingHash(*tt.expectedSameAs)
-				assert.Equal(t, hash1, hash2, tt.description)
-			}
-
-			// Test different input produces different hash
-			if tt.expectedDifferentFrom != nil {
-				hash3 := resourceUserResourceRoleMappingHash(*tt.expectedDifferentFrom)
-				assert.NotEqual(t, hash1, hash3, tt.description)
-			}
-
-			// Verify hash is deterministic - call multiple times
-			hash4 := resourceUserResourceRoleMappingHash(tt.input)
-			hash5 := resourceUserResourceRoleMappingHash(tt.input)
-			assert.Equal(t, hash1, hash4, "Hash should be deterministic (first call)")
-			assert.Equal(t, hash1, hash5, "Hash should be deterministic (second call)")
-			assert.Equal(t, hash4, hash5, "Hash should be deterministic (multiple calls)")
-		})
-	}
-}
-
-func TestResourceUserProjectRoleMappingHash(t *testing.T) {
-	tests := []struct {
-		name                  string
-		input                 map[string]interface{}
-		expectedSameAs        *map[string]interface{}
-		expectedDifferentFrom *map[string]interface{}
-		description           string
-	}{
-		{
-			name: "Valid input with project_id and single role",
-			input: map[string]interface{}{
-				"project_id": "project-1",
-				"role_ids":   schema.NewSet(schema.HashString, []interface{}{"role-1"}),
-			},
-			expectedSameAs: &map[string]interface{}{
-				"project_id": "project-1",
-				"role_ids":   schema.NewSet(schema.HashString, []interface{}{"role-1"}),
-			},
-			description: "Same input should produce same hash",
-		},
-		{
-			name: "Order independence - role_ids",
-			input: map[string]interface{}{
-				"project_id": "project-1",
-				"role_ids":   schema.NewSet(schema.HashString, []interface{}{"role-3", "role-1", "role-2"}),
-			},
-			expectedSameAs: &map[string]interface{}{
-				"project_id": "project-1",
-				"role_ids":   schema.NewSet(schema.HashString, []interface{}{"role-1", "role-2", "role-3"}),
-			},
-			description: "Order of role_ids should not affect hash",
-		},
-		{
-			name: "Different role_ids produce different hash",
-			input: map[string]interface{}{
-				"project_id": "project-1",
-				"role_ids":   schema.NewSet(schema.HashString, []interface{}{"role-1", "role-2"}),
-			},
-			expectedDifferentFrom: &map[string]interface{}{
-				"project_id": "project-1",
-				"role_ids":   schema.NewSet(schema.HashString, []interface{}{"role-3", "role-4"}),
-			},
-			description: "Different role_ids should produce different hash",
-		},
-		{
-			name: "Many roles in different order",
-			input: map[string]interface{}{
-				"project_id": "project-1",
-				"role_ids":   schema.NewSet(schema.HashString, []interface{}{"role-1", "role-2", "role-3", "role-4", "role-5"}),
-			},
-			expectedSameAs: &map[string]interface{}{
-				"project_id": "project-1",
-				"role_ids":   schema.NewSet(schema.HashString, []interface{}{"role-5", "role-4", "role-3", "role-2", "role-1"}),
-			},
-			description: "Many roles in different order should produce same hash",
-		},
-		{
-			name: "Same project and roles - deterministic",
-			input: map[string]interface{}{
-				"project_id": "project-abc",
-				"role_ids":   schema.NewSet(schema.HashString, []interface{}{"role-xyz", "role-123"}),
-			},
-			expectedSameAs: &map[string]interface{}{
-				"project_id": "project-abc",
-				"role_ids":   schema.NewSet(schema.HashString, []interface{}{"role-xyz", "role-123"}),
-			},
-			description: "Same input should always produce same hash (deterministic)",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Calculate hash for the main input
-			hash1 := resourceUserProjectRoleMappingHash(tt.input)
-
-			// Verify hash is not zero (unless both project_id and role_ids are empty)
-			projectID := tt.input["project_id"].(string)
-			roleCount := len(tt.input["role_ids"].(*schema.Set).List())
-			if projectID != "" || roleCount > 0 {
-				assert.NotEqual(t, 0, hash1, "Hash should not be zero for non-empty input")
-			}
-
-			// Test same input produces same hash (deterministic)
-			if tt.expectedSameAs != nil {
-				hash2 := resourceUserProjectRoleMappingHash(*tt.expectedSameAs)
-				assert.Equal(t, hash1, hash2, tt.description)
-			}
-
-			// Test different input produces different hash
-			if tt.expectedDifferentFrom != nil {
-				hash3 := resourceUserProjectRoleMappingHash(*tt.expectedDifferentFrom)
-				assert.NotEqual(t, hash1, hash3, tt.description)
-			}
-
-			// Verify hash is deterministic - call multiple times
-			hash4 := resourceUserProjectRoleMappingHash(tt.input)
-			hash5 := resourceUserProjectRoleMappingHash(tt.input)
-			assert.Equal(t, hash1, hash4, "Hash should be deterministic (first call)")
-			assert.Equal(t, hash1, hash5, "Hash should be deterministic (second call)")
-			assert.Equal(t, hash4, hash5, "Hash should be deterministic (multiple calls)")
-		})
-	}
+func TestUserImportNotFound(t *testing.T) {
+	h := newUserHarness(t, unitTestMockAPINegativeClient)
+	resp := h.importState("missing")
+	require.True(t, resp.Diagnostics.HasError())
+	assert.Contains(t, resp.Diagnostics[0].Summary(), "missing")
 }
