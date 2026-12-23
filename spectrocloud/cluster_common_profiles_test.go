@@ -10,6 +10,7 @@ import (
 	"github.com/spectrocloud/terraform-provider-spectrocloud/types"
 )
 
+// TestToPack_PacksMerging checks that manifests resolve to their own pack's UIDs.
 func TestToPack_PacksMerging(t *testing.T) {
 	cluster := &models.V1SpectroCluster{
 		Spec: &models.V1SpectroClusterSpec{
@@ -17,15 +18,10 @@ func TestToPack_PacksMerging(t *testing.T) {
 				{
 					Packs: []*models.V1PackRef{
 						{
-							Name: types.Ptr("pack1"),
+							Name: types.Ptr("testPack"),
 							Manifests: []*models.V1ObjectReference{
-								{Name: "pack1", UID: "uid1"},
-							},
-						},
-						{
-							Name: types.Ptr("pack2"),
-							Manifests: []*models.V1ObjectReference{
-								{Name: "pack2", UID: "uid2"},
+								{Name: "namespace", UID: "uid-testpack-ns"},
+								{Name: "config", UID: "uid-testpack-config"},
 							},
 						},
 					},
@@ -33,15 +29,9 @@ func TestToPack_PacksMerging(t *testing.T) {
 				{
 					Packs: []*models.V1PackRef{
 						{
-							Name: types.Ptr("pack3"),
+							Name: types.Ptr("otherPack"),
 							Manifests: []*models.V1ObjectReference{
-								{Name: "pack3", UID: "uid3"},
-							},
-						},
-						{
-							Name: types.Ptr("pack4"),
-							Manifests: []*models.V1ObjectReference{
-								{Name: "pack4", UID: "uid4"},
+								{Name: "namespace", UID: "uid-otherpack-ns"},
 							},
 						},
 					},
@@ -57,12 +47,17 @@ func TestToPack_PacksMerging(t *testing.T) {
 		"type":   "oci",
 		"manifest": []interface{}{
 			map[string]interface{}{
-				"name":    "pack1",
+				"name":    "namespace",
 				"content": "content1",
 			},
 			map[string]interface{}{
-				"name":    "pack2",
+				"name":    "config",
 				"content": "content2",
+			},
+			// Not on the stored pack yet: no UID.
+			map[string]interface{}{
+				"name":    "brand-new",
+				"content": "content3",
 			},
 		},
 	}
@@ -74,20 +69,25 @@ func TestToPack_PacksMerging(t *testing.T) {
 		Type:   models.V1PackTypeOci.Pointer(),
 		Manifests: []*models.V1ManifestRefUpdateEntity{
 			{
-				Name:    types.Ptr("pack1"),
+				Name:    types.Ptr("namespace"),
 				Content: "content1",
-				UID:     "uid1",
+				UID:     "uid-testpack-ns",
 			},
 			{
-				Name:    types.Ptr("pack2"),
+				Name:    types.Ptr("config"),
 				Content: "content2",
-				UID:     "uid2",
+				UID:     "uid-testpack-config",
+			},
+			{
+				Name:    types.Ptr("brand-new"),
+				Content: "content3",
+				UID:     "",
 			},
 		},
 	}
 
 	result := toPack(cluster, pSrc)
-	assert.Equal(t, expectedPack, result, "The packs should be equal")
+	assert.Equal(t, expectedPack, result, "each manifest should keep its own pack's UID")
 }
 
 // TestExtractProfilesFromTemplate tests extracting cluster profiles from cluster_template

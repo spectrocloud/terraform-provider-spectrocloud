@@ -546,6 +546,14 @@ func setPackType(pack *models.V1PackValuesEntity, p map[string]interface{}) {
 	}
 }
 
+// packName returns the pack block's name, or "" if unset.
+func packName(p map[string]interface{}) string {
+	if v, ok := p["name"].(string); ok {
+		return v
+	}
+	return ""
+}
+
 func setPackManifests(pack *models.V1PackValuesEntity, p map[string]interface{}, cluster *models.V1SpectroCluster) {
 	if val, found := p["manifest"]; found && len(val.([]interface{})) > 0 {
 		manifestsData := val.([]interface{})
@@ -554,11 +562,12 @@ func setPackManifests(pack *models.V1PackValuesEntity, p map[string]interface{},
 			data := manifestsData[i].(map[string]interface{})
 			uid := ""
 			if cluster != nil {
+				// Packs are flattened across profiles, so match on the pack name too.
 				packs := make([]*models.V1PackRef, 0)
 				for _, profile := range cluster.Spec.ClusterProfileTemplates {
 					packs = append(packs, profile.Packs...)
 				}
-				uid = getManifestUID(data["name"].(string), packs)
+				uid = getManifestUID(packName(p), data["name"].(string), packs)
 			}
 			manifests[i] = &models.V1ManifestRefUpdateEntity{
 				Name:    types.Ptr(data["name"].(string)),

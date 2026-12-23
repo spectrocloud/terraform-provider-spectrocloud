@@ -1460,3 +1460,55 @@ func TestCanonicalBool(t *testing.T) {
 	assert.True(t, canonicalBool(true))
 	assert.False(t, canonicalBool(false))
 }
+
+// packRef builds a stored pack with the manifests Palette already holds for it.
+func packRef(name string, manifests map[string]string) *models.V1PackRef {
+	p := &models.V1PackRef{Name: types.Ptr(name)}
+	for mName, uid := range manifests {
+		p.Manifests = append(p.Manifests, &models.V1ObjectReference{
+			Name: mName, UID: uid,
+		})
+	}
+	return p
+}
+
+// Same-named manifests on two packs resolve to their own UIDs.
+func TestGetManifestUIDIsScopedToItsOwnPack(t *testing.T) {
+	packs := []*models.V1PackRef{
+		packRef("kube-prometheus-stack", map[string]string{"namespace": "uid-monitoring"}),
+		packRef("gitlab", map[string]string{"namespace": "uid-gitlab", "postgres-cluster": "uid-pg"}),
+	}
+
+	if got := getManifestUID("kube-prometheus-stack", "namespace", packs); got != "uid-monitoring" {
+		t.Errorf("kube-prometheus-stack/namespace = %q, want uid-monitoring", got)
+	}
+	if got := getManifestUID("gitlab", "namespace", packs); got != "uid-gitlab" {
+		t.Errorf("gitlab/namespace = %q, want uid-gitlab", got)
+	}
+	if got := getManifestUID("gitlab", "postgres-cluster", packs); got != "uid-pg" {
+		t.Errorf("gitlab/postgres-cluster = %q, want uid-pg", got)
+	}
+}
+
+// A manifest the pack does not have resolves to "" so the server mints a UID.
+func TestGetManifestUIDMissesRatherThanBorrows(t *testing.T) {
+	packs := []*models.V1PackRef{
+		packRef("gitlab", map[string]string{"namespace": "uid-gitlab"}),
+	}
+	if got := getManifestUID("kube-prometheus-stack", "namespace", packs); got != "" {
+		t.Errorf("a pack with no such manifest borrowed %q; it must return \"\"", got)
+	}
+	if got := getManifestUID("gitlab", "not-there", packs); got != "" {
+		t.Errorf("an unknown manifest name returned %q; it must return \"\"", got)
+	}
+}
+
+// A stored pack with no name cannot own a manifest, and must not match.
+func TestGetManifestUIDIgnoresUnnamedPacks(t *testing.T) {
+	packs := []*models.V1PackRef{
+		{Manifests: []*models.V1ObjectReference{{Name: "namespace", UID: "uid-orphan"}}},
+	}
+	if got := getManifestUID("gitlab", "namespace", packs); got != "" {
+		t.Errorf("matched an unnamed pack and returned %q", got)
+	}
+}
