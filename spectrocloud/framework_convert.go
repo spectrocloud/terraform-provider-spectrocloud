@@ -47,7 +47,7 @@ func goToAttrValue(t attr.Type, v interface{}, top bool) (attr.Value, diag.Diagn
 		v = set.List()
 		rv = reflect.ValueOf(v)
 	}
-	for rv.Kind() == reflect.Ptr || rv.Kind() == reflect.Interface {
+	for rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Interface {
 		if rv.IsNil() {
 			return null()
 		}

@@ -64,6 +64,7 @@ type packDataSourceModel struct {
 	RegistryUID    types.String `tfsdk:"registry_uid"`
 	Type           types.String `tfsdk:"type"`
 	Values         types.String `tfsdk:"values"`
+	Source         types.String `tfsdk:"source"`
 }
 
 func (d *packDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
@@ -120,6 +121,10 @@ func (d *packDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, r
 				Description: "The YAML values of the pack returned as string.",
 				Computed:    true,
 			},
+			"source": schema.StringAttribute{
+				Description: "The source of the pack version returned: `spectrocloud` (Verified), `community` or `partner` (maintained by a Spectro Cloud partner). Empty if Palette does not report a source for the pack.",
+				Computed:    true,
+			},
 		},
 		Blocks: map[string]schema.Block{
 			"advance_filters": schema.ListNestedBlock{
@@ -161,8 +166,8 @@ func (d *packDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, r
 						"pack_source": schema.SetAttribute{
 							Optional:    true,
 							ElementType: types.StringType,
-							Description: "Specify the source of the pack. Allowed values are `spectrocloud` and `community`. If not specified, all options will be set by default.",
-							Validators:  stringSetOf([]string{"spectrocloud", "community"}),
+							Description: "Specify the source of the pack. Allowed values are `spectrocloud` (Verified packs), `community` and `partner` (packs maintained by Spectro Cloud partners). If not specified, all options will be set by default. When set, pack versions that Palette does not report a source for are excluded.",
+							Validators:  stringSetOf([]string{"spectrocloud", "community", "partner"}),
 						},
 					},
 				},
@@ -356,8 +361,12 @@ func (d *packDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 			addAPIError(&resp.Diagnostics, err)
 			return
 		}
+		var candidateTags []*models.V1PackTags
+		if supported != nil {
+			candidateTags = filterPackTagsBySource(supported, advance.packSources)
+		}
 		if version := cfg.Version.ValueString(); version != "" {
-			for _, tag := range supported.Tags {
+			for _, tag := range candidateTags {
 				if tag.Version == version {
 					filters = []string{fmt.Sprintf("metadata.uid=%s", tag.PackUID)}
 					break
@@ -368,10 +377,14 @@ func (d *packDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 				return
 			}
 		} else if supported != nil {
-			if latest, _ := GetLatestPackTag(supported.Tags); latest != nil {
+			if len(candidateTags) == 0 {
+				resp.Diagnostics.AddError("no matching packs for advance_filters", "No packs matching criteria found")
+				return
+			}
+			if latest, _ := GetLatestPackTag(candidateTags); latest != nil {
 				filters = []string{fmt.Sprintf("metadata.uid=%s", latest.PackUID)}
 			} else {
-				filters = []string{fmt.Sprintf("metadata.uid=%s", supported.Tags[len(supported.Tags)-1].PackUID)}
+				filters = []string{fmt.Sprintf("metadata.uid=%s", candidateTags[len(candidateTags)-1].PackUID)}
 			}
 		}
 	}
@@ -401,6 +414,13 @@ func (d *packDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 	}
 
 	pack := packs[0]
+
+	if advance != nil && !packSourceAllowed(packSource(pack.Spec), advance.packSources) {
+		resp.Diagnostics.AddError("no matching packs for advance_filters",
+			fmt.Sprintf("Pack %s version %s has source %q, which is not in pack_source.", pack.Spec.Name, pack.Spec.Version, packSource(pack.Spec)))
+		return
+	}
+
 	clouds := make([]string, 0, len(pack.Spec.CloudTypes))
 	for _, cloudType := range pack.Spec.CloudTypes {
 		clouds = append(clouds, string(cloudType))
@@ -424,7 +444,62 @@ func (d *packDataSource) Read(ctx context.Context, req datasource.ReadRequest, r
 		RegistryUID:    types.StringValue(pack.Spec.RegistryUID),
 		Type:           cfg.Type,
 		Values:         types.StringValue(pack.Spec.Values),
+		Source:         types.StringValue(packSource(pack.Spec)),
 	})...)
+}
+
+// packSource returns the pack version's source (spectrocloud, community or partner), which Palette reports as the
+// "source" annotation on the pack.
+func packSource(spec *models.V1PackSummarySpec) string {
+	if spec == nil {
+		return ""
+	}
+	return spec.Annotations["source"]
+}
+
+// packSourceAllowed reports whether a pack version with the given source annotation
+// satisfies pack_source. An empty pack_source allows everything. When pack_source is set,
+// a version with no source annotation is not allowed, matching Palette's pack search.
+func packSourceAllowed(source string, packSources []string) bool {
+	if len(packSources) == 0 {
+		return true
+	}
+	if source == "" {
+		return false
+	}
+	for _, s := range packSources {
+		if strings.EqualFold(s, source) {
+			return true
+		}
+	}
+	return false
+}
+
+// filterPackTagsBySource drops the tags whose pack version has no source annotation,
+// or one that is not in pack_source. The source is read from the matching PackValues entry.
+func filterPackTagsBySource(entity *models.V1PackTagEntity, packSources []string) []*models.V1PackTags {
+	if entity == nil {
+		return nil
+	}
+	if len(packSources) == 0 {
+		return entity.Tags
+	}
+	sourceByUID := make(map[string]string, len(entity.PackValues))
+	for _, pv := range entity.PackValues {
+		if pv != nil && pv.PackUID != "" {
+			sourceByUID[pv.PackUID] = pv.Annotations["source"]
+		}
+	}
+	tags := make([]*models.V1PackTags, 0, len(entity.Tags))
+	for _, tag := range entity.Tags {
+		if tag == nil {
+			continue
+		}
+		if packSourceAllowed(sourceByUID[tag.PackUID], packSources) {
+			tags = append(tags, tag)
+		}
+	}
+	return tags
 }
 
 func setLatestPackVersionToFilters(packName string, registryUID string, c *client.V1Client) string {
@@ -502,4 +577,16 @@ func GetLatestPackTag(tags []*models.V1PackTags) (*models.V1PackTags, error) {
 	}
 
 	return latest, nil
+}
+
+// convertToStringSlice converts a list of values, as SDK v2 returns for a set or list,
+// to strings; an entry that is not a string becomes "".
+func convertToStringSlice(input []interface{}) []string {
+	result := make([]string, len(input))
+	for i, v := range input {
+		if str, ok := v.(string); ok {
+			result[i] = str
+		}
+	}
+	return result
 }

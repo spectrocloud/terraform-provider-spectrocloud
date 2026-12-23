@@ -35,6 +35,20 @@ resource "spectrocloud_platform_setting" "platform_settings" {
 }
 ```
 
+### Re-apply the agent upgrade pause to all clusters
+
+Clusters and projects can opt out of the tenant's `pause_agent_upgrades = "lock"`. To pause agent upgrades again on every cluster in the tenant, including the ones that opted out, set `pause_agent_upgrades_reapply_trigger` to the current time in RFC3339 format. Each time the value changes, Terraform sends `lock` again for the tenant, which overrides the cluster and project settings. Agent upgrades are not resumed at any point.
+
+```hcl
+resource "spectrocloud_platform_setting" "platform_settings" {
+  context                              = "tenant"
+  pause_agent_upgrades                 = "lock"
+  pause_agent_upgrades_reapply_trigger = "2026-12-01T10:30:00Z"
+}
+```
+
+~> The pause is re-applied as soon as the value changes; the timestamp does not schedule it. Applying the same value again does nothing. The trigger can only be changed while `pause_agent_upgrades` is `lock`, and only in the `tenant` context.
+
 
 ## Import
 

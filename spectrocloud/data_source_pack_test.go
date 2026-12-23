@@ -1,8 +1,14 @@
 package spectrocloud
 
 import (
+	"context"
 	"testing"
 
+	attr2 "github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
 	"github.com/stretchr/testify/assert"
@@ -204,4 +210,58 @@ func TestSetLatestPackVersionToFilters(t *testing.T) {
 	c := getV1ClientWithResourceContext(unitTestMockAPINegativeClient, "project")
 	assert.Equal(t, "", setLatestPackVersionToFilters("mypack", "", c))
 	assert.Equal(t, "", setLatestPackVersionToFilters("mypack", "reg-uid-1", c))
+}
+
+// PLT-2544: Partner packs. Palette filters by source "partner" and reports the pack tier as the "source" annotation.
+func TestPackDataSourcePackSourceAcceptsPartner(t *testing.T) {
+	for _, source := range []string{"spectrocloud", "community", "partner"} {
+		t.Run(source, func(t *testing.T) {
+			resp := readFrameworkDataSource(t, NewPackDataSource(), unitTestMockAPIClient, map[string]tftypes.Value{
+				"name": strVal("k8"),
+				"advance_filters": advanceFiltersBlock(map[string]tftypes.Value{
+					"pack_source": stringSetValue(source),
+				}),
+			})
+			// The mock has no search results, so the read ends in a pack error; it must
+			// not be a validation error for the source value.
+			if resp.Diagnostics.HasError() {
+				assert.NotContains(t, resp.Diagnostics.Errors()[0].Summary(), "Invalid Attribute Value")
+			}
+		})
+	}
+}
+
+func TestPackDataSourceRejectsUnknownPackSource(t *testing.T) {
+	var schemaResp datasource.SchemaResponse
+	NewPackDataSource().Schema(context.Background(), datasource.SchemaRequest{}, &schemaResp)
+	block := schemaResp.Schema.Blocks["advance_filters"].(schema.ListNestedBlock)
+	attr := block.NestedObject.Attributes["pack_source"].(schema.SetAttribute)
+
+	validate := func(value string) bool {
+		req := validator.SetRequest{ConfigValue: types.SetValueMust(types.StringType, []attr2.Value{types.StringValue(value)})}
+		var resp validator.SetResponse
+		for _, v := range attr.Validators {
+			v.ValidateSet(context.Background(), req, &resp)
+		}
+		return !resp.Diagnostics.HasError()
+	}
+	for _, ok := range []string{"spectrocloud", "community", "partner"} {
+		assert.True(t, validate(ok), ok)
+	}
+	assert.False(t, validate("verified"), "values outside the allowed list are still rejected")
+}
+
+func TestPackDataSourceReadSetsSource(t *testing.T) {
+	resp := readFrameworkDataSource(t, NewPackDataSource(), unitTestMockAPIClient, map[string]tftypes.Value{
+		"name": strVal("k8"), "version": strVal("1.0"), "registry_uid": strVal("test-reg-uid"),
+	})
+	requireNoDiags(t, resp)
+	assert.Equal(t, "partner", stateString(t, resp, "source"), "source comes from the pack's source annotation")
+}
+
+func TestPackSource(t *testing.T) {
+	assert.Equal(t, "partner", packSource(&models.V1PackSummarySpec{Annotations: map[string]string{"source": "partner", "contributor": "OpenObserve"}}))
+	assert.Equal(t, "community", packSource(&models.V1PackSummarySpec{Annotations: map[string]string{"source": "community"}}))
+	assert.Equal(t, "", packSource(&models.V1PackSummarySpec{}), "no annotations")
+	assert.Equal(t, "", packSource(nil))
 }

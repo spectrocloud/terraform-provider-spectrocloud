@@ -784,6 +784,7 @@ func TestFlattenClusterConfigsEdgeNative(t *testing.T) {
 			"ntp_servers":         []string{"ntp-server-1", "ntp-server-2"},
 			"overlay_cidr_range":  "10.0.0.0/16",
 			"is_two_node_cluster": false,
+			"update_lock":         "disabled",
 		},
 	}
 	assert.Equal(t, expectedValidResult, resultValid)
@@ -803,7 +804,7 @@ func TestFlattenClusterConfigsEdgeNative(t *testing.T) {
 	resultMissingHost := flattenClusterConfigsEdgeNative(missingHostConfig)
 
 	// Assertions for missing Control Plane Endpoint Host
-	assert.Equal(t, []interface{}{map[string]interface{}{"is_two_node_cluster": false}}, resultMissingHost)
+	assert.Equal(t, []interface{}{map[string]interface{}{"is_two_node_cluster": false, "update_lock": "disabled"}}, resultMissingHost)
 
 	// Test case 3: Import-style read — API has VIP, no prior Terraform config
 	importConfig := &models.V1EdgeNativeCloudConfig{
@@ -820,6 +821,7 @@ func TestFlattenClusterConfigsEdgeNative(t *testing.T) {
 		map[string]interface{}{
 			"vip":                 "10.10.166.155",
 			"is_two_node_cluster": false,
+			"update_lock":         "disabled",
 		},
 	}, resultImport)
 

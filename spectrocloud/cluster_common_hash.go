@@ -152,6 +152,38 @@ func resourceMachinePoolAzureHash(v interface{}) int {
 		}
 	}
 
+	// azs: ignore empty entries so the schema default [""] and an empty list hash the same.
+	if azsSet, ok := m["azs"].(*schema.Set); ok {
+		azs := make([]string, 0, azsSet.Len())
+		for _, az := range azsSet.List() {
+			if s := interfaceStringOrEmpty(az); s != "" {
+				azs = append(azs, s)
+			}
+		}
+		if len(azs) > 0 {
+			sort.Strings(azs)
+			fmt.Fprintf(buf, "azs:%s-", strings.Join(azs, ","))
+		}
+	}
+	// disk is Optional+Computed: when omitted, the provider sends DefaultDiskSize/DefaultDiskType and
+	// Palette returns them in state. Hash only a non-default disk so omitted and default hash the same.
+	if disks, ok := m["disk"].([]interface{}); ok && len(disks) > 0 && disks[0] != nil {
+		disk := disks[0].(map[string]interface{})
+		var size int
+		switch v := disk["size_gb"].(type) {
+		case int:
+			size = v
+		case int32:
+			size = int(v)
+		case int64:
+			size = int(v)
+		}
+		diskType, _ := disk["type"].(string)
+		if size != DefaultDiskSize || diskType != DefaultDiskType {
+			fmt.Fprintf(buf, "disk:%d:%s-", size, diskType)
+		}
+	}
+
 	return int(hash(buf.String()))
 }
 
@@ -340,6 +372,18 @@ func resourceMachinePoolAwsHash(v interface{}) int {
 	fmt.Fprintf(buf, "%s-", m["azs"].(*schema.Set).GoString())
 	buf.WriteString(HashStringMap(m["az_subnets"]))
 
+	if val, ok := m["disk_size_gb"].(int); ok {
+		fmt.Fprintf(buf, "disk_size_gb:%d-", val)
+	}
+	if sgs, ok := m["additional_security_groups"].(*schema.Set); ok && sgs.Len() > 0 {
+		sgList := make([]string, 0, sgs.Len())
+		for _, sg := range sgs.List() {
+			sgList = append(sgList, interfaceStringOrEmpty(sg))
+		}
+		sort.Strings(sgList)
+		fmt.Fprintf(buf, "additional_security_groups:%s-", strings.Join(sgList, ","))
+	}
+
 	return int(hash(buf.String()))
 }
 
@@ -426,6 +470,17 @@ func resourceMachinePoolEksHash(v interface{}) int {
 	}
 	if val, ok := nodePool["dedicate_node_pool_for_system_pods"].(bool); ok {
 		buf.WriteString(fmt.Sprintf("%t-", val))
+	}
+	// Hash override_scaling
+	if overrideScaling, ok := nodePool["override_scaling"].([]interface{}); ok && len(overrideScaling) > 0 {
+		if scalingConfig, ok := overrideScaling[0].(map[string]interface{}); ok {
+			if maxSurge, ok := scalingConfig["max_surge"].(string); ok && maxSurge != "" {
+				buf.WriteString(fmt.Sprintf("max_surge:%s-", maxSurge))
+			}
+			if maxUnavailable, ok := scalingConfig["max_unavailable"].(string); ok && maxUnavailable != "" {
+				buf.WriteString(fmt.Sprintf("max_unavailable:%s-", maxUnavailable))
+			}
+		}
 	}
 
 	return int(hash(buf.String()))
@@ -803,6 +858,22 @@ func resourceMachinePoolEdgeNativeHash(v interface{}) int {
 			if twoNodeRole, ok := hostMap["two_node_role"]; ok {
 				fmt.Fprintf(buf, "two_node_role:%s-", twoNodeRole.(string))
 			}
+
+			// Same normalization as resourceEdgeHostHash: unset and empty values hash identically.
+			if vlanID, ok := hostMap["vlan_id"].(int); ok && vlanID != 0 {
+				fmt.Fprintf(buf, "vlan_id:%d-", vlanID)
+			}
+			if secondaryIPs, ok := hostMap["secondary_ips"].(*schema.Set); ok && secondaryIPs.Len() > 0 {
+				ips := convertToStringSlice(secondaryIPs.List())
+				sort.Strings(ips)
+				fmt.Fprintf(buf, "secondary_ips:%s-", strings.Join(ips, ","))
+			}
+			if _, ok := hostMap["taints"]; ok {
+				buf.WriteString(HashStringMapList(hostMap["taints"]))
+			}
+			if _, ok := hostMap["additional_labels"]; ok {
+				buf.WriteString(HashStringMap(hostMap["additional_labels"]))
+			}
 		}
 	}
 
@@ -1057,6 +1128,26 @@ func resourceEdgeHostHash(v interface{}) int {
 
 	if twoNodeRole, ok := host["two_node_role"]; ok && twoNodeRole != nil && twoNodeRole.(string) != "" {
 		buf.WriteString(fmt.Sprintf("two_node_role:%s-", twoNodeRole.(string)))
+	}
+
+	if vlanID, ok := host["vlan_id"].(int); ok && vlanID != 0 {
+		buf.WriteString(fmt.Sprintf("vlan_id:%d-", vlanID))
+	}
+
+	if secondaryIPs, ok := host["secondary_ips"]; ok && secondaryIPs != nil {
+		var ips []string
+		switch v := secondaryIPs.(type) {
+		case *schema.Set:
+			ips = convertToStringSlice(v.List())
+		case []string:
+			ips = append(ips, v...)
+		case []interface{}:
+			ips = convertToStringSlice(v)
+		}
+		if len(ips) > 0 {
+			sort.Strings(ips)
+			buf.WriteString(fmt.Sprintf("secondary_ips:%s-", strings.Join(ips, ",")))
+		}
 	}
 
 	if _, ok := host["taints"]; ok {

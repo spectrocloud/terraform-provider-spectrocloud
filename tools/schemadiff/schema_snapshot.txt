@@ -132,6 +132,7 @@ data_source spectrocloud_pack :: filters | String optional
 data_source spectrocloud_pack :: id | String optional,computed
 data_source spectrocloud_pack :: name | String optional,computed
 data_source spectrocloud_pack :: registry_uid | String optional,computed
+data_source spectrocloud_pack :: source | String computed
 data_source spectrocloud_pack :: type | String optional,computed
 data_source spectrocloud_pack :: values | String computed
 data_source spectrocloud_pack :: version | String optional,computed
@@ -271,7 +272,7 @@ resource spectrocloud_alert :: type | String optional
 resource spectrocloud_appliance :: @version | 2
 resource spectrocloud_appliance :: arch_type | String optional
 resource spectrocloud_appliance :: id | String optional,computed
-resource spectrocloud_appliance :: pairing_key | String optional
+resource spectrocloud_appliance :: pairing_key | String optional,deprecated
 resource spectrocloud_appliance :: remote_shell | String optional
 resource spectrocloud_appliance :: tags | Map[String] optional
 resource spectrocloud_appliance :: temporary_shell_credentials | String optional
@@ -1282,6 +1283,7 @@ resource spectrocloud_cluster_edge_native :: machine_pool.edge_host.dns_servers 
 resource spectrocloud_cluster_edge_native :: machine_pool.edge_host.host_name | String optional
 resource spectrocloud_cluster_edge_native :: machine_pool.edge_host.host_uid | String required
 resource spectrocloud_cluster_edge_native :: machine_pool.edge_host.nic_name | String optional
+resource spectrocloud_cluster_edge_native :: machine_pool.edge_host.secondary_ips | Set[String] optional
 resource spectrocloud_cluster_edge_native :: machine_pool.edge_host.static_ip | String optional
 resource spectrocloud_cluster_edge_native :: machine_pool.edge_host.subnet_mask | String optional
 resource spectrocloud_cluster_edge_native :: machine_pool.edge_host.taints.effect | String required
@@ -1289,6 +1291,7 @@ resource spectrocloud_cluster_edge_native :: machine_pool.edge_host.taints.key |
 resource spectrocloud_cluster_edge_native :: machine_pool.edge_host.taints.value | String required
 resource spectrocloud_cluster_edge_native :: machine_pool.edge_host.taints{} | list min=0 max=0
 resource spectrocloud_cluster_edge_native :: machine_pool.edge_host.two_node_role | String optional
+resource spectrocloud_cluster_edge_native :: machine_pool.edge_host.vlan_id | Number optional
 resource spectrocloud_cluster_edge_native :: machine_pool.edge_host{} | set min=1 max=0
 resource spectrocloud_cluster_edge_native :: machine_pool.name | String required
 resource spectrocloud_cluster_edge_native :: machine_pool.node.action | String required
@@ -2306,7 +2309,8 @@ resource spectrocloud_platform_setting :: non_fips_addon_pack | Bool optional
 resource spectrocloud_platform_setting :: non_fips_cluster_import | Bool optional
 resource spectrocloud_platform_setting :: non_fips_features | Bool optional
 resource spectrocloud_platform_setting :: pause_agent_upgrades | String optional
-resource spectrocloud_platform_setting :: session_timeout | Number optional
+resource spectrocloud_platform_setting :: pause_agent_upgrades_reapply_trigger | String optional
+resource spectrocloud_platform_setting :: session_timeout | Number optional,computed
 resource spectrocloud_platform_setting :: timeouts.create | String optional
 resource spectrocloud_platform_setting :: timeouts.delete | String optional
 resource spectrocloud_platform_setting :: timeouts.update | String optional
@@ -2600,7 +2604,7 @@ resource spectrocloud_user :: resource_role.filter_ids | Set[String] required
 resource spectrocloud_user :: resource_role.project_ids | Set[String] required
 resource spectrocloud_user :: resource_role.role_ids | Set[String] required
 resource spectrocloud_user :: resource_role{} | set min=0 max=0
-resource spectrocloud_user :: team_ids | List[String] optional
+resource spectrocloud_user :: team_ids | List[String] optional,computed
 resource spectrocloud_user :: tenant_role | Set[String] optional
 resource spectrocloud_user :: timeouts.create | String optional
 resource spectrocloud_user :: timeouts.delete | String optional
