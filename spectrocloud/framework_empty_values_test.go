@@ -39,11 +39,14 @@ func TestExplicitEmptyRoundTrip(t *testing.T) {
 		"empty_list":   types.ListValueMust(types.StringType, nil),
 		"empty_map":    types.MapValueMust(types.StringType, nil),
 		"other":        types.BoolValue(false),
+		"zero":         types.Int64Value(0),
+		"number":       types.Int64Value(3),
+		"null_number":  types.Int64Null(),
 	})
 	require.False(t, diags.HasError())
 
 	got := loadExplicitEmpty(ctx, p)
-	assert.Equal(t, explicitEmpty{"empty_string": true, "empty_set": true, "empty_list": true, "empty_map": true}, got)
+	assert.Equal(t, explicitEmpty{"empty_string": true, "empty_set": true, "empty_list": true, "empty_map": true, "zero": true}, got)
 }
 
 func TestExplicitEmptyWithoutPrivateState(t *testing.T) {
@@ -86,4 +89,17 @@ func TestRefreshExplicitEmptySet(t *testing.T) {
 
 	got, _ = explicitEmpty{}.refreshStringSet(ctx, "s", types.SetNull(types.StringType), []string{"a", "b"})
 	assert.Len(t, got.Elements(), 2)
+}
+
+func TestRefreshExplicitEmptyInt64(t *testing.T) {
+	none := explicitEmpty{}
+	marked := explicitEmpty{"n": true}
+
+	assert.Equal(t, int64(6), none.refreshInt64("n", types.Int64Null(), 6).ValueInt64())
+	assert.True(t, none.refreshInt64("n", types.Int64Null(), 0).IsNull(), "unset stays null")
+	assert.True(t, none.refreshInt64("n", types.Int64Value(0), 0).IsNull(), "SDK v2 stored 0 for an unset attribute")
+	assert.True(t, none.refreshInt64("n", types.Int64Unknown(), 0).IsNull())
+	assert.Equal(t, types.Int64Value(0), marked.refreshInt64("n", types.Int64Value(0), 0), "an explicit 0 stays")
+	assert.True(t, marked.refreshInt64("n", types.Int64Null(), 0).IsNull(), "the marker does not turn null into 0")
+	assert.Equal(t, int64(4), marked.refreshInt64("n", types.Int64Value(0), 4).ValueInt64())
 }

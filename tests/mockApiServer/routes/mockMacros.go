@@ -120,7 +120,8 @@ func MacrosNegativeRoutes() []Route {
 			Method: "PUT",
 			Path:   "/v1/projects/{uid}/macros",
 			Response: ResponseData{
-				StatusCode: http.StatusMethodNotAllowed,
+				// 422 is how Palette rejects macro names that already exist.
+				StatusCode: http.StatusUnprocessableEntity,
 				Payload:    getError(strconv.Itoa(http.StatusNoContent), "Operation not allowed"),
 			},
 		},

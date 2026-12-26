@@ -137,34 +137,6 @@ func TestResourceFilterImport(t *testing.T) {
 	})
 }
 
-func TestResourceSSHKeyImport(t *testing.T) {
-	t.Run("empty id errors", func(t *testing.T) {
-		d := resourceSSHKey().TestResourceData()
-		d.SetId("")
-		_, err := resourceSSHKeyImport(context.Background(), d, unitTestMockAPIClient)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "required")
-	})
-
-	t.Run("invalid context errors", func(t *testing.T) {
-		d := resourceSSHKey().TestResourceData()
-		d.SetId("some-name:staging") // not project|tenant
-		_, err := resourceSSHKeyImport(context.Background(), d, unitTestMockAPIClient)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "invalid context")
-	})
-
-	t.Run("bare id succeeds", func(t *testing.T) {
-		// Single-part ID → defaults to project context. The mock's
-		// SSHKeyRoutes GET returns a valid key for any UID.
-		d := resourceSSHKey().TestResourceData()
-		d.SetId("some-ssh-uid")
-		got, err := resourceSSHKeyImport(context.Background(), d, unitTestMockAPIClient)
-		require.NoError(t, err)
-		require.Len(t, got, 1)
-	})
-}
-
 func TestResourcePCGDNSMapImport(t *testing.T) {
 	t.Run("empty id errors", func(t *testing.T) {
 		d := resourcePrivateCloudGatewayDNSMap().TestResourceData()

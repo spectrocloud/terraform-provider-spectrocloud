@@ -4,186 +4,322 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"time"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
+	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/spectrocloud/palette-sdk-go/api/apiutil/transport"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
 	"github.com/spectrocloud/palette-sdk-go/client"
+	"github.com/spectrocloud/palette-sdk-go/client/herr"
 )
 
-func resourceMacros() *schema.Resource {
-	return &schema.Resource{
-		CreateContext: resourceMacrosCreate,
-		ReadContext:   resourceMacrosRead,
-		UpdateContext: resourceMacrosUpdate,
-		DeleteContext: resourceMacrosDelete,
-		Importer: &schema.ResourceImporter{
-			StateContext: resourceMacrosImport,
-		},
-		Description: "A resource for creating and managing service output variables and macros.",
+var (
+	_ resource.Resource                = &macrosResource{}
+	_ resource.ResourceWithConfigure   = &macrosResource{}
+	_ resource.ResourceWithImportState = &macrosResource{}
+)
 
-		Timeouts: &schema.ResourceTimeout{
-			Create: schema.DefaultTimeout(10 * time.Minute),
-			Update: schema.DefaultTimeout(10 * time.Minute),
-			Delete: schema.DefaultTimeout(10 * time.Minute),
-		},
-		SchemaVersion: 1,
-		Schema: map[string]*schema.Schema{
-			"macros": {
-				Type:     schema.TypeMap,
-				Required: true,
-				Elem: &schema.Schema{
-					Type: schema.TypeString,
-				},
+const macrosOperationTimeout = 10 * time.Minute
+
+// NewMacrosResource returns the spectrocloud_macros resource.
+func NewMacrosResource() resource.Resource {
+	return &macrosResource{}
+}
+
+type macrosResource struct {
+	frameworkResource
+}
+
+type macrosModel struct {
+	ID       types.String   `tfsdk:"id"`
+	Macros   types.Map      `tfsdk:"macros"`
+	Context  types.String   `tfsdk:"context"`
+	Timeouts timeouts.Value `tfsdk:"timeouts"`
+}
+
+func (r *macrosResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_macros"
+}
+
+func (r *macrosResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		// The schema version is kept from SDK v2.
+		Version:     1,
+		Description: "A resource for creating and managing service output variables and macros.",
+		Attributes: map[string]schema.Attribute{
+			"id": resourceIDAttribute(),
+			"macros": schema.MapAttribute{
+				Required:    true,
+				ElementType: types.StringType,
 				Description: "The key-value mapping includes the macro name and its corresponding value, representing either a macro or a service variable output.",
 			},
-			"context": {
-				Type:         schema.TypeString,
-				Optional:     true,
-				Default:      "tenant",
-				ValidateFunc: validation.StringInSlice([]string{"project", "tenant"}, false),
+			"context": schema.StringAttribute{
+				Optional:   true,
+				Computed:   true,
+				Default:    stringdefault.StaticString("tenant"),
+				Validators: []validator.String{stringvalidator.OneOf("project", "tenant")},
 				Description: "The context of the cluster profile. Allowed values are `project` or `tenant`. " +
 					"Default value is `project`. " + PROJECT_NAME_NUANCE,
 			},
 		},
+		Blocks: map[string]schema.Block{
+			"timeouts": timeouts.Block(ctx, timeouts.Opts{Create: true, Update: true, Delete: true}),
+		},
 	}
 }
 
-func resourceMacrosCreate(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	macrosContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, "")
-	var diags diag.Diagnostics
-	contextUid := ""
-	var err error
-	if macrosContext == "project" {
-		contextUid = getProviderProjectUID(m)
-	}
-	macroUID, err := c.CreateMacros(contextUid, toMacros(d))
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	d.SetId(macroUID)
-	return diags
+func (r *macrosResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
+	r.configure(req, resp)
 }
 
-func resourceMacrosRead(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	macrosContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, "")
-	var diags diag.Diagnostics
-	var macros []*models.V1Macro
-	var err error
-	contextUid := ""
+// contextUID is the UID the macros are scoped to: the provider's project, or empty for the tenant.
+func (r *macrosResource) contextUID(macrosContext string) string {
 	if macrosContext == "project" {
-		contextUid = getProviderProjectUID(m)
+		return getProviderProjectUID(r.meta)
 	}
-	macros, err = c.GetTFMacrosV2(d.Get("macros").(map[string]interface{}), contextUid)
+	return ""
+}
+
+func macrosFromMap(ctx context.Context, m types.Map) (map[string]string, error) {
+	values := map[string]string{}
+	if m.IsNull() || m.IsUnknown() {
+		return values, nil
+	}
+	if diags := m.ElementsAs(ctx, &values, false); diags.HasError() {
+		return nil, fmt.Errorf("invalid macros: %v", diags)
+	}
+	return values, nil
+}
+
+func macrosAsAnyMap(values map[string]string) map[string]interface{} {
+	out := make(map[string]interface{}, len(values))
+	for k, v := range values {
+		out[k] = v
+	}
+	return out
+}
+
+func (r *macrosResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	var plan macrosModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+	_, diags := plan.Timeouts.Create(ctx, macrosOperationTimeout)
+	resp.Diagnostics.Append(diags...)
+
+	macros, err := macrosFromMap(ctx, plan.Macros)
 	if err != nil {
-		return handleReadError(d, err, diags)
-	} else if len(macros) == 0 {
+		resp.Diagnostics.AddError(err.Error(), "")
+		return
+	}
+	c := r.client("")
+	macroUID, err := c.CreateMacros(r.contextUID(plan.Context.ValueString()), toMacros(macros))
+	if err != nil {
+		addAPIError(&resp.Diagnostics, err)
+		return
+	}
+	plan.ID = types.StringValue(macroUID)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+func (r *macrosResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var state macrosModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+
+	c := r.client("")
+	contextUID := r.contextUID(state.Context.ValueString())
+	prior, err := macrosFromMap(ctx, state.Macros)
+	if err != nil {
+		resp.Diagnostics.AddError(err.Error(), "")
+		return
+	}
+	macros, err := c.GetTFMacrosV2(macrosAsAnyMap(prior), contextUID)
+	if err != nil {
+		r.readFailed(ctx, resp, err)
+		return
+	}
+	if len(macros) == 0 {
 		// Deleted - Terraform will recreate it
-		d.SetId("")
-		return diags
+		resp.State.RemoveResource(ctx)
+		return
 	}
-	macrosId, err := GetMacrosId(c, contextUid)
+	macrosID, err := GetMacrosId(c, contextUID)
 	if err != nil {
-		return handleReadError(d, err, diags)
+		r.readFailed(ctx, resp, err)
+		return
 	}
-	d.SetId(macrosId)
+	state.ID = types.StringValue(macrosID)
 
-	retMacros := map[string]interface{}{}
-
+	values := map[string]string{}
 	for _, v := range macros {
-		retMacros[v.Name] = v.Value
+		values[v.Name] = v.Value
 	}
-
-	if err := d.Set("macros", retMacros); err != nil {
-		return diag.FromErr(err)
+	var d diag.Diagnostics
+	state.Macros, d = stringMapValue(ctx, values)
+	resp.Diagnostics.Append(d...)
+	if resp.Diagnostics.HasError() {
+		return
 	}
-
-	return diags
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
-func resourceMacrosUpdate(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	macrosContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, "")
-	var diags diag.Diagnostics
-	var err error
-	contextUid := ""
-	if macrosContext == "project" {
-		contextUid = getProviderProjectUID(m)
+// readFailed removes the resource when Palette no longer has it, and reports any other error.
+func (r *macrosResource) readFailed(ctx context.Context, resp *resource.ReadResponse, err error) {
+	if herr.IsNotFound(err) {
+		resp.State.RemoveResource(ctx)
+		return
 	}
-	if d.HasChange("macros") {
-		oldMacros, _ := d.GetChange("macros")
-		existMacros, _ := c.GetExistMacros(oldMacros.(map[string]interface{}), contextUid)
-		err = c.UpdateMacros(contextUid, mergeExistingMacros(d, existMacros))
+	log.Printf("[DEBUG] Received error: %#v", err)
+	addAPIError(&resp.Diagnostics, err)
+}
+
+func (r *macrosResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan, state macrosModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+	_, diags := plan.Timeouts.Update(ctx, macrosOperationTimeout)
+	resp.Diagnostics.Append(diags...)
+
+	// A failed update returns without saving, so Terraform keeps the prior state.
+	if !plan.Macros.Equal(state.Macros) {
+		c := r.client("")
+		contextUID := r.contextUID(plan.Context.ValueString())
+		oldMacros, err := macrosFromMap(ctx, state.Macros)
 		if err != nil {
+			resp.Diagnostics.AddError(err.Error(), "")
+			return
+		}
+		newMacros, err := macrosFromMap(ctx, plan.Macros)
+		if err != nil {
+			resp.Diagnostics.AddError(err.Error(), "")
+			return
+		}
+		existMacros, _ := c.GetExistMacros(macrosAsAnyMap(oldMacros), contextUID)
+		if err := c.UpdateMacros(contextUID, mergeExistingMacros(newMacros, existMacros)); err != nil {
 			var e *transport.TransportError
-			if errors.As(err, &e) && e.HttpCode == 422 {
-				if err := d.Set("macros", oldMacros); err != nil {
-					return diag.FromErr(err)
-				}
+			if errors.As(err, &e) && e.HttpCode == 422 && e.Payload != nil {
 				e.Payload.Message = e.Payload.Message + "\n Kindly verify if any of the specified macro names already exist in the system."
-				return diag.FromErr(e)
+				addAPIError(&resp.Diagnostics, e)
+				return
 			}
-			_ = d.Set("macros", oldMacros)
-			return diag.FromErr(err)
+			addAPIError(&resp.Diagnostics, err)
+			return
 		}
 	}
-	return diags
+	plan.ID = state.ID
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
-func resourceMacrosDelete(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	macrosContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, "")
-	var diags diag.Diagnostics
-	var err error
-	contextUid := ""
-	if macrosContext == "project" {
-		contextUid = getProviderProjectUID(m)
+func (r *macrosResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var state macrosModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
 	}
-	err = c.DeleteMacros(contextUid, toMacros(d))
+	_, diags := state.Timeouts.Delete(ctx, macrosOperationTimeout)
+	resp.Diagnostics.Append(diags...)
+
+	macros, err := macrosFromMap(ctx, state.Macros)
 	if err != nil {
-		return diag.FromErr(err)
+		resp.Diagnostics.AddError(err.Error(), "")
+		return
 	}
-	return diags
+	if err := r.client("").DeleteMacros(r.contextUID(state.Context.ValueString()), toMacros(macros)); err != nil {
+		addAPIError(&resp.Diagnostics, err)
+	}
 }
 
-func toMacros(d *schema.ResourceData) *models.V1Macros {
-	var macro []*models.V1Macro
-	dMacros := d.Get("macros").(map[string]interface{})
-	for k, v := range dMacros {
-		macro = append(macro, &models.V1Macro{
-			Name:  k,
-			Value: v.(string),
-		})
+// ImportState reads the import ID `{UID_or_Name}:{project/tenant}`, the UID or name of the project or tenant
+// and the context of the macros.
+func (r *macrosResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if !r.providerConfigured(&resp.Diagnostics) {
+		return
 	}
-	retMacros := &models.V1Macros{
-		Macros: macro,
+	parts := strings.Split(req.ID, ":")
+	if len(parts) != 2 {
+		resp.Diagnostics.AddError("import ID must be in the format '{UID_or_Name}:{project/tenant}'", "")
+		return
 	}
-	return retMacros
+	inputID, macrosContext := parts[0], parts[1]
+	if err := ValidateContext(macrosContext); err != nil {
+		resp.Diagnostics.AddError(err.Error(), "")
+		return
+	}
+
+	c := r.client(macrosContext)
+	// Resolve name → UID if a name was provided instead of a UID
+	contextID, err := resolveUidorNameToContextID(r.meta, c, inputID, macrosContext)
+	if err != nil {
+		resp.Diagnostics.AddError(err.Error(), "")
+		return
+	}
+
+	var macros []*models.V1Macro
+	if macrosContext == "project" {
+		projectUID := getProviderProjectUID(r.meta)
+		if contextID != projectUID {
+			resp.Diagnostics.AddError(fmt.Sprintf("invalid import: given project UID {%s} and provider project UID {%s} are different — cross-project resource imports are not allowed; project UID must match the provider configuration", contextID, projectUID), "")
+			return
+		}
+		macros, err = c.GetMacros(projectUID)
+	} else {
+		actualTenantID, _ := c.GetTenantUID()
+		if contextID != actualTenantID {
+			resp.Diagnostics.AddError(fmt.Sprintf("invalid import: tenant UID {%s} does not match your authorized tenant UID {%s}", contextID, actualTenantID), "")
+			return
+		}
+		macros, err = c.GetMacros("")
+	}
+	if err != nil {
+		addAPIError(&resp.Diagnostics, err)
+		return
+	}
+
+	values := map[string]string{}
+	for _, v := range macros {
+		values[v.Name] = v.Value
+	}
+	macrosID, err := GetMacrosId(c, contextID)
+	if err != nil {
+		addAPIError(&resp.Diagnostics, err)
+		return
+	}
+	imported, d := stringMapValue(ctx, values)
+	resp.Diagnostics.Append(d...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("context"), macrosContext)...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("macros"), imported)...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), macrosID)...)
 }
 
-func mergeExistingMacros(d *schema.ResourceData, existMacros []*models.V1Macro) *models.V1Macros {
+func toMacros(values map[string]string) *models.V1Macros {
 	var macro []*models.V1Macro
-	dMacros := d.Get("macros").(map[string]interface{})
-	for k, v := range dMacros {
-		macro = append(macro, &models.V1Macro{
-			Name:  k,
-			Value: v.(string),
-		})
+	for k, v := range values {
+		macro = append(macro, &models.V1Macro{Name: k, Value: v})
 	}
+	return &models.V1Macros{Macros: macro}
+}
+
+func mergeExistingMacros(values map[string]string, existMacros []*models.V1Macro) *models.V1Macros {
+	retMacros := toMacros(values)
 	for _, em := range existMacros {
-		macro = append(macro, &models.V1Macro{
-			Name:  em.Name,
-			Value: em.Value,
-		})
-	}
-	retMacros := &models.V1Macros{
-		Macros: macro,
+		retMacros.Macros = append(retMacros.Macros, &models.V1Macro{Name: em.Name, Value: em.Value})
 	}
 	return retMacros
 }
@@ -200,76 +336,6 @@ func GetMacrosId(c *client.V1Client, uid string) (string, error) {
 		hashId = fmt.Sprintf("%s-%s-%s", "tenant", "macros", tenantID)
 	}
 	return hashId, nil
-}
-
-func resourceMacrosImport(ctx context.Context, d *schema.ResourceData, m interface{}) ([]*schema.ResourceData, error) {
-	var diags diag.Diagnostics
-
-	rawIDContext := d.Id()
-	parts := strings.Split(rawIDContext, ":")
-	if len(parts) != 2 {
-		return nil, fmt.Errorf("import ID must be in the format '{UID_or_Name}:{project/tenant}'")
-	}
-
-	inputID := parts[0]
-	macrosContext := parts[1]
-	err := ValidateContext(macrosContext)
-	if err != nil {
-		return nil, err
-	}
-	err = d.Set("context", macrosContext)
-	if err != nil {
-		return nil, err
-	}
-
-	c := getV1ClientWithResourceContext(m, macrosContext)
-
-	// Resolve name → UID if a name was provided instead of a UID
-	contextID, err := resolveUidorNameToContextID(m, c, inputID, macrosContext)
-	if err != nil {
-		return nil, err
-	}
-
-	var macros []*models.V1Macro
-
-	if macrosContext == "project" {
-		projectUID := getProviderProjectUID(m)
-		if contextID != projectUID {
-			return nil, fmt.Errorf("invalid import: given project UID {%s} and provider project UID {%s} are different — cross-project resource imports are not allowed; project UID must match the provider configuration", contextID, projectUID)
-		}
-		macros, err = c.GetMacros(projectUID)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		actualTenantId, _ := c.GetTenantUID()
-		if contextID != actualTenantId {
-			return nil, fmt.Errorf("invalid import: tenant UID {%s} does not match your authorized tenant UID {%s}", contextID, actualTenantId)
-		}
-		macros, err = c.GetMacros("")
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	existingMacros := map[string]interface{}{}
-	for _, v := range macros {
-		existingMacros[v.Name] = v.Value
-	}
-	err = d.Set("macros", existingMacros)
-	if err != nil {
-		return nil, err
-	}
-	macrosId, err := GetMacrosId(c, contextID)
-	if err != nil {
-		return nil, err
-	}
-	d.SetId(macrosId)
-
-	if diags.HasError() {
-		return nil, fmt.Errorf("could not read macros for import: %v", diags)
-	}
-	return []*schema.ResourceData{d}, nil
 }
 
 // resolveUidorNameToContextID resolves a name or UID to the actual context UID.

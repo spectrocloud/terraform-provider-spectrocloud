@@ -32,3 +32,8 @@ func stringsFromList(ctx context.Context, list types.List) ([]string, diag.Diagn
 	}
 	return out, diags
 }
+
+// stringMapValue converts a Go map to a map attribute of strings.
+func stringMapValue(ctx context.Context, values map[string]string) (types.Map, diag.Diagnostics) {
+	return types.MapValueFrom(ctx, types.StringType, values)
+}

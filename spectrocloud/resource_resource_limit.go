@@ -2,189 +2,103 @@ package spectrocloud
 
 import (
 	"context"
-	"fmt"
 	"time"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
+	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
+	"github.com/hashicorp/terraform-plugin-framework-validators/int64validator"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64default"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
 )
 
-func resourceResourceLimit() *schema.Resource {
-	return &schema.Resource{
-		CreateContext: resourceResourceLimitsCreate,
-		ReadContext:   resourceResourceLimitsRead,
-		UpdateContext: resourceResourceLimitsUpdate,
-		DeleteContext: resourceResourceLimitsDelete,
-		Importer: &schema.ResourceImporter{
-			StateContext: resourceResourceLimitsImport,
-		},
+var (
+	_ resource.Resource                = &resourceLimitResource{}
+	_ resource.ResourceWithConfigure   = &resourceLimitResource{}
+	_ resource.ResourceWithImportState = &resourceLimitResource{}
+)
 
-		Timeouts: &schema.ResourceTimeout{
-			Create: schema.DefaultTimeout(10 * time.Minute),
-			Update: schema.DefaultTimeout(10 * time.Minute),
-			Delete: schema.DefaultTimeout(10 * time.Minute),
-		},
-		Description:   "Resource for managing tenant-wide Palette object quota limits in Spectro Cloud.",
-		SchemaVersion: 2,
-		Schema: map[string]*schema.Schema{
-			"alert": {
-				Type:         schema.TypeInt,
-				Optional:     true,
-				Default:      100,
-				ValidateFunc: validation.IntBetween(1, 10000),
-				Description:  "The maximum number of alerts that can be created. Must be between 1 and 10,000.",
-			},
-			"api_keys": {
-				Type:         schema.TypeInt,
-				Optional:     true,
-				Default:      20,
-				ValidateFunc: validation.IntBetween(1, 10000),
-				Description:  "The maximum number of API keys that can be generated. Must be between 1 and 10,000.",
-			},
-			"application_deployment": {
-				Type:         schema.TypeInt,
-				Optional:     true,
-				Default:      100,
-				ValidateFunc: validation.IntBetween(1, 10000),
-				Description:  "The maximum number of application deployments allowed. Must be between 1 and 10,000.",
-			},
-			"application_profile": {
-				Type:         schema.TypeInt,
-				Optional:     true,
-				Default:      100,
-				ValidateFunc: validation.IntBetween(1, 10000),
-				Description:  "The maximum number of application profiles that can be configured. Must be between 1 and 10,000.",
-			},
-			"certificate": {
-				Type:         schema.TypeInt,
-				Optional:     true,
-				Default:      20,
-				ValidateFunc: validation.IntBetween(1, 10000),
-				Description:  "The maximum number of certificates that can be managed. Must be between 1 and 10,000.",
-			},
-			"cloud_account": {
-				Type:         schema.TypeInt,
-				Optional:     true,
-				Default:      200,
-				ValidateFunc: validation.IntBetween(1, 10000),
-				Description:  "The maximum number of cloud accounts that can be added. Must be between 1 and 10,000.",
-			},
-			"cluster_group": {
-				Type:         schema.TypeInt,
-				Optional:     true,
-				Default:      100,
-				ValidateFunc: validation.IntBetween(1, 10000),
-				Description:  "The maximum number of cluster groups that can be created. Must be between 1 and 10,000.",
-			},
-			"cluster_profile": {
-				Type:         schema.TypeInt,
-				Optional:     true,
-				Default:      200,
-				ValidateFunc: validation.IntBetween(1, 10000),
-				Description:  "The maximum number of cluster profiles that can be configured. Must be between 1 and 10,000.",
-			},
-			"appliance": {
-				Type:         schema.TypeInt,
-				Optional:     true,
-				Default:      200,
-				ValidateFunc: validation.IntBetween(1, 50000),
-				Description:  "The maximum number of appliances that can be managed. Must be between 1 and 50,000.",
-			},
-			"appliance_token": {
-				Type:         schema.TypeInt,
-				Optional:     true,
-				Default:      200,
-				ValidateFunc: validation.IntBetween(1, 10000),
-				Description:  "The maximum number of appliance tokens that can be issued. Must be between 1 and 10,000.",
-			},
-			"filter": {
-				Type:         schema.TypeInt,
-				Optional:     true,
-				Default:      100,
-				ValidateFunc: validation.IntBetween(1, 10000),
-				Description:  "The maximum number of filters that can be defined. Must be between 1 and 10,000.",
-			},
-			"location": {
-				Type:         schema.TypeInt,
-				Optional:     true,
-				Default:      100,
-				ValidateFunc: validation.IntBetween(1, 10000),
-				Description:  "The maximum number of locations that can be configured. Must be between 1 and 10,000.",
-			},
-			"macro": {
-				Type:         schema.TypeInt,
-				Optional:     true,
-				Default:      200,
-				ValidateFunc: validation.IntBetween(1, 10000),
-				Description:  "The maximum number of macros that can be created. Must be between 1 and 10,000.",
-			},
-			"private_gateway": {
-				Type:         schema.TypeInt,
-				Optional:     true,
-				Default:      50,
-				ValidateFunc: validation.IntBetween(1, 10000),
-				Description:  "The maximum number of private gateways that can be managed. Must be between 1 and 10,000.",
-			},
-			"project": {
-				Type:         schema.TypeInt,
-				Optional:     true,
-				Default:      50,
-				ValidateFunc: validation.IntBetween(1, 10000),
-				Description:  "The maximum number of projects that can be created. Must be between 1 and 10,000.",
-			},
-			"registry": {
-				Type:         schema.TypeInt,
-				Optional:     true,
-				Default:      50,
-				ValidateFunc: validation.IntBetween(1, 10000),
-				Description:  "The maximum number of registries that can be configured. Must be between 1 and 10,000.",
-			},
-			"role": {
-				Type:         schema.TypeInt,
-				Optional:     true,
-				Default:      100,
-				ValidateFunc: validation.IntBetween(1, 10000),
-				Description:  "The maximum number of roles that can be assigned. Must be between 1 and 10,000.",
-			},
-			"cluster": {
-				Type:         schema.TypeInt,
-				Optional:     true,
-				Default:      10000,
-				ValidateFunc: validation.IntBetween(1, 50000),
-				Description:  "The maximum number of clusters that can be created. Must be between 1 and 50,000.",
-			},
-			"ssh_key": {
-				Type:         schema.TypeInt,
-				Optional:     true,
-				Default:      300,
-				ValidateFunc: validation.IntBetween(1, 10000),
-				Description:  "The maximum number of SSH keys that can be managed. Must be between 1 and 10,000.",
-			},
-			"team": {
-				Type:         schema.TypeInt,
-				Optional:     true,
-				Default:      100,
-				ValidateFunc: validation.IntBetween(1, 10000),
-				Description:  "The maximum number of teams that can be created. Must be between 1 and 10,000.",
-			},
-			"user": {
-				Type:         schema.TypeInt,
-				Optional:     true,
-				Default:      300,
-				ValidateFunc: validation.IntBetween(1, 10000),
-				Description:  "The maximum number of users that can be added. Must be between 1 and 10,000.",
-			},
-			"workspace": {
-				Type:         schema.TypeInt,
-				Optional:     true,
-				Default:      50,
-				ValidateFunc: validation.IntBetween(1, 10000),
-				Description:  "The maximum number of workspaces that can be created. Must be between 1 and 10,000.",
-			},
+const (
+	resourceLimitID               = "default-resource-limit-id"
+	resourceLimitOperationTimeout = 10 * time.Minute
+)
+
+// NewResourceLimitResource returns the spectrocloud_resource_limit resource.
+func NewResourceLimitResource() resource.Resource {
+	return &resourceLimitResource{}
+}
+
+type resourceLimitResource struct {
+	frameworkResource
+}
+
+// resourceLimitAttribute describes one limit attribute of the resource: an optional number
+// between 1 and max, which is the default when it is not configured. The API kind of each
+// attribute is in KindToFieldMapping.
+type resourceLimitAttribute struct {
+	name        string
+	defaultVal  int64
+	max         int64
+	description string
+}
+
+var resourceLimitAttributes = []resourceLimitAttribute{
+	{"alert", 100, 10000, "The maximum number of alerts that can be created. Must be between 1 and 10,000."},
+	{"api_keys", 20, 10000, "The maximum number of API keys that can be generated. Must be between 1 and 10,000."},
+	{"application_deployment", 100, 10000, "The maximum number of application deployments allowed. Must be between 1 and 10,000."},
+	{"application_profile", 100, 10000, "The maximum number of application profiles that can be configured. Must be between 1 and 10,000."},
+	{"certificate", 20, 10000, "The maximum number of certificates that can be managed. Must be between 1 and 10,000."},
+	{"cloud_account", 200, 10000, "The maximum number of cloud accounts that can be added. Must be between 1 and 10,000."},
+	{"cluster_group", 100, 10000, "The maximum number of cluster groups that can be created. Must be between 1 and 10,000."},
+	{"cluster_profile", 200, 10000, "The maximum number of cluster profiles that can be configured. Must be between 1 and 10,000."},
+	{"appliance", 200, 50000, "The maximum number of appliances that can be managed. Must be between 1 and 50,000."},
+	{"appliance_token", 200, 10000, "The maximum number of appliance tokens that can be issued. Must be between 1 and 10,000."},
+	{"filter", 100, 10000, "The maximum number of filters that can be defined. Must be between 1 and 10,000."},
+	{"location", 100, 10000, "The maximum number of locations that can be configured. Must be between 1 and 10,000."},
+	{"macro", 200, 10000, "The maximum number of macros that can be created. Must be between 1 and 10,000."},
+	{"private_gateway", 50, 10000, "The maximum number of private gateways that can be managed. Must be between 1 and 10,000."},
+	{"project", 50, 10000, "The maximum number of projects that can be created. Must be between 1 and 10,000."},
+	{"registry", 50, 10000, "The maximum number of registries that can be configured. Must be between 1 and 10,000."},
+	{"role", 100, 10000, "The maximum number of roles that can be assigned. Must be between 1 and 10,000."},
+	{"cluster", 10000, 50000, "The maximum number of clusters that can be created. Must be between 1 and 50,000."},
+	{"ssh_key", 300, 10000, "The maximum number of SSH keys that can be managed. Must be between 1 and 10,000."},
+	{"team", 100, 10000, "The maximum number of teams that can be created. Must be between 1 and 10,000."},
+	{"user", 300, 10000, "The maximum number of users that can be added. Must be between 1 and 10,000."},
+	{"workspace", 50, 10000, "The maximum number of workspaces that can be created. Must be between 1 and 10,000."},
+}
+
+func (r *resourceLimitResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_resource_limit"
+}
+
+func (r *resourceLimitResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
+	attributes := map[string]schema.Attribute{"id": resourceIDAttribute()}
+	for _, a := range resourceLimitAttributes {
+		attributes[a.name] = schema.Int64Attribute{
+			Optional:    true,
+			Computed:    true,
+			Default:     int64default.StaticInt64(a.defaultVal),
+			Validators:  []validator.Int64{int64validator.Between(1, a.max)},
+			Description: a.description,
+		}
+	}
+	resp.Schema = schema.Schema{
+		// The schema version is kept from SDK v2.
+		Version:     2,
+		Description: "Resource for managing tenant-wide Palette object quota limits in Spectro Cloud.",
+		Attributes:  attributes,
+		Blocks: map[string]schema.Block{
+			"timeouts": timeouts.Block(ctx, timeouts.Opts{Create: true, Update: true, Delete: true}),
 		},
 	}
+}
+
+func (r *resourceLimitResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
+	r.configure(req, resp)
 }
 
 var KindToFieldMapping = []struct {
@@ -216,150 +130,159 @@ var KindToFieldMapping = []struct {
 	{models.V1ResourceLimitTypeWorkspace, "workspace", 50},
 }
 
-func toResourceLimits(d *schema.ResourceData) (*models.V1TenantResourceLimitsEntity, error) {
+// attributeGetter is implemented by the plan and the state.
+type attributeGetter interface {
+	GetAttribute(ctx context.Context, p path.Path, target interface{}) diag.Diagnostics
+}
+
+// resourceLimitsFromModel returns the limit of every attribute, by attribute name.
+func resourceLimitsFromModel(ctx context.Context, from attributeGetter) (map[string]int64, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	limits := make(map[string]int64, len(KindToFieldMapping))
+	for _, mapping := range KindToFieldMapping {
+		var v types.Int64
+		diags.Append(from.GetAttribute(ctx, path.Root(mapping.Field), &v)...)
+		limits[mapping.Field] = v.ValueInt64()
+	}
+	return limits, diags
+}
+
+func toResourceLimits(limits map[string]int64) *models.V1TenantResourceLimitsEntity {
 	resourceLimit := make([]*models.V1TenantResourceLimitEntity, len(KindToFieldMapping))
 	for i, mapping := range KindToFieldMapping {
-		resourceLimit[i] = &models.V1TenantResourceLimitEntity{
-			Kind:  mapping.Kind,
-			Limit: int64(d.Get(mapping.Field).(int)),
-		}
+		resourceLimit[i] = &models.V1TenantResourceLimitEntity{Kind: mapping.Kind, Limit: limits[mapping.Field]}
 	}
-
-	return &models.V1TenantResourceLimitsEntity{Resources: resourceLimit}, nil
+	return &models.V1TenantResourceLimitsEntity{Resources: resourceLimit}
 }
 
-func toResourceDefaultLimits(d *schema.ResourceData) (*models.V1TenantResourceLimitsEntity, error) {
+// toResourceDefaultLimits are the limits a destroy resets the tenant to.
+func toResourceDefaultLimits() *models.V1TenantResourceLimitsEntity {
 	resourceLimit := make([]*models.V1TenantResourceLimitEntity, len(KindToFieldMapping))
 	for i, limit := range KindToFieldMapping {
-		resourceLimit[i] = &models.V1TenantResourceLimitEntity{
-			Kind:  limit.Kind,
-			Limit: limit.Default,
-		}
+		resourceLimit[i] = &models.V1TenantResourceLimitEntity{Kind: limit.Kind, Limit: limit.Default}
 	}
-
-	return &models.V1TenantResourceLimitsEntity{Resources: resourceLimit}, nil
+	return &models.V1TenantResourceLimitsEntity{Resources: resourceLimit}
 }
 
-func flattenResourceLimits(resourceLimits *models.V1TenantResourceLimits, d *schema.ResourceData) error {
+// resourceLimitsFromAPI returns the limits Palette reports by attribute name. A kind that Palette
+// does not report is not in the result, and its attribute keeps its value.
+func resourceLimitsFromAPI(resourceLimits *models.V1TenantResourceLimits) map[string]int64 {
 	kindToField := make(map[models.V1ResourceLimitType]string, len(KindToFieldMapping))
 	for _, mapping := range KindToFieldMapping {
 		kindToField[mapping.Kind] = mapping.Field
 	}
-
-	for _, resource := range resourceLimits.Resources {
-		if field, exists := kindToField[resource.Kind]; exists {
-			if err := d.Set(field, resource.Limit); err != nil {
-				return err
-			}
+	limits := map[string]int64{}
+	for _, limit := range resourceLimits.Resources {
+		if field, exists := kindToField[limit.Kind]; exists {
+			limits[field] = limit.Limit
 		}
 	}
-
-	return nil
+	return limits
 }
 
-func resourceResourceLimitsCreate(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	c := getV1ClientWithResourceContext(m, tenantString)
-	var diags diag.Diagnostics
-	resourceLimits, err := toResourceLimits(d)
-	if err != nil {
-		return diag.FromErr(err)
-	}
+// apply writes the limits to Palette. The limits cannot be created: it is always an update.
+func (r *resourceLimitResource) apply(limits *models.V1TenantResourceLimitsEntity) error {
+	c := r.client(tenantString)
 	tenantUID, err := c.GetTenantUID()
 	if err != nil {
-		return diag.FromErr(err)
+		return err
 	}
-	err = c.UpdateResourceLimits(tenantUID, resourceLimits)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	d.SetId("default-resource-limit-id")
-	return diags
+	return c.UpdateResourceLimits(tenantUID, limits)
 }
 
-func resourceResourceLimitsRead(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	c := getV1ClientWithResourceContext(m, tenantString)
-	var diags diag.Diagnostics
+func (r *resourceLimitResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	if !r.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+	var operationTimeouts timeouts.Value
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("timeouts"), &operationTimeouts)...)
+	limits, diags := resourceLimitsFromModel(ctx, req.Plan)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	_, diags = operationTimeouts.Create(ctx, resourceLimitOperationTimeout)
+	resp.Diagnostics.Append(diags...)
+
+	if err := r.apply(toResourceLimits(limits)); err != nil {
+		addAPIError(&resp.Diagnostics, err)
+		return
+	}
+	// Every attribute is known in the plan, so it is the state.
+	resp.State.Raw = req.Plan.Raw
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), resourceLimitID)...)
+}
+
+func (r *resourceLimitResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	if !r.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+	var id types.String
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("id"), &id)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	c := r.client(tenantString)
 	tenantUID, err := c.GetTenantUID()
 	if err != nil {
-		return handleReadError(d, err, diags)
+		resourceReadFailed(ctx, resp, err)
+		return
 	}
-	resp, err := c.GetResourceLimits(tenantUID)
+	apiLimits, err := c.GetResourceLimits(tenantUID)
 	if err != nil {
-		return handleReadError(d, err, diags)
+		resourceReadFailed(ctx, resp, err)
+		return
 	}
 	// handling case for cross-plane for singleton resource
-	if d.Id() != "default-resource-limit-id" {
-		d.SetId("")
-		return diags
+	if id.ValueString() != resourceLimitID {
+		resp.State.RemoveResource(ctx)
+		return
 	}
-	err = flattenResourceLimits(resp, d)
-	if err != nil {
-		return nil
+	for field, limit := range resourceLimitsFromAPI(apiLimits) {
+		resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root(field), limit)...)
 	}
-	return diags
 }
 
-func resourceResourceLimitsUpdate(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	c := getV1ClientWithResourceContext(m, tenantString)
-	var diags diag.Diagnostics
-	resourceLimits, err := toResourceLimits(d)
-	if err != nil {
-		return diag.FromErr(err)
+func (r *resourceLimitResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	if !r.providerConfigured(&resp.Diagnostics) {
+		return
 	}
-	tenantUID, err := c.GetTenantUID()
-	if err != nil {
-		return diag.FromErr(err)
+	var operationTimeouts timeouts.Value
+	resp.Diagnostics.Append(req.Plan.GetAttribute(ctx, path.Root("timeouts"), &operationTimeouts)...)
+	limits, diags := resourceLimitsFromModel(ctx, req.Plan)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
 	}
-	err = c.UpdateResourceLimits(tenantUID, resourceLimits)
-	if err != nil {
-		return diag.FromErr(err)
+	_, diags = operationTimeouts.Update(ctx, resourceLimitOperationTimeout)
+	resp.Diagnostics.Append(diags...)
+
+	// A failed update returns without saving, so Terraform keeps the prior state.
+	if err := r.apply(toResourceLimits(limits)); err != nil {
+		addAPIError(&resp.Diagnostics, err)
+		return
 	}
-	return diags
+	resp.State.Raw = req.Plan.Raw
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), resourceLimitID)...)
 }
 
-func resourceResourceLimitsDelete(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	c := getV1ClientWithResourceContext(m, tenantString)
-	var diags diag.Diagnostics
-	// We can't delete the base resource limit, instead
-	resourceLimits, err := toResourceDefaultLimits(d)
-	if err != nil {
-		return diag.FromErr(err)
+// Delete resets the limits to the defaults, since the base resource limits cannot be deleted.
+func (r *resourceLimitResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	if !r.providerConfigured(&resp.Diagnostics) {
+		return
 	}
-	tenantUID, err := c.GetTenantUID()
-	if err != nil {
-		return diag.FromErr(err)
+	var operationTimeouts timeouts.Value
+	resp.Diagnostics.Append(req.State.GetAttribute(ctx, path.Root("timeouts"), &operationTimeouts)...)
+	_, diags := operationTimeouts.Delete(ctx, resourceLimitOperationTimeout)
+	resp.Diagnostics.Append(diags...)
+
+	if err := r.apply(toResourceDefaultLimits()); err != nil {
+		addAPIError(&resp.Diagnostics, err)
 	}
-	err = c.UpdateResourceLimits(tenantUID, resourceLimits)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	d.SetId("")
-	return diags
 }
 
-func resourceResourceLimitsImport(ctx context.Context, d *schema.ResourceData, m interface{}) ([]*schema.ResourceData, error) {
-	c := getV1ClientWithResourceContext(m, "tenant")
-
-	// Resolve org name → tenant UID if a name was provided instead of a UID
-	resolvedTenantUID, err := resolveUidorNameToContextID(m, c, d.Id())
-	if err != nil {
-		return nil, err
-	}
-
-	actualTenantId, err := c.GetTenantUID()
-	if err != nil {
-		return nil, err
-	}
-	if resolvedTenantUID != actualTenantId {
-		return nil, fmt.Errorf("invalid import: tenant %q does not match your authorized tenant UID %q", d.Id(), actualTenantId)
-	}
-
-	// Set the canonical ID so resourceResourceLimitsRead passes its singleton check
-	d.SetId("default-resource-limit-id")
-
-	diags := resourceResourceLimitsRead(ctx, d, m)
-	if diags.HasError() {
-		return nil, fmt.Errorf("could not read resource limits for import: %v", diags)
-	}
-	return []*schema.ResourceData{d}, nil
+// ImportState imports the resource limits of the tenant by tenant UID or organization name.
+func (r *resourceLimitResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	r.importTenantSingleton(ctx, req, resp, resourceLimitID)
 }

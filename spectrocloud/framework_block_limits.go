@@ -39,6 +39,13 @@ type blockLimit struct {
 // provider, whose SDK v2 schema had MinItems or MaxItems.
 var frameworkBlockLimits = []blockLimit{
 	{kind: dataSourceLimit, typeName: "spectrocloud_pack", path: "advance_filters", min: 0, max: 1},
+	{kind: resourceLimit, typeName: "spectrocloud_audit_trail", path: "cloudwatch", min: 0, max: 1},
+	{kind: resourceLimit, typeName: "spectrocloud_audit_trail", path: "splunk", min: 0, max: 1},
+	{kind: resourceLimit, typeName: "spectrocloud_audit_trail", path: "splunk.tls_config", min: 0, max: 1},
+	{kind: resourceLimit, typeName: "spectrocloud_sso", path: "oidc", min: 0, max: 1},
+	{kind: resourceLimit, typeName: "spectrocloud_sso", path: "oidc.user_info_endpoint", min: 0, max: 1},
+	{kind: resourceLimit, typeName: "spectrocloud_sso", path: "saml", min: 0, max: 1},
+	{kind: resourceLimit, typeName: "spectrocloud_platform_setting", path: "login_banner", min: 0, max: 1},
 	{kind: resourceLimit, typeName: "spectrocloud_registry_helm", path: "credentials", min: 1, max: 1},
 	{kind: resourceLimit, typeName: "spectrocloud_registry_helm", path: "credentials.tls_config", min: 0, max: 1},
 	{kind: resourceLimit, typeName: "spectrocloud_registry_oci", path: "credentials", min: 1, max: 1},

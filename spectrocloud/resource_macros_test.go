@@ -4,316 +4,217 @@ import (
 	"context"
 	"testing"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
 	"github.com/spectrocloud/palette-sdk-go/client"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-func TestToMacros(t *testing.T) {
-	// Test case 1: When macros are provided in the ResourceData
-	mockDataWithMacros := resourceMacros().TestResourceData()
-	mockDataWithMacros.Set("macros", map[string]interface{}{
-		"macro_1": "aaa1",
-		"macro_2": "bbb2",
-	})
-	resultWithMacros := toMacros(mockDataWithMacros)
-
-	// Check if the returned V1Macros matches the expected structure
-	expectedMacros := &models.V1Macros{
-		Macros: []*models.V1Macro{
-			{Name: "macro_1", Value: "aaa1"},
-			{Name: "macro_2", Value: "bbb2"},
-		},
-	}
-	for _, ev := range expectedMacros.Macros {
-		for _, rv := range resultWithMacros.Macros {
-			if ev.Name == rv.Name {
-				assert.Equal(t, ev.Value, rv.Value)
-			}
-		}
-	}
+func newMacrosHarness(t *testing.T, meta any) *resourceHarness {
+	return newResourceHarness(t, NewMacrosResource(), meta)
 }
 
-func TestToMacros_NoMacros(t *testing.T) {
-	// Test case 2: When no macros are provided in the ResourceData
-	mockDataWithoutMacros := resourceMacros().TestResourceData()
-	mockDataWithoutMacros.Set("macros", nil)
+func macrosConfig(macroContext string, macros map[string]string) map[string]tftypes.Value {
+	return map[string]tftypes.Value{"macros": mapOfStringsVal(macros), "context": strVal(macroContext)}
+}
 
-	resultWithoutMacros := toMacros(mockDataWithoutMacros)
+func macrosState(h *resourceHarness, macroContext string, macros map[string]string) tftypes.Value {
+	attrs := macrosConfig(macroContext, macros)
+	attrs["id"] = strVal("macros-id")
+	return h.value(attrs)
+}
 
-	// Check if the returned V1Macros is empty
-	expectedMacros := &models.V1Macros{
-		Macros: nil,
-	}
+var baseMacros = map[string]string{"macro1": "value1", "macro2": "value2"}
 
-	assert.Equal(t, expectedMacros, resultWithoutMacros)
+func TestMacrosSchema(t *testing.T) {
+	var meta resource.MetadataResponse
+	NewMacrosResource().Metadata(context.Background(), resource.MetadataRequest{ProviderTypeName: "spectrocloud"}, &meta)
+	assert.Equal(t, "spectrocloud_macros", meta.TypeName)
+
+	h := newMacrosHarness(t, nil)
+	assert.Equal(t, int64(1), h.schema.Schema.Version)
+	assert.Contains(t, h.schema.Schema.Blocks, "timeouts")
+	assert.True(t, h.schema.Schema.Attributes["context"].IsComputed())
+	assert.True(t, h.schema.Schema.Attributes["macros"].IsRequired())
+}
+
+func TestToMacros(t *testing.T) {
+	assert.Empty(t, toMacros(nil).Macros)
+	got := toMacros(map[string]string{"a": "1"})
+	assert.Equal(t, []*models.V1Macro{{Name: "a", Value: "1"}}, got.Macros)
 }
 
 func TestMergeExistingMacros(t *testing.T) {
-	// Test case 1: When macros are provided in the ResourceData and there are existing macros
+	existing := []*models.V1Macro{{Name: "existing1", Value: "e1"}, {Name: "existing2", Value: "e2"}}
+	got := mergeExistingMacros(map[string]string{"new": "n"}, existing)
+	assert.ElementsMatch(t, []*models.V1Macro{
+		{Name: "new", Value: "n"}, {Name: "existing1", Value: "e1"}, {Name: "existing2", Value: "e2"},
+	}, got.Macros)
 
-	mockDataWithMacros := resourceMacros().TestResourceData()
-	mockDataWithMacros.Set("macros", map[string]interface{}{
-		"macro1": "value1",
-		"macro2": "value2",
-	})
-
-	existingMacros := []*models.V1Macro{
-		{Name: "existingMacro1", Value: "existingValue1"},
-		{Name: "existingMacro2", Value: "existingValue2"},
-	}
-
-	resultWithMacros := mergeExistingMacros(mockDataWithMacros, existingMacros)
-
-	// Check if the returned V1Macros contains both the ResourceData macros and existing macros
-	expectedMacros := &models.V1Macros{
-		Macros: []*models.V1Macro{
-			{Name: "macro1", Value: "value1"},
-			{Name: "macro2", Value: "value2"},
-			{Name: "existingMacro1", Value: "existingValue1"},
-			{Name: "existingMacro2", Value: "existingValue2"},
-		},
-	}
-	for _, ev := range expectedMacros.Macros {
-		for _, rv := range resultWithMacros.Macros {
-			if ev.Name == rv.Name {
-				assert.Equal(t, ev.Value, rv.Value)
-			}
-		}
-	}
-	assert.Equal(t, len(expectedMacros.Macros), len(resultWithMacros.Macros))
+	// Without macros of its own only the existing ones are sent.
+	assert.Equal(t, &models.V1Macros{Macros: existing}, mergeExistingMacros(nil, existing))
 }
 
-func TestMergeExistingMacros_NoMacros(t *testing.T) {
-	// Test case 2: When no macros are provided in the ResourceData, but there are existing macros
-	mockDataWithoutMacros := resourceMacros().TestResourceData()
-	mockDataWithoutMacros.Set("macros", nil)
-
-	existingMacros := []*models.V1Macro{
-		{Name: "existingMacro1", Value: "existingValue1"},
-		{Name: "existingMacro2", Value: "existingValue2"},
-	}
-
-	resultWithoutMacros := mergeExistingMacros(mockDataWithoutMacros, existingMacros)
-
-	// Check if the returned V1Macros contains only the existing macros
-	expectedMacros := &models.V1Macros{
-		Macros: []*models.V1Macro{
-			{Name: "existingMacro1", Value: "existingValue1"},
-			{Name: "existingMacro2", Value: "existingValue2"},
-		},
-	}
-
-	assert.Equal(t, expectedMacros, resultWithoutMacros)
-}
-
-func prepareBaseTenantMacrosSchema() *schema.ResourceData {
-	// Get an initialized ResourceData from resourceMacros
-	d := resourceMacros().TestResourceData()
-
-	// Set values for the macros and project fields
-	err := d.Set("macros", map[string]interface{}{
-		"macro1": "value1",
-		"macro2": "value2",
-	})
-	if err != nil {
-		panic(err) // Handle the error as appropriate in your test setup
-	}
-	if err := d.Set("context", "tenant"); err != nil {
-		panic(err)
-	}
-	return d
-}
-
-func prepareBaseProjectMacrosSchema() *schema.ResourceData {
-	// Get an initialized ResourceData from resourceMacros
-	d := resourceMacros().TestResourceData()
-
-	// Set values for the macros and project fields
-	err := d.Set("macros", map[string]interface{}{
-		"macro1": "value1",
-		"macro2": "value2",
-	})
-	if err != nil {
-		panic(err) // Handle the error as appropriate in your test setup
-	}
-
-	err = d.Set("context", "project")
-	if err != nil {
-		panic(err) // Handle the error as appropriate in your test setup
-	}
-	return d
-}
-
-func TestResourceProjectMacrosCreate(t *testing.T) {
-	ctx := context.Background()
-	resourceData := prepareBaseProjectMacrosSchema()
-
-	// Call the function
-	diags := resourceMacrosCreate(ctx, resourceData, unitTestMockAPIClient)
-
-	// Assertions
-	assert.Equal(t, 0, len(diags))
-}
-
-func TestResourceTenantMacrosCreate(t *testing.T) {
-	ctx := context.Background()
-	resourceData := prepareBaseTenantMacrosSchema()
-
-	// Call the function
-	diags := resourceMacrosCreate(ctx, resourceData, unitTestMockAPIClient)
-
-	// Assertions
-	assert.Equal(t, 0, len(diags))
-}
-
-func TestResourceProjectMacrosRead(t *testing.T) {
-	ctx := context.Background()
-	resourceData := prepareBaseProjectMacrosSchema()
-
-	// Call the function
-	diags := resourceMacrosRead(ctx, resourceData, unitTestMockAPIClient)
-
-	// Assertions
-	assert.Equal(t, 0, len(diags))
-}
-
-func TestResourceTenantMacrosRead(t *testing.T) {
-	ctx := context.Background()
-	resourceData := prepareBaseTenantMacrosSchema()
-
-	// Call the function
-	diags := resourceMacrosRead(ctx, resourceData, unitTestMockAPIClient)
-
-	// Assertions
-	assert.Equal(t, 0, len(diags))
-}
-
-func TestResourceProjectMacrosUpdate(t *testing.T) {
-	ctx := context.Background()
-	resourceData := prepareBaseProjectMacrosSchema()
-	// Set values for the macros update
-	err := resourceData.Set("macros", map[string]interface{}{
-		"macro1": "value12",
-		"macro2": "value23",
-	})
-	if err != nil {
-		panic(err) // Handle the error as appropriate in your test setup
-	}
-
-	// Call the function
-	diags := resourceMacrosUpdate(ctx, resourceData, unitTestMockAPIClient)
-
-	// Assertions
-	assert.Equal(t, 0, len(diags))
-}
-
-func TestResourceTenantMacrosUpdate(t *testing.T) {
-	ctx := context.Background()
-	resourceData := prepareBaseTenantMacrosSchema()
-	// Set values for the macros update
-	err := resourceData.Set("macros", map[string]interface{}{
-		"macro1": "value12",
-		"macro2": "value23",
-	})
-	if err != nil {
-		panic(err) // Handle the error as appropriate in your test setup
-	}
-
-	// Call the function
-	diags := resourceMacrosUpdate(ctx, resourceData, unitTestMockAPIClient)
-
-	// Assertions
-	assert.Equal(t, 0, len(diags))
-}
-
-func TestResourceProjectMacrosDelete(t *testing.T) {
-	ctx := context.Background()
-	resourceData := prepareBaseProjectMacrosSchema()
-
-	// Call the function
-	diags := resourceMacrosDelete(ctx, resourceData, unitTestMockAPIClient)
-
-	// Assertions
-	assert.Equal(t, 0, len(diags))
-}
-
-func TestResourceTenantMacrosDelete(t *testing.T) {
-	ctx := context.Background()
-	resourceData := prepareBaseTenantMacrosSchema()
-
-	// Call the function
-	diags := resourceMacrosDelete(ctx, resourceData, unitTestMockAPIClient)
-
-	// Assertions
-	assert.Equal(t, 0, len(diags))
-}
-
-func TestResourceMacrosNegative_TableDriven(t *testing.T) {
-	meta := unitTestMockAPINegativeClient
-	create := resourceMacrosCreate
-	read := resourceMacrosRead
-	update := resourceMacrosUpdate
-	delete := resourceMacrosDelete
-
-	tests := []struct {
-		name      string
-		op        string
-		prepare   func() *schema.ResourceData
-		setID     bool
-		msgSubstr string
-	}{
-		{"Project_Create", "Create", prepareBaseProjectMacrosSchema, false, "Macro already exists"},
-		{"Tenant_Create", "Create", prepareBaseTenantMacrosSchema, false, "Macro already exists"},
-		{"Project_Read", "Read", prepareBaseProjectMacrosSchema, true, "Macro not found"},
-		{"Tenant_Read", "Read", prepareBaseTenantMacrosSchema, true, "Macro not found"},
-		{"Project_Delete", "Delete", prepareBaseProjectMacrosSchema, true, "Macro not found"},
-		{"Tenant_Delete", "Delete", prepareBaseTenantMacrosSchema, true, "Macro not found"},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			testResourceCRUDNegative(t, tt.op, tt.prepare, meta, create, read, update, delete, tt.setID, tt.msgSubstr)
+func TestMacrosCreate(t *testing.T) {
+	for _, macroContext := range []string{"project", "tenant"} {
+		t.Run(macroContext, func(t *testing.T) {
+			h := newMacrosHarness(t, unitTestMockAPIClient)
+			resp := h.create(macrosConfig(macroContext, baseMacros))
+			requireNoResourceDiags(t, resp.Diagnostics)
+			assert.False(t, resp.State.Raw.IsNull())
 		})
 	}
 }
 
-func TestResourceProjectMacrosUpdateNegative(t *testing.T) {
-	ctx := context.Background()
-	resourceData := prepareBaseProjectMacrosSchema()
-	// Set values for the macros update
-	err := resourceData.Set("macros", map[string]interface{}{
-		"macro1": "value12",
-		"macro2": "value23",
-	})
-	if err != nil {
-		panic(err) // Handle the error as appropriate in your test setup
+func TestMacrosCreateErrors(t *testing.T) {
+	h := newMacrosHarness(t, unitTestMockAPINegativeClient)
+	for _, macroContext := range []string{"project", "tenant"} {
+		resp := h.create(macrosConfig(macroContext, baseMacros))
+		require.True(t, resp.Diagnostics.HasError(), macroContext)
+		assert.Contains(t, resp.Diagnostics[0].Summary(), "Macro already exists")
+		assert.True(t, resp.State.Raw.IsNull(), "nothing is saved when the create fails")
 	}
-
-	// Call the function
-	diags := resourceMacrosUpdate(ctx, resourceData, unitTestMockAPINegativeClient)
-
-	// Assertions
-	assert.Empty(t, diags)
 }
 
-func TestResourceTenantMacrosUpdateNegative(t *testing.T) {
-	ctx := context.Background()
-	resourceData := prepareBaseTenantMacrosSchema()
-	// Set values for the macros update
-	err := resourceData.Set("macros", map[string]interface{}{
-		"macro1": "value12",
-		"macro2": "value23",
+func TestMacrosRead(t *testing.T) {
+	h := newMacrosHarness(t, unitTestMockAPIClient)
+
+	t.Run("project", func(t *testing.T) {
+		resp := h.read(macrosState(h, "project", baseMacros))
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.Equal(t, "project-macros-"+getProviderProjectUID(unitTestMockAPIClient), attrString(t, resp.State, "id"))
 	})
-	if err != nil {
-		panic(err) // Handle the error as appropriate in your test setup
+
+	t.Run("tenant", func(t *testing.T) {
+		resp := h.read(macrosState(h, "tenant", baseMacros))
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.Contains(t, attrString(t, resp.State, "id"), "tenant-macros-")
+	})
+
+	t.Run("only the macros in state are tracked", func(t *testing.T) {
+		resp := h.read(macrosState(h, "tenant", map[string]string{"macro1": "stale"}))
+		requireNoResourceDiags(t, resp.Diagnostics)
+		var got map[string]string
+		require.False(t, resp.State.GetAttribute(context.Background(), path.Root("macros"), &got).HasError())
+		assert.Equal(t, map[string]string{"macro1": "value1"}, got, "the value is refreshed and macro2 is not added")
+	})
+
+	t.Run("none of the macros exist any more", func(t *testing.T) {
+		resp := h.read(macrosState(h, "tenant", map[string]string{"gone": "x"}))
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.True(t, resp.State.Raw.IsNull())
+	})
+}
+
+func TestMacrosReadErrors(t *testing.T) {
+	h := newMacrosHarness(t, unitTestMockAPINegativeClient)
+	for _, macroContext := range []string{"project", "tenant"} {
+		resp := h.read(macrosState(h, macroContext, baseMacros))
+		require.True(t, resp.Diagnostics.HasError(), macroContext)
+		assert.Contains(t, resp.Diagnostics[0].Summary(), "Macro not found")
+	}
+}
+
+func TestMacrosUpdate(t *testing.T) {
+	h := newMacrosHarness(t, unitTestMockAPIClient)
+	for _, macroContext := range []string{"project", "tenant"} {
+		t.Run(macroContext, func(t *testing.T) {
+			state := macrosState(h, macroContext, baseMacros)
+			config := macrosConfig(macroContext, map[string]string{"macro1": "value12", "macro2": "value23"})
+			config["id"] = strVal("macros-id")
+			resp := h.update(config, state)
+			requireNoResourceDiags(t, resp.Diagnostics)
+			assert.Equal(t, "macros-id", attrString(t, resp.State, "id"))
+		})
 	}
 
-	// Call the function
-	diags := resourceMacrosUpdate(ctx, resourceData, unitTestMockAPINegativeClient)
+	t.Run("unchanged macros make no API call", func(t *testing.T) {
+		hn := newMacrosHarness(t, unitTestMockAPINegativeClient)
+		state := macrosState(hn, "tenant", baseMacros)
+		config := macrosConfig("tenant", baseMacros)
+		config["id"] = strVal("macros-id")
+		requireNoResourceDiags(t, hn.update(config, state).Diagnostics)
+	})
+}
 
-	// Assertions
-	assert.Empty(t, diags)
+func TestMacrosUpdateErrors(t *testing.T) {
+	h := newMacrosHarness(t, unitTestMockAPINegativeClient)
+	changed := map[string]string{"macro1": "changed"}
+
+	// A 422 means that a macro name already exists in the system.
+	state := macrosState(h, "project", baseMacros)
+	config := macrosConfig("project", changed)
+	config["id"] = strVal("macros-id")
+	resp := h.update(config, state)
+	require.True(t, resp.Diagnostics.HasError())
+	assert.Contains(t, resp.Diagnostics[0].Summary(), "Kindly verify if any of the specified macro names already exist")
+	var kept map[string]string
+	require.False(t, resp.State.GetAttribute(context.Background(), path.Root("macros"), &kept).HasError())
+	assert.Equal(t, baseMacros, kept, "a failed update keeps the prior state")
+
+	// Any other error is returned as it is.
+	state = macrosState(h, "tenant", baseMacros)
+	config = macrosConfig("tenant", changed)
+	config["id"] = strVal("macros-id")
+	resp = h.update(config, state)
+	require.True(t, resp.Diagnostics.HasError())
+	assert.NotContains(t, resp.Diagnostics[0].Summary(), "Kindly verify")
+}
+
+func TestMacrosDelete(t *testing.T) {
+	h := newMacrosHarness(t, unitTestMockAPIClient)
+	for _, macroContext := range []string{"project", "tenant"} {
+		requireNoResourceDiags(t, h.delete(macrosState(h, macroContext, baseMacros)).Diagnostics)
+	}
+
+	hn := newMacrosHarness(t, unitTestMockAPINegativeClient)
+	for _, macroContext := range []string{"project", "tenant"} {
+		resp := hn.delete(macrosState(hn, macroContext, baseMacros))
+		require.True(t, resp.Diagnostics.HasError(), macroContext)
+		assert.Contains(t, resp.Diagnostics[0].Summary(), "Macro not found")
+	}
+}
+
+func TestMacrosImport(t *testing.T) {
+	h := newMacrosHarness(t, unitTestMockAPIClient)
+
+	t.Run("invalid ID", func(t *testing.T) {
+		resp := h.importState("no-colon")
+		require.True(t, resp.Diagnostics.HasError())
+		assert.Contains(t, resp.Diagnostics[0].Summary(), "import ID must be in the format")
+	})
+
+	t.Run("invalid context", func(t *testing.T) {
+		require.True(t, h.importState("uid:bogus").Diagnostics.HasError())
+	})
+
+	t.Run("project by UID", func(t *testing.T) {
+		resp := h.importState(getProviderProjectUID(unitTestMockAPIClient) + ":project")
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.Equal(t, "project", attrString(t, resp.State, "context"))
+		assert.Equal(t, "project-macros-"+getProviderProjectUID(unitTestMockAPIClient), attrString(t, resp.State, "id"))
+		var got map[string]string
+		require.False(t, resp.State.GetAttribute(context.Background(), path.Root("macros"), &got).HasError())
+		assert.Equal(t, baseMacros, got)
+	})
+
+	t.Run("another project than the provider's", func(t *testing.T) {
+		resp := h.importState("other-project-uid:project")
+		require.True(t, resp.Diagnostics.HasError())
+	})
+
+	t.Run("tenant with the wrong ID", func(t *testing.T) {
+		resp := h.importState("not-the-tenant:tenant")
+		require.True(t, resp.Diagnostics.HasError())
+	})
+}
+
+func TestMacrosImportAPIError(t *testing.T) {
+	h := newMacrosHarness(t, unitTestMockAPINegativeClient)
+	require.True(t, h.importState(getProviderProjectUID(unitTestMockAPINegativeClient)+":project").Diagnostics.HasError())
 }
 
 func TestGetMacrosId(t *testing.T) {

@@ -124,8 +124,6 @@ func New(version string) func() *schema.Provider {
 			},
 			ResourcesMap: map[string]*schema.Resource{
 
-				"spectrocloud_macros": resourceMacros(),
-
 				"spectrocloud_filter": resourceFilter(),
 
 				"spectrocloud_cluster_config_template": resourceClusterConfigTemplate(),
@@ -180,18 +178,9 @@ func New(version string) func() *schema.Provider {
 
 				"spectrocloud_appliance": resourceAppliance(),
 
-				"spectrocloud_workspace":          resourceWorkspace(),
-				"spectrocloud_alert":              resourceAlert(),
-				"spectrocloud_ssh_key":            resourceSSHKey(),
-				"spectrocloud_password_policy":    resourcePasswordPolicy(),
-				"spectrocloud_resource_limit":     resourceResourceLimit(),
-				"spectrocloud_developer_setting":  resourceDeveloperSetting(),
-				"spectrocloud_platform_setting":   resourcePlatformSetting(),
-				"spectrocloud_registration_token": resourceRegistrationToken(),
-				"spectrocloud_audit_trail":        resourceAuditTrail(),
-				"spectrocloud_sso":                resourceSSO(),
-				"spectrocloud_rate_config":        resourceRateConfig(),
-				"spectrocloud_hardened_images":    resourceHardenedImages(),
+				"spectrocloud_workspace":   resourceWorkspace(),
+				"spectrocloud_alert":       resourceAlert(),
+				"spectrocloud_rate_config": resourceRateConfig(),
 			},
 			// Every data source is served by the Plugin Framework provider (NewFrameworkProvider).
 			DataSourcesMap:       map[string]*schema.Resource{},

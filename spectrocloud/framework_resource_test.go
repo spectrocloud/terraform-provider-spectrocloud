@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/attr"
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
@@ -155,4 +156,25 @@ func setOfStrings(values ...string) tftypes.Value {
 func requireNoResourceDiags(t *testing.T, diags interface{ HasError() bool }) {
 	t.Helper()
 	require.False(t, diags.HasError(), "%v", diags)
+}
+
+func intVal(n int64) tftypes.Value { return tftypes.NewValue(tftypes.Number, n) }
+
+// attrInt returns an integer attribute of a state; 0 when null.
+func attrInt(t *testing.T, state tfsdk.State, name string) int64 {
+	t.Helper()
+	var v *int64
+	require.False(t, state.GetAttribute(context.Background(), path.Root(name), &v).HasError())
+	if v == nil {
+		return 0
+	}
+	return *v
+}
+
+// attrIsNull reports whether an attribute of a state is null.
+func attrIsNull(t *testing.T, state tfsdk.State, name string) bool {
+	t.Helper()
+	var v attr.Value
+	require.False(t, state.GetAttribute(context.Background(), path.Root(name), &v).HasError())
+	return v.IsNull()
 }

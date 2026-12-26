@@ -198,6 +198,7 @@ func (p *frameworkProvider) DataSources(context.Context) []func() datasource.Dat
 // here and remove it from the SDK v2 ResourcesMap in the same change.
 func (p *frameworkProvider) Resources(context.Context) []func() resource.Resource {
 	return []func() resource.Resource{
+		NewAuditTrailResource,
 		NewCloudAccountApacheCloudStackResource,
 		NewCloudAccountAwsResource,
 		NewCloudAccountAzureResource,
@@ -205,11 +206,20 @@ func (p *frameworkProvider) Resources(context.Context) []func() resource.Resourc
 		NewCloudAccountGcpResource,
 		NewCloudAccountMaasResource,
 		NewCloudAccountVsphereResource,
+		NewDeveloperSettingResource,
+		NewHardenedImagesResource,
+		NewMacrosResource,
+		NewPasswordPolicyResource,
+		NewPlatformSettingResource,
 		NewProjectResource,
+		NewRegistrationTokenResource,
 		NewRegistryHelmResource,
 		NewRegistryOciResource,
 		NewRegistryPackResource,
+		NewResourceLimitResource,
 		NewRoleResource,
+		NewSSHKeyResource,
+		NewSSOResource,
 		NewTeamResource,
 		NewUserResource,
 	}
