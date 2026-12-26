@@ -34,9 +34,14 @@ func resourceClusterCustomImport(ctx context.Context, d *schema.ResourceData, m 
 }
 
 func ParseResourceCustomCloudImportID(d *schema.ResourceData) (string, string, string, error) {
+	return parseCustomCloudImportID(d.Id())
+}
+
+// parseCustomCloudImportID splits an import ID of the form "id:scope:custom_cloud_name".
+func parseCustomCloudImportID(id string) (string, string, string, error) {
 	// Example: If the ID is a combination of ClusterId, then name of context/scope: `project` or `tenant` and then cloud type
 	// and if scope is then followed by projectID  "cluster456:project:nutanix" or "cluster456:tenant:oracle"
-	parts := strings.Split(d.Id(), ":")
+	parts := strings.Split(id, ":")
 
 	scope := "invalid"
 	clusterID := ""
@@ -45,7 +50,7 @@ func ParseResourceCustomCloudImportID(d *schema.ResourceData) (string, string, s
 		clusterID, scope, customCloudName = parts[0], parts[1], parts[2]
 	}
 	if scope == "invalid" {
-		return "", "", "", fmt.Errorf("invalid cluster ID format specified for import custom cloud %s, Ex: it should cluster_id:context:custom_cloud_name, `cluster456:project:nutanix`", d.Id())
+		return "", "", "", fmt.Errorf("invalid cluster ID format specified for import custom cloud %s, Ex: it should cluster_id:context:custom_cloud_name, `cluster456:project:nutanix`", id)
 	}
 	return clusterID, scope, customCloudName, nil
 }

@@ -13,7 +13,7 @@ import (
 // Covers Import functions still at 0%. Import functions typically split
 // into two branches: (1) empty-ID rejection, (2) resolve-by-UID or
 // resolve-by-name → set state. We test both plus any pure state-setter
-// helpers (setHelmRegistryState, setApplicationImportState,
+// helpers (setApplicationImportState,
 // setBackupStorageLocationImportState, setApplicationProfileImportState).
 
 // ---------------------------------------------------------------------------
@@ -115,31 +115,4 @@ func TestSetBackupStorageLocationImportState(t *testing.T) {
 	assert.Equal(t, "bsl-1", d.Get("name"))
 	assert.Equal(t, "project", d.Get("context"))
 	assert.Equal(t, "aws", d.Get("storage_provider"))
-}
-
-// ---------------------------------------------------------------------------
-// resourceRegistryHelmImport
-// ---------------------------------------------------------------------------
-
-func TestResourceRegistryHelmImport_EmptyID(t *testing.T) {
-	d := resourceRegistryHelm().TestResourceData()
-	_, err := resourceRegistryHelmImport(context.Background(), d, unitTestMockAPIClient)
-	assert.Error(t, err)
-}
-
-func TestSetHelmRegistryState(t *testing.T) {
-	d := resourceRegistryHelm().TestResourceData()
-	endpoint := "https://helm.example.com"
-	reg := &models.V1HelmRegistry{
-		Metadata: &models.V1ObjectMeta{Name: "helm-reg"},
-		Spec: &models.V1HelmRegistrySpec{
-			Endpoint:  &endpoint,
-			IsPrivate: true,
-		},
-	}
-	require.NoError(t, setHelmRegistryState(d, reg, "helm-reg-uid-1"))
-	assert.Equal(t, "helm-reg-uid-1", d.Id())
-	assert.Equal(t, "helm-reg", d.Get("name"))
-	assert.Equal(t, endpoint, d.Get("endpoint"))
-	assert.Equal(t, true, d.Get("is_private"))
 }

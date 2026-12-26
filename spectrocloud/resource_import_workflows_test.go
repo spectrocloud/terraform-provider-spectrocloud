@@ -108,14 +108,6 @@ func TestGetCommonBackupStorageLocation(t *testing.T) {
 	})
 }
 
-func TestResourceProjectImportValidation(t *testing.T) {
-	d := resourceProject().TestResourceData()
-	d.SetId("")
-	_, err := resourceProjectImport(context.Background(), d, unitTestMockAPIClient)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "required")
-}
-
 func TestGetCommonClusterGroup(t *testing.T) {
 	t.Run("invalid format", func(t *testing.T) {
 		d := resourceClusterGroup().TestResourceData()

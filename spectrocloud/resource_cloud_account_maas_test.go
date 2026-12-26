@@ -2,107 +2,98 @@ package spectrocloud
 
 import (
 	"context"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-	"github.com/spectrocloud/palette-sdk-go/api/models"
-	"github.com/spectrocloud/terraform-provider-spectrocloud/types"
-	"github.com/stretchr/testify/assert"
 	"testing"
+
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-// Test for the `toMaasAccount` function
-func TestToMaasAccount(t *testing.T) {
-	tests := []struct {
-		name     string
-		input    map[string]interface{}
-		expected *models.V1MaasAccount
-	}{
-		{
-			name: "All Fields Present",
-			input: map[string]interface{}{
-				"name":                     "maas-account",
-				"private_cloud_gateway_id": "private-cloud-gateway-id",
-				"maas_api_endpoint":        "http://api.endpoint",
-				"maas_api_key":             "api-key",
-			},
-			expected: &models.V1MaasAccount{
-				Metadata: &models.V1ObjectMeta{
-					Name:        "maas-account",
-					Annotations: map[string]string{OverlordUID: "private-cloud-gateway-id"},
-					UID:         "",
-				},
-				Spec: &models.V1MaasCloudAccount{
-					APIEndpoint: types.Ptr("http://api.endpoint"),
-					APIKey:      types.Ptr("api-key"),
-				},
-			},
-		},
-	}
+func newMaasAccountHarness(t *testing.T, meta any) *resourceHarness {
+	return newResourceHarness(t, NewCloudAccountMaasResource(), meta)
+}
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Create a schema.ResourceData instance
-			d := schema.TestResourceDataRaw(t, resourceCloudAccountMaas().Schema, tt.input)
-
-			// Call the function under test
-			result := toMaasAccount(d)
-
-			// Perform assertions
-			assert.Equal(t, tt.expected, result)
-			assert.Equal(t, tt.expected.Metadata.Name, result.Metadata.Name)
-			assert.Equal(t, tt.expected.Metadata.Annotations[OverlordUID], result.Metadata.Annotations[OverlordUID])
-			if tt.expected.Spec.APIEndpoint == nil {
-				assert.Nil(t, result.Spec.APIEndpoint)
-			} else {
-				assert.Equal(t, tt.expected.Spec.APIEndpoint, result.Spec.APIEndpoint)
-			}
-			if tt.expected.Spec.APIKey == nil {
-				assert.Nil(t, result.Spec.APIKey)
-			} else {
-				assert.Equal(t, tt.expected.Spec.APIKey, result.Spec.APIKey)
-			}
-		})
+func maasAccountConfig() map[string]tftypes.Value {
+	return map[string]tftypes.Value{
+		"name": strVal("maas-account"), "context": strVal("project"), "private_cloud_gateway_id": strVal("pcg-id"),
+		"maas_api_endpoint": strVal("http://api.endpoint"), "maas_api_key": strVal("api-key"),
 	}
 }
 
-func prepareResourceCloudAccountMaas() *schema.ResourceData {
-	d := resourceCloudAccountMaas().TestResourceData()
-	d.SetId("test-maas-account-id-1")
-	_ = d.Set("name", "test-maas-account-1")
-	_ = d.Set("context", "project")
-	_ = d.Set("private_cloud_gateway_id", "test-pcg-id")
-	_ = d.Set("maas_api_endpoint", "test-maas-api-endpoint")
-	_ = d.Set("maas_api_key", "test-maas-api-key")
-	return d
-}
-func TestResourceCloudAccountMaasCreate(t *testing.T) {
-	// Mock context and resource data
-	d := prepareResourceCloudAccountMaas()
-	ctx := context.Background()
-	diags := resourceCloudAccountMaasCreate(ctx, d, unitTestMockAPIClient)
-	assert.Len(t, diags, 0)
-	assert.Equal(t, "test-maas-account-1", d.Id())
+func TestMaasAccountEntity(t *testing.T) {
+	entity := maasAccountEntity("uid-1", cloudAccountMaasResourceModel{
+		Name: types.StringValue("maas-account"), PrivateCloudGatewayID: types.StringValue("pcg-id"),
+		MaasAPIEndpoint: types.StringValue("http://api.endpoint"), MaasAPIKey: types.StringValue("api-key"),
+	})
+	assert.Equal(t, "maas-account", entity.Metadata.Name)
+	assert.Equal(t, "uid-1", entity.Metadata.UID)
+	assert.Equal(t, map[string]string{OverlordUID: "pcg-id"}, entity.Metadata.Annotations)
+	assert.Equal(t, "http://api.endpoint", *entity.Spec.APIEndpoint)
+	assert.Equal(t, "api-key", *entity.Spec.APIKey)
 }
 
-func TestResourceCloudAccountMaasRead(t *testing.T) {
-	// Mock context and resource data
-	d := prepareResourceCloudAccountMaas()
-	ctx := context.Background()
-	diags := resourceCloudAccountMaasRead(ctx, d, unitTestMockAPIClient)
-	assert.Len(t, diags, 0)
-	assert.Equal(t, "test-maas-account-id-1", d.Id())
+func TestMaasAccountSchema(t *testing.T) {
+	var meta resource.MetadataResponse
+	NewCloudAccountMaasResource().Metadata(context.Background(), resource.MetadataRequest{ProviderTypeName: "spectrocloud"}, &meta)
+	assert.Equal(t, "spectrocloud_cloudaccount_maas", meta.TypeName)
+
+	h := newMaasAccountHarness(t, nil)
+	assert.True(t, h.schema.Schema.Attributes["maas_api_key"].IsSensitive())
+	assert.True(t, h.schema.Schema.Attributes["context"].IsComputed())
 }
-func TestResourceCloudAccountMaasUpdate(t *testing.T) {
-	// Mock context and resource data
-	d := prepareResourceCloudAccountMaas()
-	ctx := context.Background()
-	diags := resourceCloudAccountMaasUpdate(ctx, d, unitTestMockAPIClient)
-	assert.Len(t, diags, 0)
-	assert.Equal(t, "test-maas-account-id-1", d.Id())
+
+func TestMaasAccountCreate(t *testing.T) {
+	h := newMaasAccountHarness(t, unitTestMockAPIClient)
+	resp := h.create(maasAccountConfig())
+	requireNoResourceDiags(t, resp.Diagnostics)
+	assert.Equal(t, "test-maas-account-1", attrString(t, resp.State, "id"))
+	assert.Equal(t, "maas-account", attrString(t, resp.State, "name"))
+	assert.Equal(t, "api-key", attrString(t, resp.State, "maas_api_key"))
 }
-func TestResourceCloudAccountMaasDelete(t *testing.T) {
-	// Mock context and resource data
-	d := prepareResourceCloudAccountMaas()
-	ctx := context.Background()
-	diags := resourceCloudAccountMaasDelete(ctx, d, unitTestMockAPIClient)
-	assert.Len(t, diags, 0)
+
+func TestMaasAccountCreateError(t *testing.T) {
+	h := newMaasAccountHarness(t, unitTestMockAPINegativeClient)
+	resp := h.create(maasAccountConfig())
+	require.True(t, resp.Diagnostics.HasError())
+	assert.True(t, resp.State.Raw.IsNull())
+}
+
+func TestMaasAccountRead(t *testing.T) {
+	h := newMaasAccountHarness(t, unitTestMockAPIClient)
+	resp := h.read(h.value(map[string]tftypes.Value{
+		"id": strVal("test-maas-account-id-1"), "name": strVal("old"), "context": strVal("project"),
+		"private_cloud_gateway_id": strVal("old-pcg"), "maas_api_endpoint": strVal("old-endpoint"), "maas_api_key": strVal("kept-key"),
+	}))
+	requireNoResourceDiags(t, resp.Diagnostics)
+	assert.Equal(t, "test-maas-account-1", attrString(t, resp.State, "name"))
+	assert.Equal(t, "kept-key", attrString(t, resp.State, "maas_api_key"), "the API never returns the key")
+	assert.NotEqual(t, "old-endpoint", attrString(t, resp.State, "maas_api_endpoint"), "the endpoint is refreshed")
+}
+
+func TestMaasAccountUpdateAndDelete(t *testing.T) {
+	h := newMaasAccountHarness(t, unitTestMockAPIClient)
+	state := h.value(map[string]tftypes.Value{
+		"id": strVal("test-maas-account-id-1"), "name": strVal("old"), "context": strVal("project"),
+		"private_cloud_gateway_id": strVal("pcg-id"), "maas_api_endpoint": strVal("e"), "maas_api_key": strVal("k"),
+	})
+	upd := h.update(maasAccountConfig(), state)
+	requireNoResourceDiags(t, upd.Diagnostics)
+	assert.Equal(t, "test-maas-account-id-1", attrString(t, upd.State, "id"))
+	assert.Equal(t, "maas-account", attrString(t, upd.State, "name"))
+
+	requireNoResourceDiags(t, h.delete(state).Diagnostics)
+}
+
+func TestMaasAccountImport(t *testing.T) {
+	h := newMaasAccountHarness(t, unitTestMockAPIClient)
+	ok := h.importState("test-import-acc-id:project")
+	requireNoResourceDiags(t, ok.Diagnostics)
+	assert.Equal(t, "test-import-acc-id", attrString(t, ok.State, "id"))
+	assert.Equal(t, "project", attrString(t, ok.State, "context"))
+
+	for _, bad := range []string{"", "no-colon", "id:staging", "a:b:c"} {
+		assert.True(t, h.importState(bad).Diagnostics.HasError(), "import ID %q must be rejected", bad)
+	}
 }

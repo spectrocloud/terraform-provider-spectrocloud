@@ -2,518 +2,455 @@ package spectrocloud
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
 	"time"
 
 	"github.com/go-openapi/strfmt"
-
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
-
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
+	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
+	"github.com/hashicorp/terraform-plugin-framework-validators/boolvalidator"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/retry"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
 	"github.com/spectrocloud/palette-sdk-go/client"
+	"github.com/spectrocloud/palette-sdk-go/client/herr"
 )
 
-func resourceRegistryHelm() *schema.Resource {
-	return &schema.Resource{
-		CreateContext: resourceRegistryHelmCreate,
-		ReadContext:   resourceRegistryHelmRead,
-		UpdateContext: resourceRegistryHelmUpdate,
-		DeleteContext: resourceRegistryHelmDelete,
-		Importer: &schema.ResourceImporter{
-			StateContext: resourceRegistryHelmImport,
-		},
+var (
+	_ resource.Resource                = &helmRegistryResource{}
+	_ resource.ResourceWithConfigure   = &helmRegistryResource{}
+	_ resource.ResourceWithImportState = &helmRegistryResource{}
+)
+
+const helmRegistryOperationTimeout = 10 * time.Minute
+
+// NewRegistryHelmResource returns the spectrocloud_registry_helm resource.
+func NewRegistryHelmResource() resource.Resource {
+	return &helmRegistryResource{}
+}
+
+type helmRegistryResource struct {
+	frameworkResource
+}
+
+type helmRegistryModel struct {
+	ID                types.String   `tfsdk:"id"`
+	Name              types.String   `tfsdk:"name"`
+	IsPrivate         types.Bool     `tfsdk:"is_private"`
+	IsSynchronization types.Bool     `tfsdk:"is_synchronization"`
+	Endpoint          types.String   `tfsdk:"endpoint"`
+	Credentials       types.List     `tfsdk:"credentials"`
+	WaitForSync       types.Bool     `tfsdk:"wait_for_sync"`
+	Timeouts          timeouts.Value `tfsdk:"timeouts"`
+}
+
+type helmCredentialsModel struct {
+	CredentialType types.String `tfsdk:"credential_type"`
+	Username       types.String `tfsdk:"username"`
+	Password       types.String `tfsdk:"password"`
+	Token          types.String `tfsdk:"token"`
+	TLSConfig      types.List   `tfsdk:"tls_config"`
+}
+
+var helmCredentialsAttrTypes = map[string]attr.Type{
+	"credential_type": types.StringType,
+	"username":        types.StringType,
+	"password":        types.StringType,
+	"token":           types.StringType,
+	"tls_config":      types.ListType{ElemType: types.ObjectType{AttrTypes: registryTLSAttrTypes}},
+}
+
+func (r *helmRegistryResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_registry_helm"
+}
+
+func (r *helmRegistryResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
+	exactlyOneOf := []validator.Bool{
+		boolvalidator.ExactlyOneOf(path.MatchRoot("is_private"), path.MatchRoot("is_synchronization")),
+	}
+	resp.Schema = schema.Schema{
+		// The schema version is kept from SDK v2.
+		Version:     2,
 		Description: "Resource for managing Helm registries in Spectro Cloud.",
-
-		Timeouts: &schema.ResourceTimeout{
-			Create: schema.DefaultTimeout(10 * time.Minute),
-			Update: schema.DefaultTimeout(10 * time.Minute),
-			Delete: schema.DefaultTimeout(10 * time.Minute),
-		},
-
-		SchemaVersion: 2,
-		Schema: map[string]*schema.Schema{
-			"name": {
-				Type:        schema.TypeString,
-				Required:    true,
-				ForceNew:    true,
-				Description: "The name of the Helm registry. This must be unique.",
+		Attributes: map[string]schema.Attribute{
+			"id": resourceIDAttribute(),
+			"name": schema.StringAttribute{
+				Required:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
+				Description:   "The name of the Helm registry. This must be unique.",
 			},
-			"is_private": {
-				Type:         schema.TypeBool,
-				Optional:     true,
-				Computed:     true,
-				ExactlyOneOf: []string{"is_private", "is_synchronization"},
-				Deprecated:   "Use `is_synchronization` instead. This field is retained for backward compatibility and will be removed in a future release.",
-				Description:  "Specifies whether the Helm registry is private or public. When set to `true`, the registry is treated as private, requires authentication, and Palette will **not** synchronize it. **Deprecated:** use `is_synchronization` instead.",
+			// is_private and is_synchronization mirror each other: Read writes both, so whichever one is
+			// not configured is computed. They must not use UseStateForUnknown, because switching the
+			// configured one changes the other.
+			"is_private": schema.BoolAttribute{
+				Optional:           true,
+				Computed:           true,
+				Validators:         exactlyOneOf,
+				PlanModifiers:      []planmodifier.Bool{mirrorBool{other: "is_synchronization"}},
+				DeprecationMessage: "Use `is_synchronization` instead. This field is retained for backward compatibility and will be removed in a future release.",
+				Description:        "Specifies whether the Helm registry is private or public. When set to `true`, the registry is treated as private, requires authentication, and Palette will **not** synchronize it. **Deprecated:** use `is_synchronization` instead.",
 			},
-			"is_synchronization": {
-				Type:         schema.TypeBool,
-				Optional:     true,
-				Computed:     true,
-				ExactlyOneOf: []string{"is_private", "is_synchronization"},
-				Description:  "Specifies whether Palette synchronizes the Helm registry. When set to `true`, the registry is treated as public and Palette synchronizes it, reading the Helm charts in the repository so their details are shown in the cluster profile section when adding layers using Helm. When set to `false`, the registry is treated as private and is **not** synchronized — set this to `false` when the repository is not reachable by Palette. Mutually exclusive with `is_private` — set only one.",
+			"is_synchronization": schema.BoolAttribute{
+				Optional:      true,
+				Computed:      true,
+				Validators:    exactlyOneOf,
+				PlanModifiers: []planmodifier.Bool{mirrorBool{other: "is_private"}},
+				Description:   "Specifies whether Palette synchronizes the Helm registry. When set to `true`, the registry is treated as public and Palette synchronizes it, reading the Helm charts in the repository so their details are shown in the cluster profile section when adding layers using Helm. When set to `false`, the registry is treated as private and is **not** synchronized — set this to `false` when the repository is not reachable by Palette. Mutually exclusive with `is_private` — set only one.",
 			},
-			"endpoint": {
-				Type:        schema.TypeString,
+			"endpoint": schema.StringAttribute{
 				Required:    true,
 				Description: "The URL endpoint of the Helm registry where the charts are hosted.",
 			},
-			"credentials": {
-				Type:        schema.TypeList,
-				Required:    true,
-				MaxItems:    1,
+			"wait_for_sync": schema.BoolAttribute{
+				Optional:    true,
+				Computed:    true,
+				Default:     booldefault.StaticBool(false),
+				Description: "If `true`, Terraform will wait for the Helm registry to complete its initial synchronization before marking the resource as created or updated. Default value is `false`.",
+			},
+		},
+		Blocks: map[string]schema.Block{
+			"credentials": schema.ListNestedBlock{
 				Description: "Authentication credentials for accessing the Helm registry.",
-				Elem: &schema.Resource{
-					Schema: map[string]*schema.Schema{
-						"credential_type": {
-							Type:         schema.TypeString,
-							Required:     true,
-							Description:  "The type of authentication used for the Helm registry. Supported values are 'noAuth' for no authentication, 'basic' for username/password, and 'token' for token-based authentication.",
-							ValidateFunc: validation.StringInSlice([]string{"noAuth", "basic", "token"}, false),
+				Validators:  exactlyOne(),
+				NestedObject: schema.NestedBlockObject{
+					Attributes: map[string]schema.Attribute{
+						"credential_type": schema.StringAttribute{
+							Required:    true,
+							Validators:  []validator.String{stringvalidator.OneOf("noAuth", "basic", "token")},
+							Description: "The type of authentication used for the Helm registry. Supported values are 'noAuth' for no authentication, 'basic' for username/password, and 'token' for token-based authentication.",
 						},
-						"username": {
-							Type:        schema.TypeString,
+						"username": schema.StringAttribute{
 							Optional:    true,
 							Description: "The username for basic authentication. Required if 'credential_type' is set to 'basic'.",
 						},
-						"password": {
-							Type:        schema.TypeString,
+						"password": schema.StringAttribute{
 							Optional:    true,
 							Sensitive:   true,
 							Description: "Password for basic auth (credential). Required when credential_type is `basic`.",
 						},
-						"token": {
-							Type:        schema.TypeString,
+						"token": schema.StringAttribute{
 							Optional:    true,
 							Sensitive:   true,
 							Description: "Auth token (credential). Required when credential_type is `token`.",
 						},
-						"tls_config": {
-							Type:        schema.TypeList,
-							Optional:    true,
-							MaxItems:    1,
-							Description: "TLS configuration for the registry. If omitted, no TLS configuration is sent.",
-							Elem: &schema.Resource{
-								Schema: map[string]*schema.Schema{
-									"enabled": {
-										Type:        schema.TypeBool,
-										Optional:    true,
-										Default:     true,
-										Description: "Specifies whether TLS is enabled for the connection to the Helm registry. Default value is `true`.",
-									},
-									"ca": {
-										Type:        schema.TypeString,
-										Optional:    true,
-										Description: "The certificate authority (CA) certificate, in PEM format, used to validate the Helm registry's TLS certificate.",
-									},
-									"certificate": {
-										Type:        schema.TypeString,
-										Optional:    true,
-										Description: "The client certificate, in PEM format, used for mutual TLS (mTLS) authentication with the Helm registry.",
-									},
-									"key": {
-										Type:        schema.TypeString,
-										Optional:    true,
-										Sensitive:   true,
-										Description: "The private key, in PEM format, corresponding to the client certificate used for mutual TLS (mTLS) authentication with the Helm registry.",
-									},
-									"insecure_skip_verify": {
-										Type:        schema.TypeBool,
-										Optional:    true,
-										Default:     false,
-										Description: "Disables TLS certificate verification when set to true. ⚠️ WARNING: Setting this to true disables SSL certificate verification and makes connections vulnerable to man-in-the-middle attacks. Only use this when connecting to registries with self-signed certificates in trusted networks.",
-									},
-								},
-							},
-						},
+					},
+					Blocks: map[string]schema.Block{
+						"tls_config": registryTLSBlock(registryTLSDescriptions{
+							Block:              "TLS configuration for the registry. If omitted, no TLS configuration is sent.",
+							Enabled:            "Specifies whether TLS is enabled for the connection to the Helm registry. Default value is `true`.",
+							CA:                 "The certificate authority (CA) certificate, in PEM format, used to validate the Helm registry's TLS certificate.",
+							Certificate:        "The client certificate, in PEM format, used for mutual TLS (mTLS) authentication with the Helm registry.",
+							Key:                "The private key, in PEM format, corresponding to the client certificate used for mutual TLS (mTLS) authentication with the Helm registry.",
+							InsecureSkipVerify: "Disables TLS certificate verification when set to true. ⚠️ WARNING: Setting this to true disables SSL certificate verification and makes connections vulnerable to man-in-the-middle attacks. Only use this when connecting to registries with self-signed certificates in trusted networks.",
+						}),
 					},
 				},
 			},
-			"wait_for_sync": {
-				Type:        schema.TypeBool,
-				Optional:    true,
-				Default:     false,
-				Description: "If `true`, Terraform will wait for the Helm registry to complete its initial synchronization before marking the resource as created or updated. Default value is `false`.",
-			},
+			"timeouts": timeouts.Block(ctx, timeouts.Opts{Create: true, Update: true, Delete: true}),
 		},
 	}
 }
 
-func resourceRegistryHelmCreate(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	c := getV1ClientWithResourceContext(m, "tenant")
-	var diags diag.Diagnostics
+func (r *helmRegistryResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
+	r.configure(req, resp)
+}
 
-	registry := toRegistryEntityHelm(d)
-	uid, err := c.CreateHelmRegistry(registry)
+// resolveIsPrivate resolves the single `isPrivate` API value from whichever of `is_private`
+// (deprecated) or `is_synchronization` is configured. `is_synchronization` is the inverse of
+// isPrivate (Palette only synchronizes public registries), not an alias of it.
+func resolveHelmIsPrivate(config helmRegistryModel) bool {
+	if !config.IsSynchronization.IsNull() && !config.IsSynchronization.IsUnknown() {
+		return !config.IsSynchronization.ValueBool()
+	}
+	return config.IsPrivate.ValueBool()
+}
+
+func (r *helmRegistryResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	var plan, config helmRegistryModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+	timeout, diags := plan.Timeouts.Create(ctx, helmRegistryOperationTimeout)
+	resp.Diagnostics.Append(diags...)
+
+	c := r.client("tenant")
+	isPrivate := resolveHelmIsPrivate(config)
+	auth, d := helmRegistryAuth(ctx, plan)
+	resp.Diagnostics.Append(d...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	endpoint := plan.Endpoint.ValueString()
+	uid, err := c.CreateHelmRegistry(&models.V1HelmRegistryEntity{
+		Metadata: &models.V1ObjectMeta{Name: plan.Name.ValueString()},
+		Spec: &models.V1HelmRegistrySpecEntity{
+			Name:      plan.Name.ValueString(),
+			Auth:      auth,
+			Endpoint:  &endpoint,
+			IsPrivate: isPrivate,
+		},
+	})
 	if err != nil {
-		return diag.FromErr(err)
+		addAPIError(&resp.Diagnostics, err)
+		return
 	}
-	d.SetId(uid)
+	plan.ID = types.StringValue(uid)
+	plan.IsPrivate = types.BoolValue(isPrivate)
+	plan.IsSynchronization = types.BoolValue(!isPrivate)
 
-	// Wait for sync if requested
-	if d.Get("wait_for_sync") != nil && d.Get("wait_for_sync").(bool) {
-		diagnostics, isError := waitForRegistrySync(ctx, d, uid, diags, c, schema.TimeoutCreate)
-		if len(diagnostics) > 0 {
-			diags = append(diags, diagnostics...)
-		}
-		if isError {
-			return diagnostics
-		}
+	// The registry exists from here on. If the wait fails, the resource is saved so that
+	// Terraform marks it tainted, as SDK v2 did.
+	if plan.WaitForSync.ValueBool() {
+		d, _ := helmRegistrySyncWaiter(c, uid).wait(ctx, timeout)
+		resp.Diagnostics.Append(d...)
 	}
-
-	return diags
+	resp.Diagnostics.Append(saveExplicitEmpty(ctx, resp.Private, plan.refreshedOptionals(ctx))...)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
-// helmRegistryCredentialFieldForRead preserves a sensitive credential field
-// (password, token) from state instead of the value the API just returned.
-// Palette's GET does not echo back the plaintext secret (empty or masked),
-// so writing it into state on every Read produces perpetual plan drift
-// against the value configured in HCL. Mirrors the fix already applied to
-// spectrocloud_registry_oci for the same root cause (see PLT-2400).
-func helmRegistryCredentialFieldForRead(d *schema.ResourceData, field string, apiValue string) interface{} {
-	if credsRaw, ok := d.Get("credentials").([]interface{}); ok && len(credsRaw) > 0 {
-		if credMap, ok := credsRaw[0].(map[string]interface{}); ok {
-			if val, exists := credMap[field]; exists && val != nil {
-				return val
-			}
-		}
+func (r *helmRegistryResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var state helmRegistryModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
 	}
-	return apiValue
-}
 
-// helmRegistryTLSConfigForRead flattens the API TLS payload back into state.
-// It mirrors ociBasicTLSConfigForRead: the block is only emitted when the
-// practitioner configured one or the API returned something meaningful, so a
-// registry stored without TLS does not produce a diff.
-func helmRegistryTLSConfigForRead(d *schema.ResourceData, apiTLS *models.V1TLSConfiguration) []interface{} {
-	tlsConfig := make([]interface{}, 0, 1)
-	if apiTLS == nil {
-		return tlsConfig
-	}
-	hasStateTLS := false
-	if credsRaw, ok := d.Get("credentials").([]interface{}); ok && len(credsRaw) > 0 {
-		if credMap, ok := credsRaw[0].(map[string]interface{}); ok {
-			if tlsRaw, ok := credMap["tls_config"].([]interface{}); ok && len(tlsRaw) > 0 {
-				hasStateTLS = true
-			}
-		}
-	}
-	hasMeaningfulTLS := apiTLS.Ca != "" || apiTLS.Certificate != "" || apiTLS.Key != "" || apiTLS.InsecureSkipVerify
-	if hasStateTLS || hasMeaningfulTLS {
-		tlsConfig = append(tlsConfig, map[string]interface{}{
-			"enabled":              apiTLS.Enabled,
-			"ca":                   apiTLS.Ca,
-			"certificate":          apiTLS.Certificate,
-			"key":                  apiTLS.Key,
-			"insecure_skip_verify": apiTLS.InsecureSkipVerify,
-		})
-	}
-	return tlsConfig
-}
-
-func resourceRegistryHelmRead(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	c := getV1ClientWithResourceContext(m, "tenant")
-	var diags diag.Diagnostics
-
-	registry, err := c.GetHelmRegistry(d.Id())
+	registry, err := r.client("tenant").GetHelmRegistry(state.ID.ValueString())
 	if err != nil {
-		return handleReadError(d, err, diags)
-	} else if registry == nil {
+		if herr.IsNotFound(err) {
+			resp.State.RemoveResource(ctx)
+			return
+		}
+		log.Printf("[DEBUG] Received error: %#v", err)
+		addAPIError(&resp.Diagnostics, err)
+		return
+	}
+	if registry == nil || registry.Metadata == nil || registry.Spec == nil {
 		// Deleted - Terraform will recreate it
-		d.SetId("")
+		resp.State.RemoveResource(ctx)
+		return
+	}
+
+	resp.Diagnostics.Append(flattenRegistryHelm(ctx, &state, registry, loadExplicitEmpty(ctx, req.Private))...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+}
+
+// flattenRegistryHelm refreshes the state from the registry.
+func flattenRegistryHelm(ctx context.Context, state *helmRegistryModel, registry *models.V1HelmRegistry, explicit explicitEmpty) diag.Diagnostics {
+	var diags diag.Diagnostics
+	state.Name = types.StringValue(registry.Metadata.Name)
+	state.IsPrivate = types.BoolValue(registry.Spec.IsPrivate)
+	// is_synchronization is the inverse of is_private: Palette only synchronizes public
+	// registries. Both are written, so the one that is not configured is never a diff.
+	state.IsSynchronization = types.BoolValue(!registry.Spec.IsPrivate)
+	if registry.Spec.Endpoint != nil {
+		state.Endpoint = types.StringValue(*registry.Spec.Endpoint)
+	}
+	if state.WaitForSync.IsNull() || state.WaitForSync.IsUnknown() {
+		state.WaitForSync = types.BoolValue(false)
+	}
+
+	auth := registry.Spec.Auth
+	if auth == nil {
 		return diags
 	}
+	prior, hasPrior, d := firstElement[helmCredentialsModel](ctx, state.Credentials)
+	diags.Append(d...)
+	tls, d := registryTLSFromAPI(ctx, explicit, prior.TLSConfig, auth.TLS)
+	diags.Append(d...)
 
-	if err := d.Set("name", registry.Metadata.Name); err != nil {
-		return diag.FromErr(err)
+	cred := helmCredentialsModel{
+		CredentialType: types.StringValue(auth.Type),
+		Username:       types.StringNull(),
+		Password:       types.StringNull(),
+		Token:          types.StringNull(),
+		TLSConfig:      tls,
 	}
-	if err := d.Set("is_private", registry.Spec.IsPrivate); err != nil {
-		return diag.FromErr(err)
+	// Palette's GET does not echo back the plaintext secret (empty or masked), so the secret in
+	// state is kept instead of the value the API returned, or it would show as perpetual drift.
+	secret := func(prior types.String, api string) types.String {
+		if hasPrior {
+			return prior
+		}
+		return types.StringValue(api)
 	}
-	// is_synchronization is the inverse of is_private: Palette only
-	// synchronizes public registries, so is_synchronization = !isPrivate.
-	// Both attributes are Optional+Computed with ExactlyOneOf, so writing a
-	// value into whichever one the practitioner did NOT configure produces no
-	// diff.
-	if err := d.Set("is_synchronization", !registry.Spec.IsPrivate); err != nil {
-		return diag.FromErr(err)
-	}
-	if err := d.Set("endpoint", registry.Spec.Endpoint); err != nil {
-		return diag.FromErr(err)
-	}
-	waitForSync := false
-	if v, ok := d.GetOk("wait_for_sync"); ok {
-		waitForSync = v.(bool)
-	}
-	if err := d.Set("wait_for_sync", waitForSync); err != nil {
-		return diag.FromErr(err)
-	}
-
-	tlsConfig := helmRegistryTLSConfigForRead(d, registry.Spec.Auth.TLS)
-
-	switch registry.Spec.Auth.Type {
+	switch auth.Type {
 	case "noAuth":
-		credentials := make([]interface{}, 0, 1)
-		acc := make(map[string]interface{})
-		acc["credential_type"] = "noAuth"
-		acc["tls_config"] = tlsConfig
-		credentials = append(credentials, acc)
-		if err := d.Set("credentials", credentials); err != nil {
-			return diag.FromErr(err)
-		}
 	case "basic":
-		credentials := make([]interface{}, 0, 1)
-		acc := make(map[string]interface{})
-		acc["credential_type"] = "basic"
-		acc["username"] = registry.Spec.Auth.Username
-		acc["password"] = helmRegistryCredentialFieldForRead(d, "password", registry.Spec.Auth.Password.String())
-		acc["tls_config"] = tlsConfig
-		credentials = append(credentials, acc)
-		if err := d.Set("credentials", credentials); err != nil {
-			return diag.FromErr(err)
-		}
+		cred.Username = explicit.refreshString("credentials.username", prior.Username, auth.Username)
+		cred.Password = secret(prior.Password, auth.Password.String())
 	case "token":
-		credentials := make([]interface{}, 0, 1)
-		acc := make(map[string]interface{})
-		acc["credential_type"] = "token"
-		acc["username"] = registry.Spec.Auth.Username
-		acc["token"] = helmRegistryCredentialFieldForRead(d, "token", registry.Spec.Auth.Token.String())
-		acc["tls_config"] = tlsConfig
-		credentials = append(credentials, acc)
-		if err := d.Set("credentials", credentials); err != nil {
-			return diag.FromErr(err)
-		}
+		cred.Username = explicit.refreshString("credentials.username", prior.Username, auth.Username)
+		cred.Token = secret(prior.Token, auth.Token.String())
+	default:
+		// An authentication type this provider does not know leaves the credentials as they are.
+		return diags
 	}
-
+	creds, d := listOf(ctx, helmCredentialsAttrTypes, []helmCredentialsModel{cred})
+	diags.Append(d...)
+	state.Credentials = creds
 	return diags
 }
 
-func resourceRegistryHelmUpdate(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	c := getV1ClientWithResourceContext(m, "tenant")
-	var diags diag.Diagnostics
-
-	registry := toRegistryHelm(d)
-	err := c.UpdateHelmRegistry(d.Id(), registry)
-	if err != nil {
-		return diag.FromErr(err)
+func (r *helmRegistryResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan, state, config helmRegistryModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
 	}
+	timeout, diags := plan.Timeouts.Update(ctx, helmRegistryOperationTimeout)
+	resp.Diagnostics.Append(diags...)
 
-	// Wait for sync if requested
-	if d.Get("wait_for_sync") != nil && d.Get("wait_for_sync").(bool) {
-		diagnostics, isError := waitForRegistrySync(ctx, d, d.Id(), diags, c, schema.TimeoutUpdate)
-		if len(diagnostics) > 0 {
-			diags = append(diags, diagnostics...)
-		}
-		if isError {
-			return diagnostics
-		}
+	c := r.client("tenant")
+	uid := state.ID.ValueString()
+	isPrivate := resolveHelmIsPrivate(config)
+	auth, d := helmRegistryAuth(ctx, plan)
+	resp.Diagnostics.Append(d...)
+	if resp.Diagnostics.HasError() {
+		return
 	}
-
-	return diags
-}
-
-func resourceRegistryHelmDelete(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	c := getV1ClientWithResourceContext(m, "tenant")
-	var diags diag.Diagnostics
-	err := c.DeleteHelmRegistry(d.Id())
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	return diags
-}
-
-// resolveHelmIsPrivate resolves the single `isPrivate` API value from
-// whichever of `is_private` (deprecated) or `is_synchronization` the
-// practitioner is actually setting in this apply. `is_synchronization` is the
-// *inverse* of isPrivate (Palette only synchronizes public registries), not
-// an alias of it, so we cannot fall back to an OR across both Get() values
-// the way an equality mapping could.
-//
-// GetOkExists alone is not sufficient here: Read always mirrors the API's
-// isPrivate value into *both* attributes, so once a resource has been read
-// once, the attribute the practitioner never touches still carries a real,
-// non-null value forward from prior state. GetOkExists cannot tell that
-// carried-forward value apart from one actually present in this apply's
-// config, so it kept treating is_synchronization's stale mirrored value as
-// authoritative even on updates that only changed is_private — silently
-// ignoring is_private edits on every existing resource.
-//
-// HasChange compares old state against the new plan for one specific key, so
-// a value merely carried forward unchanged does not fool it; it correctly
-// identifies which of the two attributes the practitioner is editing. Its own
-// blind spot is a value explicitly configured to the same value as the
-// schema default (no visible change to detect) — GetOkExists still handles
-// that correctly, so it's kept as a fallback restricted to brand new
-// resources (Id() == ""), where it was already proven reliable.
-func resolveHelmIsPrivate(d *schema.ResourceData) bool {
-	if d.HasChange("is_synchronization") && !d.HasChange("is_private") {
-		return !d.Get("is_synchronization").(bool)
-	}
-	if d.Id() == "" {
-		if v, ok := d.GetOkExists("is_synchronization"); ok {
-			return !v.(bool)
-		}
-	}
-	return d.Get("is_private").(bool)
-}
-
-func toRegistryEntityHelm(d *schema.ResourceData) *models.V1HelmRegistryEntity {
-	endpoint := d.Get("endpoint").(string)
-	isPrivate := resolveHelmIsPrivate(d)
-	config := d.Get("credentials").([]interface{})[0].(map[string]interface{})
-	return &models.V1HelmRegistryEntity{
-		Metadata: &models.V1ObjectMeta{
-			Name: d.Get("name").(string),
-		},
-		Spec: &models.V1HelmRegistrySpecEntity{
-			Name:      d.Get("name").(string),
-			Auth:      toRegistryHelmCredential(config),
-			Endpoint:  &endpoint,
-			IsPrivate: isPrivate,
-		},
-	}
-}
-
-func toRegistryHelm(d *schema.ResourceData) *models.V1HelmRegistry {
-	endpoint := d.Get("endpoint").(string)
-	isPrivate := resolveHelmIsPrivate(d)
-	config := d.Get("credentials").([]interface{})[0].(map[string]interface{})
-	return &models.V1HelmRegistry{
-		Metadata: &models.V1ObjectMeta{
-			Name: d.Get("name").(string),
-		},
+	endpoint := plan.Endpoint.ValueString()
+	// A failed update returns without saving, so Terraform keeps the prior state.
+	if err := c.UpdateHelmRegistry(uid, &models.V1HelmRegistry{
+		Metadata: &models.V1ObjectMeta{Name: plan.Name.ValueString()},
 		Spec: &models.V1HelmRegistrySpec{
-			Name:      d.Get("name").(string),
-			Auth:      toRegistryHelmCredential(config),
+			Name:      plan.Name.ValueString(),
+			Auth:      auth,
 			Endpoint:  &endpoint,
 			IsPrivate: isPrivate,
 		},
+	}); err != nil {
+		addAPIError(&resp.Diagnostics, err)
+		return
+	}
+
+	plan.ID = state.ID
+	plan.IsPrivate = types.BoolValue(isPrivate)
+	plan.IsSynchronization = types.BoolValue(!isPrivate)
+	if plan.WaitForSync.ValueBool() {
+		d, _ := helmRegistrySyncWaiter(c, uid).wait(ctx, timeout)
+		resp.Diagnostics.Append(d...)
+	}
+	resp.Diagnostics.Append(saveExplicitEmpty(ctx, resp.Private, plan.refreshedOptionals(ctx))...)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+func (r *helmRegistryResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var state helmRegistryModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+	_, diags := state.Timeouts.Delete(ctx, helmRegistryOperationTimeout)
+	resp.Diagnostics.Append(diags...)
+
+	if err := r.client("tenant").DeleteHelmRegistry(state.ID.ValueString()); err != nil {
+		addAPIError(&resp.Diagnostics, err)
 	}
 }
 
-func toRegistryHelmCredential(regCred map[string]interface{}) *models.V1RegistryAuth {
-	auth := &models.V1RegistryAuth{
-		Type: "noAuth",
+// ImportState accepts a Helm registry UID or name.
+func (r *helmRegistryResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if !r.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+	c := r.client("tenant")
+
+	importID := req.ID
+	if importID == "" {
+		resp.Diagnostics.AddError("helm registry import ID or name is required", "")
+		return
 	}
 
-	switch regCred["credential_type"].(string) {
+	// Try to get by UID first.
+	registry, err := c.GetHelmRegistry(importID)
+	uid := importID
+	if err != nil {
+		if !herr.IsNotFound(err) {
+			resp.Diagnostics.AddError(fmt.Sprintf("unable to retrieve Helm registry '%s': %s", importID, err), "")
+			return
+		}
+		registry = nil
+	}
+	if registry == nil {
+		// Not found by UID, so try the name.
+		var nameErr error
+		registry, nameErr = c.GetHelmRegistryByName(importID)
+		if nameErr != nil {
+			resp.Diagnostics.AddError(fmt.Sprintf("unable to retrieve Helm registry by name or id '%s': %s", importID, nameErr), "")
+			return
+		}
+		if registry == nil || registry.Metadata == nil {
+			resp.Diagnostics.AddError(fmt.Sprintf("helm registry '%s' not found", importID), "")
+			return
+		}
+		uid = registry.Metadata.UID
+		if uid == "" {
+			resp.Diagnostics.AddError(fmt.Sprintf("helm registry with name '%s' found but has no UID", importID), "")
+			return
+		}
+	}
+
+	// Terraform reads the registry after this, to fill in the rest of the state.
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), uid)...)
+}
+
+// refreshedOptionals are the optional attributes that Read refreshes from Palette.
+func (m helmRegistryModel) refreshedOptionals(ctx context.Context) map[string]attr.Value {
+	creds, ok, _ := firstElement[helmCredentialsModel](ctx, m.Credentials)
+	if !ok {
+		return nil
+	}
+	return mergeAttrValues(
+		map[string]attr.Value{"credentials.username": creds.Username},
+		registryTLSExplicit(ctx, creds.TLSConfig),
+	)
+}
+
+// helmRegistryAuth builds the authentication of the API from the credentials block.
+func helmRegistryAuth(ctx context.Context, plan helmRegistryModel) (*models.V1RegistryAuth, diag.Diagnostics) {
+	creds, _, diags := firstElement[helmCredentialsModel](ctx, plan.Credentials)
+	auth := &models.V1RegistryAuth{Type: "noAuth"}
+	switch creds.CredentialType.ValueString() {
 	case "basic":
 		auth.Type = "basic"
-		auth.Username = regCred["username"].(string)
-		auth.Password = strfmt.Password(regCred["password"].(string))
+		auth.Username = creds.Username.ValueString()
+		auth.Password = strfmt.Password(creds.Password.ValueString())
 	case "token":
 		auth.Type = "token"
-		auth.Username = regCred["username"].(string)
-		auth.Token = strfmt.Password(regCred["token"].(string))
+		auth.Username = creds.Username.ValueString()
+		auth.Token = strfmt.Password(creds.Token.ValueString())
 	}
-
 	// TLS is only sent when configured, so existing configs are unaffected.
-	if tlsCfg, ok := regCred["tls_config"].([]interface{}); ok && len(tlsCfg) > 0 && tlsCfg[0] != nil {
-		tlsMap := tlsCfg[0].(map[string]interface{})
-		auth.TLS = &models.V1TLSConfiguration{
-			Enabled:            tlsMap["enabled"].(bool),
-			Ca:                 tlsMap["ca"].(string),
-			Certificate:        tlsMap["certificate"].(string),
-			Key:                tlsMap["key"].(string),
-			InsecureSkipVerify: tlsMap["insecure_skip_verify"].(bool),
-		}
-	}
-
-	return auth
+	tls, d := registryTLSToAPI(ctx, creds.TLSConfig)
+	auth.TLS = tls
+	return auth, append(diags, d...)
 }
 
-// waitForRegistrySync waits for a Helm registry to complete its synchronization
-func waitForRegistrySync(ctx context.Context, d *schema.ResourceData, uid string, diags diag.Diagnostics, c *client.V1Client, timeoutType string) (diag.Diagnostics, bool) {
-	stateConf := &retry.StateChangeConf{
-		Pending: []string{
-			"InProgress",
-			"Pending",
-			"Unknown",
-			"", // Handle empty status as pending
-		},
-		Target: []string{
-			"Success",
-			"Completed",
-		},
-		Refresh:    resourceRegistrySyncRefreshFunc(c, uid),
-		Timeout:    d.Timeout(timeoutType) - 1*time.Minute,
-		MinTimeout: 10 * time.Second,
-		Delay:      resolveWaitDelay(30 * time.Second),
+func helmRegistrySyncWaiter(c *client.V1Client, uid string) registrySyncWaiter {
+	return registrySyncWaiter{
+		label:          "Helm",
+		refresh:        resourceRegistrySyncRefreshFunc(c, uid),
+		status:         func() (*models.V1RegistrySyncStatus, error) { return c.GetHelmRegistrySyncStatus(uid) },
+		failureIsError: true,
 	}
-
-	// Wait, catching any errors
-	_, err := stateConf.WaitForStateContext(ctx)
-	if err != nil {
-		// Handle timeout errors gracefully
-		var timeoutErr *retry.TimeoutError
-		if errors.As(err, &timeoutErr) {
-			log.Printf("waitForRegistrySync: timeout occurred, returning warning instead of error")
-
-			// Get current sync status for warning message
-			syncStatus, statusErr := c.GetHelmRegistrySyncStatus(uid)
-			currentStatus := timeoutErr.LastState
-			statusMessage := ""
-
-			if statusErr == nil && syncStatus != nil {
-				if syncStatus.Status != "" {
-					currentStatus = syncStatus.Status
-				}
-				if syncStatus.Message != "" {
-					statusMessage = fmt.Sprintf(" Message: %s", syncStatus.Message)
-				}
-			}
-
-			if currentStatus == "" {
-				currentStatus = "Unknown"
-			}
-
-			// Return warning instead of error for timeout
-			diags = append(diags, diag.Diagnostic{
-				Severity: diag.Warning,
-				Summary:  "Helm registry sync timeout",
-				Detail: fmt.Sprintf(
-					"Helm registry synchronization timed out after waiting for %v. Current sync status is '%s'.%s "+
-						"The registry sync may still be in progress and could eventually complete successfully. "+
-						"You may need to increase the timeout or wait for the sync to complete manually.",
-					d.Timeout(timeoutType)-1*time.Minute, currentStatus, statusMessage),
-			})
-			return diags, false
-		}
-
-		// Check if this is a sync failure (not a timeout or API error)
-		// Get current sync status to provide detailed error information
-		syncStatus, statusErr := c.GetHelmRegistrySyncStatus(uid)
-		if statusErr == nil && syncStatus != nil {
-			status := syncStatus.Status
-			// Check if the sync explicitly failed
-			if status == "Failed" || status == "Error" || status == "failed" || status == "error" {
-				log.Printf("waitForRegistrySync: registry sync failed with status: %s", status)
-				errorDetail := fmt.Sprintf("Helm registry synchronization failed with status '%s'.", status)
-				if syncStatus.Message != "" {
-					errorDetail += fmt.Sprintf("\n\nError details: %s", syncStatus.Message)
-				}
-				errorDetail += "\n\nPlease check the registry configuration (endpoint, credentials) and try again."
-
-				diags = append(diags, diag.Diagnostic{
-					Severity: diag.Error,
-					Summary:  "Helm registry sync failed",
-					Detail:   errorDetail,
-				})
-				return diags, true
-			}
-		}
-
-		// For other non-timeout errors (API errors, network issues, etc.), return the original error
-		log.Printf("waitForRegistrySync: unexpected error: %v", err)
-		return diag.FromErr(err), true
-	}
-	return nil, false
 }
 
 // resourceRegistrySyncRefreshFunc returns a retry.StateRefreshFunc that checks the sync status of a Helm registry

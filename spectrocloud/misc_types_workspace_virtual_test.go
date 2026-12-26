@@ -37,25 +37,6 @@ func TestTypesVal(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// resourceMacrosImport (0%)
-// ---------------------------------------------------------------------------
-
-func TestResourceMacrosImport_InvalidID(t *testing.T) {
-	d := resourceMacros().TestResourceData()
-	d.SetId("no-colon")
-	_, err := resourceMacrosImport(context.Background(), d, unitTestMockAPIClient)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "import ID must be in the format")
-}
-
-func TestResourceMacrosImport_InvalidContext(t *testing.T) {
-	d := resourceMacros().TestResourceData()
-	d.SetId("uid:bogus")
-	_, err := resourceMacrosImport(context.Background(), d, unitTestMockAPIClient)
-	require.Error(t, err)
-}
-
-// ---------------------------------------------------------------------------
 // toUpdateWorkspaceNamespaces (0%)
 // ---------------------------------------------------------------------------
 

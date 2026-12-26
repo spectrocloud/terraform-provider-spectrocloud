@@ -3,40 +3,78 @@ package spectrocloud
 import (
 	"context"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 )
 
-func dataSourceWorkspace() *schema.Resource {
-	return &schema.Resource{
-		ReadContext: dataSourceWorkspaceRead,
-		Description: "Data source for looking up a Spectro Cloud workspace by name.",
+var (
+	_ datasource.DataSource              = &workspaceDataSource{}
+	_ datasource.DataSourceWithConfigure = &workspaceDataSource{}
+)
 
-		Schema: map[string]*schema.Schema{
-			"name": {
-				Type:        schema.TypeString,
+// NewWorkspaceDataSource returns the spectrocloud_workspace data source.
+func NewWorkspaceDataSource() datasource.DataSource {
+	return &workspaceDataSource{}
+}
+
+type workspaceDataSource struct {
+	frameworkDataSource
+}
+
+type workspaceDataSourceModel struct {
+	ID   types.String `tfsdk:"id"`
+	Name types.String `tfsdk:"name"`
+}
+
+func (d *workspaceDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_workspace"
+}
+
+func (d *workspaceDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		Description: "Data source for looking up a Spectro Cloud workspace by name.",
+		Attributes: map[string]schema.Attribute{
+			// The SDK v2 provider added `id` to every schema, as optional and computed.
+			"id": schema.StringAttribute{
+				Computed: true,
+				Optional: true,
+			},
+			"name": schema.StringAttribute{
 				Required:    true,
-				ForceNew:    true,
 				Description: "Name of the workspace to look up.",
 			},
 		},
 	}
 }
 
-func dataSourceWorkspaceRead(_ context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	c := getV1ClientWithResourceContext(m, "")
-	var diags diag.Diagnostics
-	if name, okName := d.GetOk("name"); okName {
-		workspace, err := c.GetWorkspaceByName(name.(string))
-		if err != nil {
-			return handleReadError(d, err, diags)
-		}
-		if workspace != nil {
-			d.SetId(workspace.Metadata.UID)
-			if err := d.Set("name", workspace.Metadata.Name); err != nil {
-				return diag.FromErr(err)
-			}
-		}
+func (d *workspaceDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
+	d.configure(req, resp)
+}
+
+func (d *workspaceDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	var cfg workspaceDataSourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() || !d.providerConfigured(&resp.Diagnostics) {
+		return
 	}
-	return diags
+
+	name := cfg.Name.ValueString()
+	if name == "" {
+		noResult(ctx, resp)
+		return
+	}
+	workspace, err := d.client("").GetWorkspaceByName(name)
+	if err != nil {
+		readFailed(ctx, resp, err)
+		return
+	}
+	if workspace == nil {
+		noResult(ctx, resp)
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &workspaceDataSourceModel{
+		ID:   types.StringValue(workspace.Metadata.UID),
+		Name: types.StringValue(workspace.Metadata.Name),
+	})...)
 }

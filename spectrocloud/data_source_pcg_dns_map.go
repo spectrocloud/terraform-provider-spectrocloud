@@ -3,35 +3,62 @@ package spectrocloud
 import (
 	"context"
 	"fmt"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
 )
 
-func dataSourcePrivateCloudGatewayDNSMap() *schema.Resource {
-	return &schema.Resource{
-		ReadContext: dataSourceDNSMapRead,
-		Description: "Data source for looking up private cloud gateway DNS mappings.",
+var (
+	_ datasource.DataSource              = &pcgDNSMapDataSource{}
+	_ datasource.DataSourceWithConfigure = &pcgDNSMapDataSource{}
+)
 
-		Schema: map[string]*schema.Schema{
-			"search_domain_name": {
-				Type:        schema.TypeString,
+// NewPCGDNSMapDataSource returns the spectrocloud_privatecloudgateway_dns_map data source.
+func NewPCGDNSMapDataSource() datasource.DataSource {
+	return &pcgDNSMapDataSource{}
+}
+
+type pcgDNSMapDataSource struct {
+	frameworkDataSource
+}
+
+type pcgDNSMapDataSourceModel struct {
+	ID                    types.String `tfsdk:"id"`
+	SearchDomainName      types.String `tfsdk:"search_domain_name"`
+	Network               types.String `tfsdk:"network"`
+	DataCenter            types.String `tfsdk:"data_center"`
+	PrivateCloudGatewayID types.String `tfsdk:"private_cloud_gateway_id"`
+}
+
+func (d *pcgDNSMapDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_privatecloudgateway_dns_map"
+}
+
+func (d *pcgDNSMapDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		Description: "Data source for looking up private cloud gateway DNS mappings.",
+		Attributes: map[string]schema.Attribute{
+			// The SDK v2 provider added `id` to every schema, as optional and computed.
+			"id": schema.StringAttribute{
+				Optional: true,
+				Computed: true,
+			},
+			"search_domain_name": schema.StringAttribute{
 				Required:    true,
 				Description: "The domain name used for DNS search queries within the private cloud.",
 			},
-			"network": {
-				Type:        schema.TypeString,
+			"network": schema.StringAttribute{
 				Optional:    true,
 				Computed:    true,
 				Description: "The network to which the private cloud gateway is mapped.",
 			},
-			"data_center": {
-				Type:        schema.TypeString,
+			"data_center": schema.StringAttribute{
 				Computed:    true,
 				Description: "The data center in which the private cloud resides.",
 			},
-			"private_cloud_gateway_id": {
-				Type:        schema.TypeString,
+			"private_cloud_gateway_id": schema.StringAttribute{
 				Required:    true,
 				Description: "The ID of the private cloud gateway.",
 			},
@@ -39,77 +66,62 @@ func dataSourcePrivateCloudGatewayDNSMap() *schema.Resource {
 	}
 }
 
-func dataSourceDNSMapRead(_ context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	var diags diag.Diagnostics
-
-	c := getV1ClientWithResourceContext(m, "tenant")
-	pcgUID := d.Get("private_cloud_gateway_id").(string)
-	name := d.Get("search_domain_name").(string)
-	network := d.Get("network").(string)
-
-	DNSMappings, err := c.GetVsphereDNSMappingsByPCGId(pcgUID)
-	if err != nil {
-		return handleReadError(d, err, diags)
-	}
-	if len(DNSMappings.Items) == 0 {
-		err := fmt.Errorf("ResourceNotFound: No DNS Mapping identified in private_cloud_gateway_id - `%s`", name)
-		return handleReadError(d, err, diags)
-	}
-	matchDNSMap := &models.V1VsphereDNSMappings{}
-	for _, dnsMap := range DNSMappings.Items {
-		if name == *dnsMap.Spec.DNSName {
-			if network != "" {
-				if network == *dnsMap.Spec.Network {
-					matchDNSMap.Items = append(matchDNSMap.Items, dnsMap)
-				}
-			} else {
-				matchDNSMap.Items = append(matchDNSMap.Items, dnsMap)
-			}
-		}
-	}
-	if len(matchDNSMap.Items) == 0 {
-		err := fmt.Errorf("error: No DNS Map identified for name `%s` and network `%s`. Kindly re-try with up valid `name` and `network`", name, network)
-		return diag.FromErr(err)
-	} else if len(matchDNSMap.Items) == 1 {
-		err := setBackDNSMap(matchDNSMap.Items[0], d)
-		if err != nil {
-			return diag.FromErr(err)
-		}
-	} else if len(matchDNSMap.Items) > 1 {
-		if network == "" {
-			err := fmt.Errorf("error: more than 1 DNS Mapping identified for name `%s`. Kindly try setting up `network` and try again", name)
-			return diag.FromErr(err)
-		} else {
-			for _, dns := range matchDNSMap.Items {
-				if network == *dns.Spec.Network {
-					err = setBackDNSMap(dns, d)
-					if err != nil {
-						return diag.FromErr(err)
-					}
-				}
-			}
-		}
-	}
-	return diags
+func (d *pcgDNSMapDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
+	d.configure(req, resp)
 }
 
-func setBackDNSMap(dnsMap *models.V1VsphereDNSMapping, d *schema.ResourceData) error {
-	d.SetId(dnsMap.Metadata.UID)
-	err := d.Set("private_cloud_gateway_id", dnsMap.Spec.PrivateGatewayUID)
-	if err != nil {
-		return err
+func (d *pcgDNSMapDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	var cfg pcgDNSMapDataSourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() || !d.providerConfigured(&resp.Diagnostics) {
+		return
 	}
-	err = d.Set("search_domain_name", dnsMap.Spec.DNSName)
+
+	pcgUID := cfg.PrivateCloudGatewayID.ValueString()
+	name := cfg.SearchDomainName.ValueString()
+	network := cfg.Network.ValueString()
+
+	mappings, err := d.client("tenant").GetVsphereDNSMappingsByPCGId(pcgUID)
 	if err != nil {
-		return err
+		readFailed(ctx, resp, err)
+		return
 	}
-	err = d.Set("network", dnsMap.Spec.Network)
-	if err != nil {
-		return err
+	if len(mappings.Items) == 0 {
+		// The SDK v2 data source reported this as an error and used the DNS name, not the gateway, in the message.
+		resp.Diagnostics.AddError(fmt.Sprintf("ResourceNotFound: No DNS Mapping identified in private_cloud_gateway_id - `%s`", name), "")
+		return
 	}
-	err = d.Set("data_center", dnsMap.Spec.Datacenter)
-	if err != nil {
-		return err
+
+	var matches []*models.V1VsphereDNSMapping
+	for _, m := range mappings.Items {
+		if m.Spec == nil || m.Spec.DNSName == nil || name != *m.Spec.DNSName {
+			continue
+		}
+		if network == "" || (m.Spec.Network != nil && network == *m.Spec.Network) {
+			matches = append(matches, m)
+		}
 	}
-	return nil
+
+	var match *models.V1VsphereDNSMapping
+	switch {
+	case len(matches) == 0:
+		resp.Diagnostics.AddError(fmt.Sprintf("error: No DNS Map identified for name `%s` and network `%s`. Kindly re-try with up valid `name` and `network`", name, network), "")
+		return
+	case len(matches) == 1:
+		match = matches[0]
+	case network == "":
+		resp.Diagnostics.AddError(fmt.Sprintf("error: more than 1 DNS Mapping identified for name `%s`. Kindly try setting up `network` and try again", name), "")
+		return
+	default:
+		// Several mappings share the name and network; the last one is used.
+		match = matches[len(matches)-1]
+	}
+
+	resp.Diagnostics.Append(resp.State.Set(ctx, &pcgDNSMapDataSourceModel{
+		ID:                    types.StringValue(match.Metadata.UID),
+		SearchDomainName:      types.StringPointerValue(match.Spec.DNSName),
+		Network:               types.StringPointerValue(match.Spec.Network),
+		DataCenter:            types.StringPointerValue(match.Spec.Datacenter),
+		PrivateCloudGatewayID: types.StringPointerValue(match.Spec.PrivateGatewayUID),
+	})...)
 }

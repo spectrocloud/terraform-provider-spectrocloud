@@ -65,17 +65,3 @@ func TestResourcePCGIPPoolImport_ValidID(t *testing.T) {
 	d.SetId("test-pcg-uid:test-ippool-uid")
 	_, _ = resourcePrivateCloudGatewayIpPoolImport(context.Background(), d, unitTestMockAPIClient)
 }
-
-func TestResourceRegistryOciImport_ValidID(t *testing.T) {
-	defer func() { _ = recover() }()
-	d := resourceRegistryOciEcr().TestResourceData()
-	d.SetId("test-registry-uid")
-	_, _ = resourceRegistryOciImport(context.Background(), d, unitTestMockAPIClient)
-}
-
-func TestResourceRegistryHelmImport_ValidID(t *testing.T) {
-	defer func() { _ = recover() }()
-	d := resourceRegistryHelm().TestResourceData()
-	d.SetId("test-registry-uid")
-	_, _ = resourceRegistryHelmImport(context.Background(), d, unitTestMockAPIClient)
-}

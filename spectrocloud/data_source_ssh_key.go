@@ -3,42 +3,67 @@ package spectrocloud
 import (
 	"context"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
 )
 
-func dataSourceSSHKey() *schema.Resource {
-	return &schema.Resource{
-		ReadContext: dataSourceSSHKeyRead,
-		Description: "The SSH key data source allows you to retrieve information about SSH keys in Palette.",
+var (
+	_ datasource.DataSource              = &sshKeyDataSource{}
+	_ datasource.DataSourceWithConfigure = &sshKeyDataSource{}
+)
 
-		Schema: map[string]*schema.Schema{
-			"id": {
-				Type:          schema.TypeString,
-				Computed:      true,
-				Optional:      true,
-				ConflictsWith: []string{"name"},
-				Description:   "The Id of the SSH key resource.",
+// defaultSSHKeyContext is the context used when none is configured. Data source
+// schemas in the Framework have no Default, so it is applied in Read.
+const defaultSSHKeyContext = "project"
+
+// NewSSHKeyDataSource returns the spectrocloud_ssh_key data source.
+func NewSSHKeyDataSource() datasource.DataSource {
+	return &sshKeyDataSource{}
+}
+
+type sshKeyDataSource struct {
+	frameworkDataSource
+}
+
+type sshKeyDataSourceModel struct {
+	ID      types.String `tfsdk:"id"`
+	Name    types.String `tfsdk:"name"`
+	SSHKey  types.String `tfsdk:"ssh_key"`
+	Context types.String `tfsdk:"context"`
+}
+
+func (d *sshKeyDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_ssh_key"
+}
+
+func (d *sshKeyDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		Description: "The SSH key data source allows you to retrieve information about SSH keys in Palette.",
+		Attributes: map[string]schema.Attribute{
+			"id": schema.StringAttribute{
+				Computed:    true,
+				Optional:    true,
+				Description: "The Id of the SSH key resource.",
+				Validators:  []validator.String{stringvalidator.ConflictsWith(path.MatchRoot("name"))},
 			},
-			"name": {
-				Type:        schema.TypeString,
+			"name": schema.StringAttribute{
 				Computed:    true,
 				Optional:    true,
 				Description: "The name of the SSH key resource.",
 			},
-			"ssh_key": {
-				Type:        schema.TypeString,
+			"ssh_key": schema.StringAttribute{
 				Computed:    true,
 				Sensitive:   true,
 				Description: "The SSH key value. This is the public key that was uploaded to Palette.",
 			},
-			"context": {
-				Type:         schema.TypeString,
-				Optional:     true,
-				Default:      "project",
-				ValidateFunc: validation.StringInSlice([]string{"project", "tenant"}, false),
+			"context": schema.StringAttribute{
+				Optional:   true,
+				Validators: []validator.String{stringvalidator.OneOf("project", "tenant")},
 				Description: "The context of the cluster profile. Allowed values are `project` or `tenant`. " +
 					"Default value is `project`. " + PROJECT_NAME_NUANCE,
 			},
@@ -46,36 +71,47 @@ func dataSourceSSHKey() *schema.Resource {
 	}
 }
 
-func dataSourceSSHKeyRead(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	sshKeyContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, sshKeyContext)
-	var diags diag.Diagnostics
-	id := d.Get("id").(string)
-	name := d.Get("name").(string)
+func (d *sshKeyDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
+	d.configure(req, resp)
+}
+
+func (d *sshKeyDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	var cfg sshKeyDataSourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() || !d.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+
+	sshKeyContext := defaultSSHKeyContext
+	if !cfg.Context.IsNull() {
+		sshKeyContext = cfg.Context.ValueString()
+	}
+	c := d.client(sshKeyContext)
+
 	var sshKey *models.V1UserAssetSSH
 	var err error
-	if id != "" {
-		sshKey, err = c.GetSSHKey(d.Id())
-		if err != nil {
-			return handleReadError(d, err, diags)
-		}
-	} else if name != "" {
+	switch id, name := cfg.ID.ValueString(), cfg.Name.ValueString(); {
+	case id != "":
+		sshKey, err = c.GetSSHKey(id)
+	case name != "":
 		sshKey, err = c.GetSSHKeyByName(name)
-		if err != nil {
-			return handleReadError(d, err, diags)
-		}
+	default:
+		resp.Diagnostics.AddError("Missing SSH key identifier", "Set `name` or `id` to look up an SSH key.")
+		return
 	}
 	if err != nil {
-		return diag.FromErr(err)
+		readFailed(ctx, resp, err)
+		return
 	}
-	d.SetId(sshKey.Metadata.UID)
-	err = d.Set("name", sshKey.Metadata.Name)
-	if err != nil {
-		return nil
+	if sshKey == nil {
+		noResult(ctx, resp)
+		return
 	}
-	err = d.Set("ssh_key", sshKey.Spec.PublicKey)
-	if err != nil {
-		return nil
-	}
-	return diags
+
+	resp.Diagnostics.Append(resp.State.Set(ctx, &sshKeyDataSourceModel{
+		ID:      types.StringValue(sshKey.Metadata.UID),
+		Name:    types.StringValue(sshKey.Metadata.Name),
+		SSHKey:  types.StringValue(sshKey.Spec.PublicKey),
+		Context: types.StringValue(sshKeyContext),
+	})...)
 }

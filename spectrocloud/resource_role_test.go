@@ -4,179 +4,135 @@ import (
 	"context"
 	"testing"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func TestToRole(t *testing.T) {
-	d := resourceRole().TestResourceData()
-	err := d.Set("name", "test-role")
-	if err != nil {
-		return
-	}
-	err = d.Set("type", "project")
-	if err != nil {
-		return
-	}
-	err = d.Set("permissions", []interface{}{"bbb"})
-	if err != nil {
-		return
-	}
-
-	role := toRole(d)
-
-	expected := &models.V1Role{
-		Metadata: &models.V1ObjectMeta{
-			Annotations: map[string]string{
-				"scope": "project",
-			},
-			Name: "test-role",
-		},
-		Spec: &models.V1RoleSpec{
-			Permissions: []string{"bbb"},
-			Scope:       models.V1Scope("project"),
-			Type:        "user",
-		},
-		Status: &models.V1RoleStatus{
-			IsEnabled: true,
-		},
-	}
-
-	assert.Equal(t, expected, role)
-}
-
-func TestFlattenRole(t *testing.T) {
-	d := schema.TestResourceDataRaw(t, map[string]*schema.Schema{
-		"name": {
-			Type:     schema.TypeString,
-			Required: true,
-		},
-		"type": {
-			Type:     schema.TypeString,
-			Required: true,
-		},
-		"permissions": {
-			Type:     schema.TypeSet,
-			Required: true,
-			Elem:     &schema.Schema{Type: schema.TypeString},
-		},
-	}, map[string]interface{}{})
-
-	role := &models.V1Role{
-		Metadata: &models.V1ObjectMeta{
-			Name: "test-role",
-		},
-		Spec: &models.V1RoleSpec{
-			Permissions: []string{"read", "write"},
-			Scope:       models.V1Scope("admin"),
-		},
-	}
-
-	err := flattenRole(d, role)
-	assert.NoError(t, err)
-	assert.Equal(t, "test-role", d.Get("name"))
-	assert.Equal(t, "admin", d.Get("type"))
-	assert.ElementsMatch(t, []interface{}{"read", "write"}, d.Get("permissions").(*schema.Set).List())
-}
-
-// ---------------------------------------------------------------------------
-// CRUD coverage
-// ---------------------------------------------------------------------------
-
-func prepareRoleResourceData() *schema.ResourceData {
-	d := resourceRole().TestResourceData()
-	_ = d.Set("name", "test-role")
-	_ = d.Set("type", "project")
-	_ = d.Set("permissions", []interface{}{"perm1", "perm2"})
-	return d
-}
-
-func TestResourceRoleCRUD(t *testing.T) {
-	testResourceCRUD(t, prepareRoleResourceData, unitTestMockAPIClient,
-		resourceRoleCreate, resourceRoleRead, resourceRoleUpdate, resourceRoleDelete)
-}
-
-func TestResourceRoleCRUDNegative(t *testing.T) {
-	t.Run("Create conflict", func(t *testing.T) {
-		testResourceCRUDNegative(t, "Create", prepareRoleResourceData,
-			unitTestMockAPINegativeClient,
-			resourceRoleCreate, resourceRoleRead, resourceRoleUpdate, resourceRoleDelete,
-			false, "already exists")
-	})
-
-	t.Run("Read NotFound clears id", func(t *testing.T) {
-		d := prepareRoleResourceData()
-		d.SetId("stale-uid")
-		diags := resourceRoleRead(context.Background(), d, unitTestMockAPINegativeClient)
-		assert.Empty(t, diags, "ResourceNotFound should be swallowed by handleReadError")
-		assert.Empty(t, d.Id(), "handleReadError should clear the ID on NotFound")
-	})
-
-	t.Run("Update failure", func(t *testing.T) {
-		testResourceCRUDNegative(t, "Update", prepareRoleResourceData,
-			unitTestMockAPINegativeClient,
-			resourceRoleCreate, resourceRoleRead, resourceRoleUpdate, resourceRoleDelete,
-			true, "Invalid role update")
-	})
-
-	t.Run("Delete failure", func(t *testing.T) {
-		testResourceCRUDNegative(t, "Delete", prepareRoleResourceData,
-			unitTestMockAPINegativeClient,
-			resourceRoleCreate, resourceRoleRead, resourceRoleUpdate, resourceRoleDelete,
-			true, "not found")
-	})
-}
-
-// TestConvertInterfaceSliceToStringSlice exercises the util's happy path
-// and its non-string branch (the second return value). Kept as its own
-// test since the function's sole caller — toRole — silently discards
-// the error today (see resource_role.go line 154), so any regression
-// there wouldn't show up in CRUD tests.
-func TestConvertInterfaceSliceToStringSlice(t *testing.T) {
-	t.Run("all strings", func(t *testing.T) {
-		got, err := convertInterfaceSliceToStringSlice([]interface{}{"a", "b", "c"})
-		require.NoError(t, err)
-		assert.Equal(t, []string{"a", "b", "c"}, got)
-	})
-
-	t.Run("non-string errors", func(t *testing.T) {
-		_, err := convertInterfaceSliceToStringSlice([]interface{}{"a", 42})
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "not a string")
-	})
-
-	t.Run("empty input returns nil slice", func(t *testing.T) {
-		got, err := convertInterfaceSliceToStringSlice([]interface{}{})
-		require.NoError(t, err)
-		assert.Nil(t, got, "no elements → nil, per current append-based implementation")
-	})
-}
-
-func TestResourceRoleImport(t *testing.T) {
-	t.Run("empty id errors", func(t *testing.T) {
-		d := resourceRole().TestResourceData()
-		d.SetId("")
-		_, err := resourceRoleImport(context.Background(), d, unitTestMockAPIClient)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "required")
-	})
-
-	t.Run("uid lookup succeeds", func(t *testing.T) {
-		d := resourceRole().TestResourceData()
-		d.SetId(mockRoleUIDForTest)
-		got, err := resourceRoleImport(context.Background(), d, unitTestMockAPIClient)
-		require.NoError(t, err)
-		require.Len(t, got, 1)
-		assert.Equal(t, mockRoleUIDForTest, got[0].Id())
-		assert.Equal(t, "test-role", got[0].Get("name"))
-	})
-}
-
-// mockRoleUIDForTest mirrors the constant defined in
-// tests/mockApiServer/routes/mockRole.go. Duplicating it here (rather
-// than reaching across the package boundary) keeps this test file
-// self-contained; if the mock's UID changes, the assertion here will
-// visibly break in the same PR.
+// mockRoleUIDForTest mirrors the constant defined in tests/mockApiServer/routes/mockRole.go.
 const mockRoleUIDForTest = "test-role-uid"
+
+func newRoleHarness(t *testing.T, meta any) *resourceHarness {
+	return newResourceHarness(t, NewRoleResource(), meta)
+}
+
+func roleConfig(extra map[string]tftypes.Value) map[string]tftypes.Value {
+	config := map[string]tftypes.Value{
+		"name": strVal("test-role"), "type": strVal("project"), "permissions": setOfStrings("perm1", "perm2"),
+	}
+	for k, v := range extra {
+		config[k] = v
+	}
+	return config
+}
+
+func roleState(h *resourceHarness) tftypes.Value {
+	return h.value(map[string]tftypes.Value{
+		"id": strVal(mockRoleUIDForTest), "name": strVal("old"), "type": strVal("tenant"), "permissions": setOfStrings("old-perm"),
+	})
+}
+
+func TestRoleEntity(t *testing.T) {
+	ctx := context.Background()
+	role, diags := roleEntity(ctx, roleResourceModel{
+		Name: types.StringValue("test-role"), Type: types.StringValue("project"),
+		Permissions: types.SetValueMust(types.StringType, []attr.Value{types.StringValue("bbb")}),
+	})
+	require.False(t, diags.HasError())
+	assert.Equal(t, &models.V1Role{
+		Metadata: &models.V1ObjectMeta{Annotations: map[string]string{"scope": "project"}, Name: "test-role"},
+		Spec:     &models.V1RoleSpec{Permissions: []string{"bbb"}, Scope: models.V1Scope("project"), Type: "user"},
+		Status:   &models.V1RoleStatus{IsEnabled: true},
+	}, role)
+}
+
+func TestRoleSchema(t *testing.T) {
+	var meta resource.MetadataResponse
+	NewRoleResource().Metadata(context.Background(), resource.MetadataRequest{ProviderTypeName: "spectrocloud"}, &meta)
+	assert.Equal(t, "spectrocloud_role", meta.TypeName)
+
+	h := newRoleHarness(t, nil)
+	assert.Equal(t, int64(2), h.schema.Schema.Version, "the schema version is kept from SDK v2")
+	assert.True(t, h.schema.Schema.Attributes["type"].IsComputed(), "type defaults, so it is computed")
+	assert.Contains(t, h.schema.Schema.Blocks, "timeouts")
+}
+
+func TestRoleCreate(t *testing.T) {
+	h := newRoleHarness(t, unitTestMockAPIClient)
+	resp := h.create(roleConfig(nil))
+	requireNoResourceDiags(t, resp.Diagnostics)
+	assert.Equal(t, mockRoleUIDForTest, attrString(t, resp.State, "id"))
+	assert.Equal(t, "test-role", attrString(t, resp.State, "name"))
+	assert.ElementsMatch(t, []string{"perm1", "perm2"}, attrStrings(t, resp.State, "permissions"))
+}
+
+func TestRoleCreateConflict(t *testing.T) {
+	h := newRoleHarness(t, unitTestMockAPINegativeClient)
+	resp := h.create(roleConfig(nil))
+	require.True(t, resp.Diagnostics.HasError())
+	assert.Contains(t, resp.Diagnostics[0].Summary(), "already exists")
+	assert.True(t, resp.State.Raw.IsNull())
+}
+
+func TestRoleRead(t *testing.T) {
+	h := newRoleHarness(t, unitTestMockAPIClient)
+	resp := h.read(roleState(h))
+	requireNoResourceDiags(t, resp.Diagnostics)
+	assert.Equal(t, "test-role", attrString(t, resp.State, "name"))
+	assert.Equal(t, "project", attrString(t, resp.State, "type"))
+	assert.ElementsMatch(t, []string{"perm1", "perm2"}, attrStrings(t, resp.State, "permissions"))
+}
+
+func TestRoleReadNotFoundRemovesResource(t *testing.T) {
+	h := newRoleHarness(t, unitTestMockAPINegativeClient)
+	resp := h.read(roleState(h))
+	requireNoResourceDiags(t, resp.Diagnostics)
+	assert.True(t, resp.State.Raw.IsNull(), "a role deleted outside Terraform is planned for creation again")
+}
+
+func TestRoleUpdateAndDelete(t *testing.T) {
+	h := newRoleHarness(t, unitTestMockAPIClient)
+	state := roleState(h)
+	upd := h.update(roleConfig(map[string]tftypes.Value{"permissions": setOfStrings("a", "b", "c")}), state)
+	requireNoResourceDiags(t, upd.Diagnostics)
+	assert.Equal(t, mockRoleUIDForTest, attrString(t, upd.State, "id"))
+	assert.ElementsMatch(t, []string{"a", "b", "c"}, attrStrings(t, upd.State, "permissions"))
+
+	requireNoResourceDiags(t, h.delete(state).Diagnostics)
+}
+
+func TestRoleUpdateAndDeleteErrors(t *testing.T) {
+	h := newRoleHarness(t, unitTestMockAPINegativeClient)
+	state := roleState(h)
+
+	upd := h.update(roleConfig(nil), state)
+	require.True(t, upd.Diagnostics.HasError())
+	assert.Contains(t, upd.Diagnostics[0].Summary(), "Invalid role update")
+	assert.Equal(t, "old", attrString(t, upd.State, "name"), "a failed update keeps the prior state")
+
+	del := h.delete(state)
+	require.True(t, del.Diagnostics.HasError())
+	assert.Contains(t, del.Diagnostics[0].Summary(), "not found")
+}
+
+func TestRoleImport(t *testing.T) {
+	h := newRoleHarness(t, unitTestMockAPIClient)
+
+	empty := h.importState("")
+	require.True(t, empty.Diagnostics.HasError())
+	assert.Contains(t, empty.Diagnostics[0].Summary(), "required")
+
+	byUID := h.importState(mockRoleUIDForTest)
+	requireNoResourceDiags(t, byUID.Diagnostics)
+	assert.Equal(t, mockRoleUIDForTest, attrString(t, byUID.State, "id"))
+}
+
+func TestRoleImportNotFound(t *testing.T) {
+	h := newRoleHarness(t, unitTestMockAPINegativeClient)
+	resp := h.importState("missing")
+	assert.True(t, resp.Diagnostics.HasError())
+}

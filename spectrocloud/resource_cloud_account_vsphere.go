@@ -2,208 +2,198 @@ package spectrocloud
 
 import (
 	"context"
-	"fmt"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
-	"github.com/spectrocloud/terraform-provider-spectrocloud/types"
+	"github.com/spectrocloud/palette-sdk-go/client/herr"
 )
 
-const OverlordUID = "overlordUid"
+var (
+	_ resource.Resource                = &cloudAccountVsphereResource{}
+	_ resource.ResourceWithConfigure   = &cloudAccountVsphereResource{}
+	_ resource.ResourceWithImportState = &cloudAccountVsphereResource{}
+)
 
-func resourceCloudAccountVsphere() *schema.Resource {
-	return &schema.Resource{
-		CreateContext: resourceCloudAccountVsphereCreate,
-		ReadContext:   resourceCloudAccountVsphereRead,
-		UpdateContext: resourceCloudAccountVsphereUpdate,
-		DeleteContext: resourceCloudAccountVsphereDelete,
-		Importer: &schema.ResourceImporter{
-			StateContext: resourceAccountVsphereImport,
-		},
+// NewCloudAccountVsphereResource returns the spectrocloud_cloudaccount_vsphere resource.
+func NewCloudAccountVsphereResource() resource.Resource {
+	return &cloudAccountVsphereResource{}
+}
+
+type cloudAccountVsphereResource struct {
+	frameworkResource
+}
+
+type cloudAccountVsphereResourceModel struct {
+	ID                         types.String `tfsdk:"id"`
+	Name                       types.String `tfsdk:"name"`
+	Context                    types.String `tfsdk:"context"`
+	PrivateCloudGatewayID      types.String `tfsdk:"private_cloud_gateway_id"`
+	VsphereVcenter             types.String `tfsdk:"vsphere_vcenter"`
+	VsphereUsername            types.String `tfsdk:"vsphere_username"`
+	VspherePassword            types.String `tfsdk:"vsphere_password"`
+	VsphereIgnoreInsecureError types.Bool   `tfsdk:"vsphere_ignore_insecure_error"`
+}
+
+func (r *cloudAccountVsphereResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_cloudaccount_vsphere"
+}
+
+func (r *cloudAccountVsphereResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
+	resp.Schema = schema.Schema{
 		Description: "A resource to manage a vSphere cloud account in Palette.",
-		Schema: map[string]*schema.Schema{
-			"name": {
-				Type:        schema.TypeString,
+		Attributes: map[string]schema.Attribute{
+			"id": resourceIDAttribute(),
+			"name": schema.StringAttribute{
 				Required:    true,
 				Description: "Name of the cloud account. This name is used to identify the cloud account in the Spectro Cloud UI.",
 			},
-			"context": {
-				Type:         schema.TypeString,
-				Optional:     true,
-				Default:      "project",
-				ValidateFunc: validation.StringInSlice([]string{"", "project", "tenant"}, false),
-				Description: "Context of the cloud account. Allowed values are `project` or `tenant`. " +
-					"Default value is `project`. " + PROJECT_NAME_NUANCE,
-			},
-			"private_cloud_gateway_id": {
-				Type:        schema.TypeString,
+			"context": accountContextAttribute("Context of the cloud account. Allowed values are `project` or `tenant`. " +
+				"Default value is `project`. " + PROJECT_NAME_NUANCE),
+			"private_cloud_gateway_id": schema.StringAttribute{
 				Required:    true,
 				Description: "ID of the private cloud gateway. This is the ID of the private cloud gateway that is used to connect to the vSphere cloud.",
 			},
-			"vsphere_vcenter": {
-				Type:        schema.TypeString,
+			"vsphere_vcenter": schema.StringAttribute{
 				Required:    true,
 				Description: "vCenter server address. This is the address of the vCenter server that is used to connect to the vSphere cloud.",
 			},
-			"vsphere_username": {
-				Type:        schema.TypeString,
+			"vsphere_username": schema.StringAttribute{
 				Required:    true,
 				Description: "Username of the vSphere cloud. This is the username of the vSphere cloud that is used to connect to the vSphere cloud.",
 			},
-			"vsphere_password": {
-				Type:        schema.TypeString,
+			"vsphere_password": schema.StringAttribute{
 				Required:    true,
 				Sensitive:   true,
 				Description: "Password of the vSphere cloud. This is the password of the vSphere cloud that is used to connect to the vSphere cloud.",
 			},
-			"vsphere_ignore_insecure_error": {
-				Type:        schema.TypeBool,
+			// SDK v2 stored the zero value (false) in state for this attribute when it was
+			// not configured. Defaulting it to false keeps that state free of a diff.
+			"vsphere_ignore_insecure_error": schema.BoolAttribute{
 				Optional:    true,
+				Computed:    true,
+				Default:     booldefault.StaticBool(false),
 				Description: "Ignore insecure error. This is a boolean value that indicates whether to ignore the insecure error or not. If not specified, the default value is false.",
 			},
 		},
 	}
 }
 
-func resourceCloudAccountVsphereCreate(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	resourceContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, resourceContext)
+func (r *cloudAccountVsphereResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
+	r.configure(req, resp)
+}
 
-	// Warning or errors can be collected in a slice type
-	var diags diag.Diagnostics
+func (r *cloudAccountVsphereResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	var plan cloudAccountVsphereResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
+	}
 
-	account := toVsphereAccount(d)
-
-	uid, err := c.CreateCloudAccountVsphere(account)
+	uid, err := r.client(accountContext(plan.Context)).CreateCloudAccountVsphere(vsphereAccountEntity("", plan))
 	if err != nil {
-		return diag.FromErr(err)
+		addAPIError(&resp.Diagnostics, err)
+		return
 	}
-
-	d.SetId(uid)
-
-	resourceCloudAccountVsphereRead(ctx, d, m)
-
-	return diags
+	plan.ID = types.StringValue(uid)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
-func resourceCloudAccountVsphereRead(_ context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	resourceContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, resourceContext)
+func (r *cloudAccountVsphereResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var state cloudAccountVsphereResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
+	}
 
-	var diags diag.Diagnostics
-
-	uid := d.Id()
-	account, err := c.GetCloudAccountVsphere(uid)
+	account, err := r.client(accountContext(state.Context)).GetCloudAccountVsphere(state.ID.ValueString())
 	if err != nil {
-		return handleReadError(d, err, diags)
-	} else if account == nil {
-		// Deleted - Terraform will recreate it
-		d.SetId("")
-		return diags
+		if herr.IsNotFound(err) {
+			resp.State.RemoveResource(ctx)
+			return
+		}
+		addAPIError(&resp.Diagnostics, err)
+		return
+	}
+	if account == nil {
+		resp.State.RemoveResource(ctx)
+		return
 	}
 
-	diagnostics, done := flattenVsphereCloudAccount(d, account)
-	if done {
-		return diagnostics
+	state.Name = types.StringValue(account.Metadata.Name)
+	if scope, ok := account.Metadata.Annotations["scope"]; ok {
+		state.Context = types.StringValue(scope)
 	}
-
-	return diags
+	state.PrivateCloudGatewayID = types.StringValue(account.Metadata.Annotations[OverlordUID])
+	if account.Spec != nil {
+		if account.Spec.VcenterServer != nil {
+			state.VsphereVcenter = types.StringValue(*account.Spec.VcenterServer)
+		}
+		if account.Spec.Username != nil {
+			state.VsphereUsername = types.StringValue(*account.Spec.Username)
+		}
+		state.VsphereIgnoreInsecureError = types.BoolValue(account.Spec.Insecure)
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
-func flattenVsphereCloudAccount(d *schema.ResourceData, account *models.V1VsphereAccount) (diag.Diagnostics, bool) {
-	if err := d.Set("name", account.Metadata.Name); err != nil {
-		return diag.FromErr(err), true
+func (r *cloudAccountVsphereResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan, state cloudAccountVsphereResourceModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
 	}
-	if err := d.Set("context", account.Metadata.Annotations["scope"]); err != nil {
-		return diag.FromErr(err), true
+
+	if err := r.client(accountContext(plan.Context)).UpdateCloudAccountVsphere(vsphereAccountEntity(state.ID.ValueString(), plan)); err != nil {
+		addAPIError(&resp.Diagnostics, err)
+		return
 	}
-	if err := d.Set("private_cloud_gateway_id", account.Metadata.Annotations[OverlordUID]); err != nil {
-		return diag.FromErr(err), true
-	}
-	if err := d.Set("vsphere_vcenter", *account.Spec.VcenterServer); err != nil {
-		return diag.FromErr(err), true
-	}
-	if err := d.Set("vsphere_username", *account.Spec.Username); err != nil {
-		return diag.FromErr(err), true
-	}
-	if err := d.Set("vsphere_ignore_insecure_error", account.Spec.Insecure); err != nil {
-		return diag.FromErr(err), true
-	}
-	return nil, false
+	plan.ID = state.ID
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
-func resourceCloudAccountVsphereUpdate(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	resourceContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, resourceContext)
+func (r *cloudAccountVsphereResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var state cloudAccountVsphereResourceModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+	if err := r.client(accountContext(state.Context)).DeleteCloudAccountVsphere(state.ID.ValueString()); err != nil {
+		addAPIError(&resp.Diagnostics, err)
+	}
+}
 
-	// Warning or errors can be collected in a slice type
-	var diags diag.Diagnostics
-
-	account := toVsphereAccount(d)
-
-	err := c.UpdateCloudAccountVsphere(account)
+func (r *cloudAccountVsphereResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if !r.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+	scope, _, err := parseAccountImportID(req.ID)
 	if err != nil {
-		return diag.FromErr(err)
+		resp.Diagnostics.AddError(err.Error(), "")
+		return
 	}
-
-	resourceCloudAccountVsphereRead(ctx, d, m)
-
-	return diags
+	importCloudAccountState(ctx, r.client(scope), "vsphere", req.ID, resp)
 }
 
-func resourceCloudAccountVsphereDelete(_ context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	resourceContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, resourceContext)
-
-	var diags diag.Diagnostics
-
-	cloudAccountID := d.Id()
-	err := c.DeleteCloudAccountVsphere(cloudAccountID)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	return diags
-}
-
-func toVsphereAccount(d *schema.ResourceData) *models.V1VsphereAccount {
-	account := &models.V1VsphereAccount{
+func vsphereAccountEntity(uid string, plan cloudAccountVsphereResourceModel) *models.V1VsphereAccount {
+	vcenter, username, password := plan.VsphereVcenter.ValueString(), plan.VsphereUsername.ValueString(), plan.VspherePassword.ValueString()
+	return &models.V1VsphereAccount{
 		Metadata: &models.V1ObjectMeta{
-			Name: d.Get("name").(string),
+			Name: plan.Name.ValueString(),
 			Annotations: map[string]string{
-				"scope":     d.Get("context").(string),
-				OverlordUID: d.Get("private_cloud_gateway_id").(string),
+				"scope":     plan.Context.ValueString(),
+				OverlordUID: plan.PrivateCloudGatewayID.ValueString(),
 			},
-			UID: d.Id(),
+			UID: uid,
 		},
 		Spec: &models.V1VsphereCloudAccount{
-			VcenterServer: types.Ptr(d.Get("vsphere_vcenter").(string)),
-			Username:      types.Ptr(d.Get("vsphere_username").(string)),
-			Password:      types.Ptr(d.Get("vsphere_password").(string)),
-			Insecure:      d.Get("vsphere_ignore_insecure_error").(bool),
+			VcenterServer: &vcenter,
+			Username:      &username,
+			Password:      &password,
+			Insecure:      plan.VsphereIgnoreInsecureError.ValueBool(),
 		},
 	}
-	return account
-}
-
-func resourceAccountVsphereImport(ctx context.Context, d *schema.ResourceData, m interface{}) ([]*schema.ResourceData, error) {
-	resourceContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, resourceContext)
-
-	err := GetCommonAccount(d, c, "vsphere")
-	if err != nil {
-		return nil, err
-	}
-
-	diags := resourceCloudAccountVsphereRead(ctx, d, m)
-	if diags.HasError() {
-		return nil, fmt.Errorf("could not read cluster for import: %v", diags)
-	}
-
-	// Return the resource data. In most cases, this method is only used to
-	// import one resource at a time, so you should return the resource data
-	// in a slice with a single element.
-	return []*schema.ResourceData{d}, nil
 }

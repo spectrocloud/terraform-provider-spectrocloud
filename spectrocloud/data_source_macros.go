@@ -4,45 +4,67 @@ import (
 	"context"
 	"fmt"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/datasource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
 )
 
-func dataSourceMacros() *schema.Resource {
-	return &schema.Resource{
-		ReadContext: dataSourceMacrosRead,
-		Description: "Use this data source to get the ID of a macros resource for use with terraform import.",
+var (
+	_ datasource.DataSource              = &macrosDataSource{}
+	_ datasource.DataSourceWithConfigure = &macrosDataSource{}
+)
 
-		Schema: map[string]*schema.Schema{
-			"context": {
-				Type:         schema.TypeString,
-				Optional:     true,
-				Default:      "tenant",
-				Description:  "The context to retrieve macros from. Valid values are `project` or `tenant`. Defaults to `tenant`.",
-				ValidateFunc: validation.StringInSlice([]string{"project", "tenant"}, false),
+// defaultMacrosContext is the context used when none is configured. Data source
+// schemas in the Framework have no Default, so it is applied in Read.
+const defaultMacrosContext = "tenant"
+
+// NewMacrosDataSource returns the spectrocloud_macros data source.
+func NewMacrosDataSource() datasource.DataSource {
+	return &macrosDataSource{}
+}
+
+type macrosDataSource struct {
+	frameworkDataSource
+}
+
+type macrosDataSourceModel struct {
+	Context    types.String `tfsdk:"context"`
+	MacrosMap  types.Map    `tfsdk:"macros_map"`
+	MacroName  types.String `tfsdk:"macro_name"`
+	MacroValue types.String `tfsdk:"macro_value"`
+	ID         types.String `tfsdk:"id"`
+}
+
+func (d *macrosDataSource) Metadata(_ context.Context, req datasource.MetadataRequest, resp *datasource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_macros"
+}
+
+func (d *macrosDataSource) Schema(_ context.Context, _ datasource.SchemaRequest, resp *datasource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		Description: "Use this data source to get the ID of a macros resource for use with terraform import.",
+		Attributes: map[string]schema.Attribute{
+			"context": schema.StringAttribute{
+				Optional:    true,
+				Description: "The context to retrieve macros from. Valid values are `project` or `tenant`. Defaults to `tenant`.",
+				Validators:  []validator.String{stringvalidator.OneOf("project", "tenant")},
 			},
-			"macros_map": {
-				Type:     schema.TypeMap,
-				Computed: true,
-				Elem: &schema.Schema{
-					Type: schema.TypeString,
-				},
+			"macros_map": schema.MapAttribute{
+				Computed:    true,
+				ElementType: types.StringType,
 				Description: "Map of macros where the key is the macro name and the value is the macro value. ",
 			},
-			"macro_name": {
-				Type:        schema.TypeString,
+			"macro_name": schema.StringAttribute{
 				Optional:    true,
 				Description: "The name of the macros resource. If specified, the data source will return the macros with this name.",
 			},
-			"macro_value": {
-				Type:        schema.TypeString,
+			"macro_value": schema.StringAttribute{
 				Computed:    true,
 				Description: "The value of the macros resource. This will be set if `macro_name` is specified.",
 			},
-			"id": {
-				Type:        schema.TypeString,
+			"id": schema.StringAttribute{
 				Computed:    true,
 				Description: "unique identifier for the macros resource, which is the UID of the project or tenant.",
 			},
@@ -50,55 +72,72 @@ func dataSourceMacros() *schema.Resource {
 	}
 }
 
-func dataSourceMacrosRead(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	macroContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, "")
-	var diags diag.Diagnostics
-	var err error
+func (d *macrosDataSource) Configure(_ context.Context, req datasource.ConfigureRequest, resp *datasource.ConfigureResponse) {
+	d.configure(req, resp)
+}
+
+func (d *macrosDataSource) Read(ctx context.Context, req datasource.ReadRequest, resp *datasource.ReadResponse) {
+	var cfg macrosDataSourceModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &cfg)...)
+	if resp.Diagnostics.HasError() || !d.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+
+	macroContext := defaultMacrosContext
+	if !cfg.Context.IsNull() {
+		macroContext = cfg.Context.ValueString()
+	}
+	c := d.client("")
 
 	var uid string
 	var macros []*models.V1Macro
-
+	var err error
 	if macroContext == "project" {
-		uid = getProviderProjectUID(m)
+		uid = d.meta.ProjectUID
 		macros, err = c.GetMacros(uid)
-		if err != nil {
-			return diag.FromErr(err)
-		}
 	} else {
 		uid, _ = c.GetTenantUID()
 		macros, err = c.GetMacros("")
-		if err != nil {
-			return diag.FromErr(err)
-		}
 	}
-
+	if err != nil {
+		addAPIError(&resp.Diagnostics, err)
+		return
+	}
 	if len(macros) == 0 {
-		return diag.FromErr(fmt.Errorf("no macros found for context '%s'", macroContext))
+		resp.Diagnostics.AddError(fmt.Sprintf("no macros found for context '%s'", macroContext), "")
+		return
 	}
 
-	// Convert macros to map
-	macroName := d.Get("macro_name").(string)
-	macroMap := make(map[string]interface{})
+	macroName := cfg.MacroName.ValueString()
+	macroMap := make(map[string]string, len(macros))
+	macroValue := types.StringNull()
 	for _, macro := range macros {
 		macroMap[macro.Name] = macro.Value
 		if macroName != "" && macro.Name == macroName {
-			err := d.Set("macro_value", macro.Value)
-			if err != nil {
-				return diag.FromErr(err)
-			}
+			macroValue = types.StringValue(macro.Value)
 		}
 	}
-	if macroName != "" && macroMap[macroName] == nil {
-		return diag.FromErr(fmt.Errorf("macro with name '%s' not found", macroName))
+	if _, found := macroMap[macroName]; macroName != "" && !found {
+		resp.Diagnostics.AddError(fmt.Sprintf("macro with name '%s' not found", macroName), "")
+		return
+	}
+	macrosMap, diags := types.MapValueFrom(ctx, types.StringType, macroMap)
+	resp.Diagnostics.Append(diags...)
+	if resp.Diagnostics.HasError() {
+		return
 	}
 
-	if err := d.Set("macros_map", macroMap); err != nil {
-		return diag.FromErr(err)
+	// The id is the UID of the macros resource; without one nothing is returned.
+	id, _ := c.GetMacrosID(uid)
+	if id == "" {
+		noResult(ctx, resp)
+		return
 	}
-	// Use the UID as the ID
-	uid, _ = c.GetMacrosID(uid)
-	d.SetId(uid)
-
-	return diags
+	resp.Diagnostics.Append(resp.State.Set(ctx, &macrosDataSourceModel{
+		Context:    types.StringValue(macroContext),
+		MacrosMap:  macrosMap,
+		MacroName:  nullIfEmpty(cfg.MacroName),
+		MacroValue: macroValue,
+		ID:         types.StringValue(id),
+	})...)
 }

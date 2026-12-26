@@ -1,25 +1,21 @@
 package spectrocloud
 
 import (
-	"context"
-	"github.com/stretchr/testify/assert"
 	"testing"
+
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	"github.com/stretchr/testify/assert"
 )
 
-func TestDataSourceWorkspaceRead(t *testing.T) {
-	resourceData := dataSourceWorkspace().TestResourceData()
-	_ = resourceData.Set("name", "test-workspace")
-	diags := dataSourceWorkspaceRead(context.Background(), resourceData, unitTestMockAPIClient)
+func TestWorkspaceDataSourceRead(t *testing.T) {
+	resp := readFrameworkDataSource(t, NewWorkspaceDataSource(), unitTestMockAPIClient,
+		map[string]tftypes.Value{"name": strVal("test-workspace")})
 
-	assert.Len(t, diags, 0)
-	assert.Equal(t, "test-workspace", resourceData.Get("name").(string))
-	assert.NotEmpty(t, resourceData.Id())
+	requireNoDiags(t, resp)
+	assert.Equal(t, "test-workspace", stateString(t, resp, "name"))
+	assert.NotEmpty(t, stateString(t, resp, "id"))
 }
 
-func TestDataSourceWorkspaceRead_MissingName(t *testing.T) {
-	resourceData := dataSourceWorkspace().TestResourceData()
-
-	diags := dataSourceWorkspaceRead(context.Background(), resourceData, unitTestMockAPIClient)
-
-	assert.Empty(t, diags)
+func TestWorkspaceDataSourceReadMissingNameIsEmpty(t *testing.T) {
+	requireNoResult(t, readFrameworkDataSource(t, NewWorkspaceDataSource(), unitTestMockAPIClient, nil))
 }

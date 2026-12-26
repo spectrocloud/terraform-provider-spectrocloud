@@ -2,678 +2,721 @@ package spectrocloud
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"time"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
+	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
+	"github.com/spectrocloud/palette-sdk-go/client"
 	"github.com/spectrocloud/terraform-provider-spectrocloud/spectrocloud/constants"
 )
 
-func resourcePlatformSetting() *schema.Resource {
-	return &schema.Resource{
-		CreateContext: resourcePlatformSettingCreate,
-		ReadContext:   resourcePlatformSettingRead,
-		UpdateContext: resourcePlatformSettingUpdate,
-		DeleteContext: resourcePlatformSettingDelete,
-		Importer: &schema.ResourceImporter{
-			StateContext: resourcePlatformSettingImport,
-		},
+var (
+	_ resource.Resource                = &platformSettingResource{}
+	_ resource.ResourceWithConfigure   = &platformSettingResource{}
+	_ resource.ResourceWithImportState = &platformSettingResource{}
+	_ resource.ResourceWithModifyPlan  = &platformSettingResource{}
+)
+
+const (
+	platformSettingOperationTimeout = 10 * time.Minute
+	platformSettingIDPrefix         = "platformsetting-"
+
+	defaultSessionTimeoutMins  = 240
+	fipsEnabledMode            = "nonFipsEnabled"
+	fipsDisabledMode           = "nonFipsDisabled"
+	pauseAgentUpgradesLocked   = "lock"
+	pauseAgentUpgradesUnlocked = "unlock"
+)
+
+// NewPlatformSettingResource returns the spectrocloud_platform_setting resource.
+func NewPlatformSettingResource() resource.Resource {
+	return &platformSettingResource{}
+}
+
+type platformSettingResource struct {
+	frameworkResource
+}
+
+type platformSettingModel struct {
+	ID                               types.String   `tfsdk:"id"`
+	Context                          types.String   `tfsdk:"context"`
+	SessionTimeout                   types.Int64    `tfsdk:"session_timeout"`
+	PauseAgentUpgrades               types.String   `tfsdk:"pause_agent_upgrades"`
+	PauseAgentUpgradesReapplyTrigger types.String   `tfsdk:"pause_agent_upgrades_reapply_trigger"`
+	EnableAutoRemediation            types.Bool     `tfsdk:"enable_auto_remediation"`
+	ClusterAutoRemediation           types.Bool     `tfsdk:"cluster_auto_remediation"`
+	AutomaticClusterRoleBinding      types.Bool     `tfsdk:"automatic_cluster_role_binding"`
+	NonFipsAddonPack                 types.Bool     `tfsdk:"non_fips_addon_pack"`
+	NonFipsFeatures                  types.Bool     `tfsdk:"non_fips_features"`
+	NonFipsClusterImport             types.Bool     `tfsdk:"non_fips_cluster_import"`
+	LoginBanner                      types.List     `tfsdk:"login_banner"`
+	Timeouts                         timeouts.Value `tfsdk:"timeouts"`
+}
+
+type loginBannerModel struct {
+	Title   types.String `tfsdk:"title"`
+	Message types.String `tfsdk:"message"`
+}
+
+var loginBannerAttrTypes = map[string]attr.Type{
+	"title":   types.StringType,
+	"message": types.StringType,
+}
+
+func (r *platformSettingResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_platform_setting"
+}
+
+// rfc3339Validator checks that a string is an RFC3339 timestamp.
+type rfc3339Validator struct{}
+
+func (rfc3339Validator) Description(context.Context) string { return "value must be an RFC3339 time" }
+func (v rfc3339Validator) MarkdownDescription(ctx context.Context) string {
+	return v.Description(ctx)
+}
+
+func (rfc3339Validator) ValidateString(_ context.Context, req validator.StringRequest, resp *validator.StringResponse) {
+	if req.ConfigValue.IsNull() || req.ConfigValue.IsUnknown() {
+		return
+	}
+	if _, err := time.Parse(time.RFC3339, req.ConfigValue.ValueString()); err != nil {
+		resp.Diagnostics.AddAttributeError(req.Path, "Invalid attribute value",
+			fmt.Sprintf("expected %s to be a valid RFC3339 date, got %q: %s", req.Path, req.ConfigValue.ValueString(), err))
+	}
+}
+
+func (r *platformSettingResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		// The schema version is kept from SDK v2.
+		Version:     2,
 		Description: "Resource for managing tenant and project platform settings in Spectro Cloud.",
-		Timeouts: &schema.ResourceTimeout{
-			Create: schema.DefaultTimeout(10 * time.Minute),
-			Update: schema.DefaultTimeout(10 * time.Minute),
-			Delete: schema.DefaultTimeout(10 * time.Minute),
-		},
-		SchemaVersion: 2,
-		Schema: map[string]*schema.Schema{
-			"context": {
-				Type:         schema.TypeString,
-				Optional:     true,
-				Default:      "tenant",
-				ForceNew:     true,
-				ValidateFunc: validation.StringInSlice([]string{"project", "tenant"}, false),
+		Attributes: map[string]schema.Attribute{
+			"id": resourceIDAttribute(),
+			"context": schema.StringAttribute{
+				Optional:   true,
+				Computed:   true,
+				Default:    stringdefault.StaticString(tenantString),
+				Validators: []validator.String{stringvalidator.OneOf(projectString, tenantString)},
+				PlanModifiers: []planmodifier.String{
+					stringplanmodifier.RequiresReplace(),
+				},
 				Description: "Defines the scope of the platform setting. Valid values are `project` or `tenant`. " +
 					"By default, it is set to `tenant`. " + PROJECT_NAME_NUANCE,
 			},
-			"session_timeout": {
-				Type:        schema.TypeInt,
-				Optional:    true,
-				Computed:    true,
-				Description: "Specifies the duration in minutes of inactivity before a user is automatically logged out. The default is 240 minutes in Palette. If omitted, the current Palette value is kept. Allowed only for `tenant` context.",
+			"session_timeout": schema.Int64Attribute{
+				Optional:      true,
+				Computed:      true,
+				PlanModifiers: []planmodifier.Int64{int64planmodifier.UseStateForUnknown()},
+				Description:   "Specifies the duration in minutes of inactivity before a user is automatically logged out. The default is 240 minutes in Palette. If omitted, the current Palette value is kept. Allowed only for `tenant` context.",
 			},
-			"pause_agent_upgrades": {
-				Type:         schema.TypeString,
-				Optional:     true,
-				Default:      "unlock",
-				ValidateFunc: validation.StringInSlice([]string{"lock", "unlock"}, false),
+			"pause_agent_upgrades": schema.StringAttribute{
+				Optional:   true,
+				Computed:   true,
+				Default:    stringdefault.StaticString(pauseAgentUpgradesUnlocked),
+				Validators: []validator.String{stringvalidator.OneOf(pauseAgentUpgradesLocked, pauseAgentUpgradesUnlocked)},
 				Description: "Controls automatic upgrades for Palette components and agents in clusters deployed under a tenant or project. " +
 					"Setting it to `lock` disables automatic upgrades, while `unlock` (default) allows automatic upgrades.",
 			},
-			"pause_agent_upgrades_reapply_trigger": {
-				Type:         schema.TypeString,
-				Optional:     true,
-				ValidateFunc: validation.IsRFC3339Time,
+			"pause_agent_upgrades_reapply_trigger": schema.StringAttribute{
+				Optional:   true,
+				Validators: []validator.String{rfc3339Validator{}},
 				Description: "Timestamp that re-applies `pause_agent_upgrades = \"lock\"` to every cluster in the tenant when its value changes, " +
 					"including clusters and projects that opted out of the pause. The pause is re-applied immediately; the timestamp does NOT schedule it. " +
 					"Set it to the current time each time you want to re-apply the pause. Changing it requires `pause_agent_upgrades = \"lock\"`. " +
 					"Format: RFC3339 (e.g., '2026-12-01T10:30:00Z'). Allowed only for `tenant` context.",
 			},
-			"enable_auto_remediation": {
-				Type:        schema.TypeBool,
+			"enable_auto_remediation": schema.BoolAttribute{
 				Optional:    true,
-				Default:     true,
+				Computed:    true,
+				Default:     booldefault.StaticBool(true),
 				Description: "Enables automatic remediation. Allowed only for `project` context.",
 			},
-			"cluster_auto_remediation": {
-				Type:     schema.TypeBool,
+			"cluster_auto_remediation": schema.BoolAttribute{
 				Optional: true,
-				Default:  true,
+				Computed: true,
+				Default:  booldefault.StaticBool(true),
 				Description: "Enables automatic remediation for unhealthy nodes in Palette-provisioned clusters by replacing them with new nodes. " +
 					"Disabling this feature prevents auto-remediation. Not applicable to `EKS`, `AKS`, or `TKE` clusters.",
 			},
-			"automatic_cluster_role_binding": {
-				Type:        schema.TypeBool,
+			"automatic_cluster_role_binding": schema.BoolAttribute{
 				Optional:    true,
-				Default:     false,
+				Computed:    true,
+				Default:     booldefault.StaticBool(false),
 				Description: "Enables automatic cluster role binding for clusters deployed under a tenant or project. Setting it to `false` disables automatic cluster role binding.",
 			},
-			"non_fips_addon_pack": {
-				Type:        schema.TypeBool,
+			"non_fips_addon_pack": schema.BoolAttribute{
 				Optional:    true,
 				Description: "Allows users in this tenant to use non-FIPS-compliant addon packs when creating cluster profiles. The `non_fips_addon_pack` setting is supported only in Palette Vertex environments. Allowed only for `tenant` context.",
 			},
-			"non_fips_features": {
-				Type:        schema.TypeBool,
+			"non_fips_features": schema.BoolAttribute{
 				Optional:    true,
 				Description: "Allows users in this tenant to access non-FIPS-compliant features such as backup, restore, and scans. The `non_fips_features` setting is supported only in Palette Vertex environments. Allowed only for `tenant` context.",
 			},
-			"non_fips_cluster_import": {
-				Type:        schema.TypeBool,
+			"non_fips_cluster_import": schema.BoolAttribute{
 				Optional:    true,
 				Description: "Allows users in this tenant to import clusters that may not be FIPS-compliant. The `non_fips_cluster_import` setting is supported only in Palette Vertex environments. Allowed only for `tenant` context.",
 			},
-			"login_banner": {
-				Type:        schema.TypeList,
-				MaxItems:    1,
-				Optional:    true,
+		},
+		Blocks: map[string]schema.Block{
+			"login_banner": schema.ListNestedBlock{
 				Description: "Configure a login banner that users must acknowledge before signing in. Allowed only for `tenant` context",
-				Elem: &schema.Resource{
-					Schema: map[string]*schema.Schema{
-						"title": {
-							Type:        schema.TypeString,
+				Validators:  atMostOne(),
+				NestedObject: schema.NestedBlockObject{
+					Attributes: map[string]schema.Attribute{
+						"title": schema.StringAttribute{
 							Required:    true,
 							Description: "Specify the title of the login banner.",
 						},
-						"message": {
-							Type:        schema.TypeString,
+						"message": schema.StringAttribute{
 							Required:    true,
 							Description: "Specify the message displayed in the login banner.",
 						},
 					},
 				},
 			},
+			"timeouts": timeouts.Block(ctx, timeouts.Opts{Create: true, Update: true, Delete: true}),
 		},
-		CustomizeDiff: validateContextDependencies,
 	}
 }
 
-func validateContextDependencies(ctx context.Context, d *schema.ResourceDiff, meta interface{}) error {
-	contextVal := d.Get("context").(string)
+func (r *platformSettingResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
+	r.configure(req, resp)
+}
 
-	if contextVal == "project" {
-		disallowedFields := []string{"session_timeout", "login_banner", "non_fips_addon_pack", "non_fips_features", "non_fips_cluster_import", "pause_agent_upgrades_reapply_trigger"}
+func fipsMode(enabled bool) string {
+	if enabled {
+		return fipsEnabledMode
+	}
+	return fipsDisabledMode
+}
 
-		for _, field := range disallowedFields {
-			if field == "session_timeout" {
-				// session_timeout is Computed, so a value read in tenant context can remain in the plan;
-				// only reject it when the configuration sets it.
-				if sessionTimeoutConfigured(d) {
-					return fmt.Errorf("attribute %q is not allowed when context is set to 'project'", field)
-				}
-				continue
+func convertFIPSBool(flag bool) string { return fipsMode(flag) }
+
+func convertFIPSString(flag string) bool {
+	return flag == fipsEnabledMode
+}
+
+func fipsConfigEnabled(cfg *models.V1NonFipsConfig) bool {
+	return cfg != nil && cfg.Mode != nil && convertFIPSString(*cfg.Mode)
+}
+
+// isTrue is the SDK v2 GetOk of a bool: it is set only when true.
+func isTrue(b types.Bool) bool { return !b.IsNull() && !b.IsUnknown() && b.ValueBool() }
+
+func (m platformSettingModel) anyNonFips() bool {
+	return isTrue(m.NonFipsAddonPack) || isTrue(m.NonFipsFeatures) || isTrue(m.NonFipsClusterImport)
+}
+
+// validatePlatformSetting ports the SDK v2 CustomizeDiff: tenant-only attributes cannot be used in the project context,
+// and the reapply trigger can only change while the pause is locked. sessionTimeoutConfigured tells whether
+// session_timeout is set in the configuration, as the plan can carry the value Palette reported.
+func validatePlatformSetting(plan, state platformSettingModel, sessionTimeoutConfigured, isCreate bool) error {
+	if plan.Context.ValueString() == projectString {
+		if sessionTimeoutConfigured {
+			return fmt.Errorf("attribute %q is not allowed when context is set to 'project'", "session_timeout")
+		}
+		if !plan.LoginBanner.IsUnknown() && len(plan.LoginBanner.Elements()) > 0 {
+			return fmt.Errorf("attribute %q is not allowed when context is set to 'project'", "login_banner")
+		}
+		for _, f := range []struct {
+			name  string
+			value types.Bool
+		}{
+			{"non_fips_addon_pack", plan.NonFipsAddonPack},
+			{"non_fips_features", plan.NonFipsFeatures},
+			{"non_fips_cluster_import", plan.NonFipsClusterImport},
+		} {
+			if isTrue(f.value) {
+				return fmt.Errorf("attribute %q is not allowed when context is set to 'project'", f.name)
 			}
-			if _, exists := d.GetOk(field); exists {
-				return fmt.Errorf("attribute %q is not allowed when context is set to 'project'", field)
-			}
+		}
+		if !plan.PauseAgentUpgradesReapplyTrigger.IsUnknown() && plan.PauseAgentUpgradesReapplyTrigger.ValueString() != "" {
+			return fmt.Errorf("attribute %q is not allowed when context is set to 'project'", "pause_agent_upgrades_reapply_trigger")
 		}
 	}
 	// A changed trigger re-applies the pause, which only makes sense while it is "lock". An unchanged
 	// trigger left in the configuration is ignored, so switching to "unlock" doesn't require removing it.
-	if d.HasChange("pause_agent_upgrades_reapply_trigger") && d.Get("pause_agent_upgrades_reapply_trigger").(string) != "" &&
-		d.Get("pause_agent_upgrades").(string) != "lock" {
-		return errors.New(`pause_agent_upgrades_reapply_trigger can only be changed when pause_agent_upgrades is "lock"`)
+	trigger := plan.PauseAgentUpgradesReapplyTrigger
+	if trigger.IsUnknown() || plan.PauseAgentUpgrades.IsUnknown() {
+		return nil
+	}
+	changed := isCreate || trigger.ValueString() != state.PauseAgentUpgradesReapplyTrigger.ValueString()
+	if changed && trigger.ValueString() != "" && plan.PauseAgentUpgrades.ValueString() != pauseAgentUpgradesLocked {
+		return fmt.Errorf(`pause_agent_upgrades_reapply_trigger can only be changed when pause_agent_upgrades is "lock"`)
 	}
 	return nil
 }
 
-// sessionTimeoutConfigured reports whether session_timeout is set in the configuration.
-// It falls back to the planned value when the raw configuration is not available.
-func sessionTimeoutConfigured(d *schema.ResourceDiff) bool {
-	raw := d.GetRawConfig()
-	if raw.IsNull() || !raw.IsKnown() || !raw.Type().IsObjectType() || !raw.Type().HasAttribute("session_timeout") {
-		_, ok := d.GetOk("session_timeout")
-		return ok
+func (r *platformSettingResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.Plan.Raw.IsNull() {
+		return // destroy
 	}
-	return !raw.GetAttr("session_timeout").IsNull()
+	var plan, state platformSettingModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if !req.State.Raw.IsNull() {
+		resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	}
+	var session types.Int64
+	resp.Diagnostics.Append(req.Config.GetAttribute(ctx, path.Root("session_timeout"), &session)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if err := validatePlatformSetting(plan, state, !session.IsNull(), req.State.Raw.IsNull()); err != nil {
+		resp.Diagnostics.AddError(err.Error(), "")
+	}
 }
 
-func updatePlatformSettings(d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	platformSettingContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, platformSettingContext)
+func (m platformSettingModel) remediationSettings() *models.V1NodesAutoRemediationSettings {
+	return &models.V1NodesAutoRemediationSettings{
+		DisableNodesAutoRemediation: m.ClusterAutoRemediation.ValueBool(),
+		IsEnabled:                   m.EnableAutoRemediation.ValueBool(), // whenever we set `cluster_auto_remediation` we need to enable it, hence the same attribute
+	}
+}
+
+func (m platformSettingModel) loginBannerEntity(ctx context.Context) (*models.V1LoginBannerSettings, error) {
+	banner, ok, diags := firstElement[loginBannerModel](ctx, m.LoginBanner)
+	if diags.HasError() {
+		return nil, fmt.Errorf("invalid login_banner: %v", diags)
+	}
+	if !ok {
+		return &models.V1LoginBannerSettings{}, nil
+	}
+	return &models.V1LoginBannerSettings{
+		Message:   banner.Message.ValueString(),
+		IsEnabled: true,
+		Title:     banner.Title.ValueString(),
+	}, nil
+}
+
+func fipsSettings(m platformSettingModel) *models.V1FipsSettings {
+	pack, features, imports := fipsMode(isTrue(m.NonFipsAddonPack)), fipsMode(isTrue(m.NonFipsFeatures)), fipsMode(isTrue(m.NonFipsClusterImport))
+	return &models.V1FipsSettings{
+		FipsClusterFeatureConfig: &models.V1NonFipsConfig{Mode: &features},
+		FipsClusterImportConfig:  &models.V1NonFipsConfig{Mode: &imports},
+		FipsPackConfig:           &models.V1NonFipsConfig{Mode: &pack},
+	}
+}
+
+func sessionTimeoutRequest(minutes int64) (*models.V1AuthTokenSettings, error) {
+	if minutes > constants.Int32MaxValue {
+		return nil, fmt.Errorf("session_timeout value %d is out of range for int32", minutes)
+	}
+	return &models.V1AuthTokenSettings{ExpiryTimeMinutes: SafeInt32(int(minutes))}, nil
+}
+
+func bindingModeEntity(enabled bool) *models.V1TenantClusterRbacSettings {
+	mode := "disabled"
+	if enabled {
+		mode = "enabled"
+	}
+	return &models.V1TenantClusterRbacSettings{AutomaticClusterRoleBinding: &mode}
+}
+
+func (r *platformSettingResource) settingsClient(m platformSettingModel) (*client.V1Client, string, error) {
+	c := r.client(m.Context.ValueString())
 	tenantUID, err := c.GetTenantUID()
+	return c, tenantUID, err
+}
+
+// createSettings writes the settings to Palette the way the SDK v2 Create did, and returns the ID of the
+// resource. The pause of the agent upgrades is applied afterwards, by pauseAgentUpgrades.
+func (r *platformSettingResource) createSettings(ctx context.Context, plan platformSettingModel) (string, error) {
+	c, tenantUID, err := r.settingsClient(plan)
 	if err != nil {
-		return diag.FromErr(err)
+		return "", err
 	}
-	var diags diag.Diagnostics
-
-	remediationSettings := &models.V1NodesAutoRemediationSettings{
-		DisableNodesAutoRemediation: d.Get("cluster_auto_remediation").(bool),
-		IsEnabled:                   d.Get("enable_auto_remediation").(bool), // when ever we are setting `cluster_auto_remediation` we need enable it hence set same attribute
+	if plan.Context.ValueString() != tenantString {
+		projectUID := getProviderProjectUID(r.meta)
+		if err := c.UpdateClusterAutoRemediationForProject(projectUID, plan.remediationSettings()); err != nil {
+			return "", err
+		}
+		return platformSettingIDPrefix + projectUID, nil
 	}
-	if platformSettingContext == tenantString {
-		// session timeout
-		if sessionTime, ok := d.GetOk("session_timeout"); ok {
-			sessionTimeInt := sessionTime.(int)
-			if sessionTimeInt > constants.Int32MaxValue {
-				return diag.FromErr(fmt.Errorf("session_timeout value %d is out of range for int32", sessionTimeInt))
-			}
-			err = c.UpdateSessionTimeout(tenantUID,
-				&models.V1AuthTokenSettings{ExpiryTimeMinutes: SafeInt32(sessionTimeInt)})
-			if err != nil {
-				return diag.FromErr(err)
-			}
-		}
 
-		if automaticClusterRoleBinding, ok := d.GetOk("automatic_cluster_role_binding"); ok {
-			var bindingMode string
-			if automaticClusterRoleBinding.(bool) {
-				bindingMode = "enabled"
-			} else {
-				bindingMode = "disabled"
-			}
-			err = c.UpdateAutomaticClusterRoleBinding(tenantUID,
-				&models.V1TenantClusterRbacSettings{AutomaticClusterRoleBinding: &bindingMode})
-			if err != nil {
-				return diag.FromErr(err)
-			}
-		}
-
-		loginBanner := d.Get("login_banner").([]interface{})
-		// login banner
-		if len(loginBanner) == 1 {
-			bannerData := loginBanner[0].(map[string]interface{})
-			bannerSetting := &models.V1LoginBannerSettings{
-				Message:   bannerData["message"].(string),
-				IsEnabled: true,
-				Title:     bannerData["title"].(string),
-			}
-			err = c.UpdateLoginBanner(tenantUID, bannerSetting)
-			if err != nil {
-				return diag.FromErr(err)
-			}
-		} else {
-			bannerSetting := &models.V1LoginBannerSettings{
-				Message:   "",
-				IsEnabled: false,
-				Title:     "",
-			}
-			err = c.UpdateLoginBanner(tenantUID, bannerSetting)
-			if err != nil {
-				return diag.FromErr(err)
-			}
-		}
-		// cluster node remediation for tenant
-		err = c.UpdateClusterAutoRemediationForTenant(tenantUID, remediationSettings)
+	if !plan.SessionTimeout.IsNull() && !plan.SessionTimeout.IsUnknown() && plan.SessionTimeout.ValueInt64() != 0 {
+		req, err := sessionTimeoutRequest(plan.SessionTimeout.ValueInt64())
 		if err != nil {
-			return diag.FromErr(err)
+			return "", err
 		}
-
-		// non fip related setting
-		fipsAddonPack := "nonFipsDisabled"
-		fipsFeatures := "nonFipsDisabled"
-		fipsClusterImport := "nonFipsDisabled"
-
-		fp, fpOk := d.GetOk("non_fips_addon_pack")
-		ff, ffOk := d.GetOk("non_fips_features")
-		fi, fiOk := d.GetOk("non_fips_cluster_import")
-
-		if fpOk {
-			fipsAddonPack = convertFIPSBool(fp.(bool))
+		if err := c.UpdateSessionTimeout(tenantUID, req); err != nil {
+			return "", err
 		}
-		if ffOk {
-			fipsFeatures = convertFIPSBool(ff.(bool))
-		}
-		if fiOk {
-			fipsClusterImport = convertFIPSBool(fi.(bool))
-		}
-
-		if fiOk || ffOk || fpOk {
-			err = c.UpdateFIPSPreference(tenantUID, &models.V1FipsSettings{
-				FipsClusterFeatureConfig: &models.V1NonFipsConfig{Mode: &fipsFeatures},
-				FipsClusterImportConfig:  &models.V1NonFipsConfig{Mode: &fipsClusterImport},
-				FipsPackConfig:           &models.V1NonFipsConfig{Mode: &fipsAddonPack},
-			})
-			if err != nil {
-				return diag.FromErr(err)
-			}
-		}
-		d.SetId(fmt.Sprintf("platformsetting-%s", tenantUID))
-	} else {
-		// cluster node remediation for project
-		err = c.UpdateClusterAutoRemediationForProject(getProviderProjectUID(m), remediationSettings)
-		if err != nil {
-			return diag.FromErr(err)
-		}
-		d.SetId(fmt.Sprintf("platformsetting-%s", getProviderProjectUID(m)))
 	}
-	// pause agent upgrade setting according to context
-	err = c.UpdatePlatformClusterUpgradeSetting(&models.V1ClusterUpgradeSettingsEntity{
-		SpectroComponents: d.Get("pause_agent_upgrades").(string)})
+	if isTrue(plan.AutomaticClusterRoleBinding) {
+		if err := c.UpdateAutomaticClusterRoleBinding(tenantUID, bindingModeEntity(true)); err != nil {
+			return "", err
+		}
+	}
+	banner, err := plan.loginBannerEntity(ctx)
 	if err != nil {
-		return diag.FromErr(err)
+		return "", err
 	}
-
-	return diags
-}
-
-func convertFIPSBool(flag bool) string {
-	if flag {
-		return "nonFipsEnabled"
+	if err := c.UpdateLoginBanner(tenantUID, banner); err != nil {
+		return "", err
 	}
-	return "nonFipsDisabled"
+	if err := c.UpdateClusterAutoRemediationForTenant(tenantUID, plan.remediationSettings()); err != nil {
+		return "", err
+	}
+	if plan.anyNonFips() {
+		if err := c.UpdateFIPSPreference(tenantUID, fipsSettings(plan)); err != nil {
+			return "", err
+		}
+	}
+	return platformSettingIDPrefix + tenantUID, nil
 }
 
-func convertFIPSString(flag string) bool {
-	return flag == "nonFipsEnabled"
+func (r *platformSettingResource) pauseAgentUpgrades(m platformSettingModel) error {
+	return r.client(m.Context.ValueString()).UpdatePlatformClusterUpgradeSetting(&models.V1ClusterUpgradeSettingsEntity{
+		SpectroComponents: m.PauseAgentUpgrades.ValueString()})
 }
 
-func resourcePlatformSettingCreate(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	diags := updatePlatformSettings(d, m)
-	return diags
-}
+func (r *platformSettingResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	var plan platformSettingModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+	_, diags := plan.Timeouts.Create(ctx, platformSettingOperationTimeout)
+	resp.Diagnostics.Append(diags...)
 
-func resourcePlatformSettingRead(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	platformSettingContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, platformSettingContext)
-	var diags diag.Diagnostics
-	tenantUID, err := c.GetTenantUID()
+	id, err := r.createSettings(ctx, plan)
 	if err != nil {
-		return handleReadError(d, err, diags)
+		addAPIError(&resp.Diagnostics, err)
+		return
+	}
+	plan.ID = types.StringValue(id)
+
+	// The session timeout is computed: when it is not configured, report what Palette uses.
+	var sessionErr error
+	if plan.SessionTimeout.IsUnknown() {
+		plan.SessionTimeout = types.Int64Null()
+		if plan.Context.ValueString() == tenantString {
+			plan.SessionTimeout, sessionErr = r.readSessionTimeout(plan)
+		}
+	}
+	// The resource exists from here on: a failure below leaves it in state, tainted.
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	if sessionErr != nil {
+		addAPIError(&resp.Diagnostics, sessionErr)
+		return
+	}
+	if err := r.pauseAgentUpgrades(plan); err != nil {
+		addAPIError(&resp.Diagnostics, err)
+	}
+}
+
+func (r *platformSettingResource) readSessionTimeout(m platformSettingModel) (types.Int64, error) {
+	c, tenantUID, err := r.settingsClient(m)
+	if err != nil {
+		return types.Int64Null(), err
+	}
+	settings, err := c.GetSessionTimeout(tenantUID)
+	if err != nil {
+		return types.Int64Null(), err
+	}
+	return types.Int64Value(int64(settings.ExpiryTimeMinutes)), nil
+}
+
+func (r *platformSettingResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var state platformSettingModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+	c, tenantUID, err := r.settingsClient(state)
+	if err != nil {
+		resourceReadFailed(ctx, resp, err)
+		return
 	}
 	// handling case for cross-plane for singleton resource
-	if d.Id() == "" {
-		d.SetId("")
-		return diags
+	if state.ID.IsNull() || state.ID.ValueString() == "" {
+		resp.State.RemoveResource(ctx)
+		return
 	}
 
-	if platformSettingContext == tenantString {
-		// read session timeout
-		var respSessionTimeout *models.V1AuthTokenSettings
-		respSessionTimeout, err = c.GetSessionTimeout(tenantUID)
-		if err != nil {
-			return handleReadError(d, err, diags)
-		}
-		if err = d.Set("session_timeout", respSessionTimeout.ExpiryTimeMinutes); err != nil {
-			return diag.FromErr(err)
-		}
-
-		// read automatic cluster role binding
-		var respAutomaticClusterRoleBinding *models.V1TenantClusterRbacSettings
-		respAutomaticClusterRoleBinding, err = c.GetAutomaticClusterRoleBinding(tenantUID)
-		if err != nil {
-			return handleReadError(d, err, diags)
-		}
-		if err = d.Set("automatic_cluster_role_binding", respAutomaticClusterRoleBinding.AutomaticClusterRoleBinding != nil && *respAutomaticClusterRoleBinding.AutomaticClusterRoleBinding == "enabled"); err != nil {
-			return diag.FromErr(err)
-		}
-
-		// read login banner
-		var respLoginBanner *models.V1LoginBannerSettings
-		respLoginBanner, err = c.GetLoginBanner(tenantUID)
-		if err != nil {
-			return handleReadError(d, err, diags)
-		}
-		if respLoginBanner.Title != "" && respLoginBanner.Message != "" {
-			bannerDetails := make([]interface{}, 0)
-			bd := map[string]string{
-				"title":   respLoginBanner.Title,
-				"message": respLoginBanner.Message,
-			}
-			bannerDetails = append(bannerDetails, bd)
-			if err = d.Set("login_banner", bannerDetails); err != nil {
-				return diag.FromErr(err)
-			}
-		}
-		// get cluster_auto_remediation tenant
-		var respRemediation *models.V1TenantClusterSettings
-		respRemediation, err = c.GetClusterAutoRemediationForTenant(tenantUID)
-		if err != nil {
-			return handleReadError(d, err, diags)
-		}
-		if err = d.Set("cluster_auto_remediation", respRemediation.NodesAutoRemediationSetting.DisableNodesAutoRemediation); err != nil {
-			return diag.FromErr(err)
-		}
-		// get fips settings
-		var fipsPreference *models.V1FipsSettings
-
-		_, fpOk := d.GetOk("non_fips_addon_pack")
-		_, ffOk := d.GetOk("non_fips_features")
-		_, fiOk := d.GetOk("non_fips_cluster_import")
-
-		if fiOk || ffOk || fpOk {
-			fipsPreference, err = c.GetFIPSPreference(tenantUID)
-			if err != nil {
-				return handleReadError(d, err, diags)
-			}
-			if _, ok := d.GetOk("non_fips_addon_pack"); ok {
-				err := d.Set("non_fips_addon_pack", convertFIPSString(*fipsPreference.FipsPackConfig.Mode))
-				if err != nil {
-					return diag.FromErr(err)
-				}
-			}
-			if _, ok := d.GetOk("non_fips_features"); ok {
-				err := d.Set("non_fips_features", convertFIPSString(*fipsPreference.FipsClusterFeatureConfig.Mode))
-				if err != nil {
-					return nil
-				}
-			}
-			if _, ok := d.GetOk("non_fips_cluster_import"); ok {
-				err := d.Set("non_fips_cluster_import", convertFIPSString(*fipsPreference.FipsClusterImportConfig.Mode))
-				if err != nil {
-					return nil
-				}
-			}
-		}
-		// enable auto remediation is project context only attribute to make schema compatible with tenant context we need to set it to true always
-		err := d.Set("enable_auto_remediation", true)
-		if err != nil {
-			return nil
+	if state.Context.ValueString() == tenantString {
+		if err := r.readTenantSettings(ctx, c, tenantUID, &state); err != nil {
+			resourceReadFailed(ctx, resp, err)
+			return
 		}
 	} else {
-		// get cluster_auto_remediation project
-		var respProjectRemediation *models.V1ProjectClusterSettings
-		respProjectRemediation, err = c.GetClusterAutoRemediationForProject(getProviderProjectUID(m))
+		remediation, err := c.GetClusterAutoRemediationForProject(getProviderProjectUID(r.meta))
 		if err != nil {
-			return handleReadError(d, err, diags)
+			resourceReadFailed(ctx, resp, err)
+			return
 		}
-		if err = d.Set("cluster_auto_remediation", respProjectRemediation.NodesAutoRemediationSetting.DisableNodesAutoRemediation); err != nil {
-			return diag.FromErr(err)
+		if setting := remediation.NodesAutoRemediationSetting; setting != nil {
+			state.ClusterAutoRemediation = types.BoolValue(setting.DisableNodesAutoRemediation)
+			state.EnableAutoRemediation = types.BoolValue(setting.IsEnabled)
 		}
-		if err = d.Set("enable_auto_remediation", respProjectRemediation.NodesAutoRemediationSetting.IsEnabled); err != nil {
-			return diag.FromErr(err)
+		// Not a project setting: keep the attribute default so an imported project plans no change.
+		if state.AutomaticClusterRoleBinding.IsNull() || state.AutomaticClusterRoleBinding.IsUnknown() {
+			state.AutomaticClusterRoleBinding = types.BoolValue(false)
 		}
 	}
 	// pause agent upgrade setting according to context
-	var upgradeSetting *models.V1ClusterUpgradeSettingsEntity
-	upgradeSetting, err = c.GetPlatformClustersUpgradeSetting()
+	upgrade, err := c.GetPlatformClustersUpgradeSetting()
 	if err != nil {
-		return handleReadError(d, err, diags)
+		resourceReadFailed(ctx, resp, err)
+		return
 	}
-	if err = d.Set("pause_agent_upgrades", upgradeSetting.SpectroComponents); err != nil {
-		return diag.FromErr(err)
+	state.PauseAgentUpgrades = types.StringValue(upgrade.SpectroComponents)
+
+	// A list block is never null: after an import there is no login banner, which is an empty list.
+	if state.LoginBanner.IsNull() || state.LoginBanner.IsUnknown() {
+		state.LoginBanner = types.ListValueMust(types.ObjectType{AttrTypes: loginBannerAttrTypes}, []attr.Value{})
 	}
-	return diags
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
 }
 
-func resourcePlatformSettingUpdate(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	platformSettingContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, platformSettingContext)
-	tenantUID, err := c.GetTenantUID()
+func (r *platformSettingResource) readTenantSettings(ctx context.Context, c *client.V1Client, tenantUID string, state *platformSettingModel) error {
+	timeout, err := c.GetSessionTimeout(tenantUID)
 	if err != nil {
-		return diag.FromErr(err)
+		return err
 	}
-	var diags diag.Diagnostics
+	state.SessionTimeout = types.Int64Value(int64(timeout.ExpiryTimeMinutes))
 
-	remediationSettings := &models.V1NodesAutoRemediationSettings{
-		DisableNodesAutoRemediation: d.Get("cluster_auto_remediation").(bool),
-		IsEnabled:                   d.Get("enable_auto_remediation").(bool), // when ever we are setting `cluster_auto_remediation` we need enable it hence set same attribute
+	binding, err := c.GetAutomaticClusterRoleBinding(tenantUID)
+	if err != nil {
+		return err
 	}
-	if platformSettingContext == tenantString {
-		// session timeout
-		if d.HasChange("session_timeout") {
-			if sessionTime, ok := d.GetOk("session_timeout"); ok {
-				sessionTimeInt := sessionTime.(int)
-				if sessionTimeInt > constants.Int32MaxValue {
-					return diag.FromErr(fmt.Errorf("session_timeout value %d is out of range for int32", sessionTimeInt))
-				}
-				err = c.UpdateSessionTimeout(tenantUID,
-					&models.V1AuthTokenSettings{ExpiryTimeMinutes: SafeInt32(sessionTimeInt)})
-				if err != nil {
-					return diag.FromErr(err)
-				}
-			}
-		}
+	state.AutomaticClusterRoleBinding = types.BoolValue(binding.AutomaticClusterRoleBinding != nil && *binding.AutomaticClusterRoleBinding == "enabled")
 
-		if ok := d.HasChange("automatic_cluster_role_binding"); ok {
-			automaticClusterRoleBinding := d.Get("automatic_cluster_role_binding")
-			var bindingMode string
-			if automaticClusterRoleBinding.(bool) {
-				bindingMode = "enabled"
-			} else {
-				bindingMode = "disabled"
-			}
-			err = c.UpdateAutomaticClusterRoleBinding(tenantUID,
-				&models.V1TenantClusterRbacSettings{AutomaticClusterRoleBinding: &bindingMode})
-			if err != nil {
-				return diag.FromErr(err)
-			}
+	// The login banner is only read when Palette has one.
+	banner, err := c.GetLoginBanner(tenantUID)
+	if err != nil {
+		return err
+	}
+	if banner.Title != "" && banner.Message != "" {
+		list, diags := listOf(ctx, loginBannerAttrTypes, []loginBannerModel{{
+			Title:   types.StringValue(banner.Title),
+			Message: types.StringValue(banner.Message),
+		}})
+		if diags.HasError() {
+			return fmt.Errorf("could not read the login banner: %v", diags)
 		}
+		state.LoginBanner = list
+	}
 
-		if d.HasChange("login_banner") {
-			loginBanner := d.Get("login_banner").([]interface{})
-			// login banner
-			if len(loginBanner) == 1 {
-				bannerData := loginBanner[0].(map[string]interface{})
-				bannerSetting := &models.V1LoginBannerSettings{
-					Message:   bannerData["message"].(string),
-					IsEnabled: true,
-					Title:     bannerData["title"].(string),
-				}
-				err = c.UpdateLoginBanner(tenantUID, bannerSetting)
-				if err != nil {
-					return diag.FromErr(err)
-				}
-			} else {
-				bannerSetting := &models.V1LoginBannerSettings{
-					Message:   "",
-					IsEnabled: false,
-					Title:     "",
-				}
-				err = c.UpdateLoginBanner(tenantUID, bannerSetting)
-				if err != nil {
-					return diag.FromErr(err)
-				}
-			}
-		}
-		if d.HasChanges("cluster_auto_remediation", "enable_auto_remediation") {
-			// cluster node remediation for tenant
-			err = c.UpdateClusterAutoRemediationForTenant(tenantUID, remediationSettings)
-			if err != nil {
-				return diag.FromErr(err)
-			}
-		}
+	remediation, err := c.GetClusterAutoRemediationForTenant(tenantUID)
+	if err != nil {
+		return err
+	}
+	if setting := remediation.NodesAutoRemediationSetting; setting != nil {
+		state.ClusterAutoRemediation = types.BoolValue(setting.DisableNodesAutoRemediation)
+	}
 
-		// non fip related setting
-		fipsAddonPack := "nonFipsDisabled"
-		fipsFeatures := "nonFipsDisabled"
-		fipsClusterImport := "nonFipsDisabled"
-		if d.HasChanges("non_fips_addon_pack", "non_fips_features", "non_fips_cluster_import") {
-			if v, ok := d.GetOk("non_fips_addon_pack"); ok {
-				fipsAddonPack = convertFIPSBool(v.(bool))
-			}
-			if v, ok := d.GetOk("non_fips_features"); ok {
-				fipsFeatures = convertFIPSBool(v.(bool))
-			}
-			if v, ok := d.GetOk("non_fips_cluster_import"); ok {
-				fipsClusterImport = convertFIPSBool(v.(bool))
-			}
-			err = c.UpdateFIPSPreference(tenantUID, &models.V1FipsSettings{
-				FipsClusterFeatureConfig: &models.V1NonFipsConfig{Mode: &fipsFeatures},
-				FipsClusterImportConfig:  &models.V1NonFipsConfig{Mode: &fipsClusterImport},
-				FipsPackConfig:           &models.V1NonFipsConfig{Mode: &fipsAddonPack},
-			})
-			if err != nil {
-				return diag.FromErr(err)
-			}
+	// The FIPS settings are only read for the ones that are enabled in state.
+	if state.anyNonFips() {
+		prefs, err := c.GetFIPSPreference(tenantUID)
+		if err != nil {
+			return err
 		}
-	} else {
-		// cluster node remediation for project
-		if d.HasChanges("cluster_auto_remediation", "enable_auto_remediation") {
-			err = c.UpdateClusterAutoRemediationForProject(getProviderProjectUID(m), remediationSettings)
-			if err != nil {
-				return diag.FromErr(err)
-			}
+		if isTrue(state.NonFipsAddonPack) {
+			state.NonFipsAddonPack = types.BoolValue(fipsConfigEnabled(prefs.FipsPackConfig))
+		}
+		if isTrue(state.NonFipsFeatures) {
+			state.NonFipsFeatures = types.BoolValue(fipsConfigEnabled(prefs.FipsClusterFeatureConfig))
+		}
+		if isTrue(state.NonFipsClusterImport) {
+			state.NonFipsClusterImport = types.BoolValue(fipsConfigEnabled(prefs.FipsClusterImportConfig))
 		}
 	}
+	// enable auto remediation is a project context only attribute: to make the schema compatible with
+	// the tenant context it is always true.
+	state.EnableAutoRemediation = types.BoolValue(true)
+	return nil
+}
+
+func (r *platformSettingResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan, state platformSettingModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+	_, diags := plan.Timeouts.Update(ctx, platformSettingOperationTimeout)
+	resp.Diagnostics.Append(diags...)
+
+	// A failed update returns without saving, so Terraform keeps the prior state.
+	if err := r.updateSettings(ctx, plan, state); err != nil {
+		addAPIError(&resp.Diagnostics, err)
+		return
+	}
+	plan.ID = state.ID
+	if plan.SessionTimeout.IsUnknown() {
+		plan.SessionTimeout = state.SessionTimeout
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+}
+
+func (r *platformSettingResource) updateSettings(ctx context.Context, plan, state platformSettingModel) error {
+	c, tenantUID, err := r.settingsClient(plan)
+	if err != nil {
+		return err
+	}
+	remediationChanged := !plan.ClusterAutoRemediation.Equal(state.ClusterAutoRemediation) ||
+		!plan.EnableAutoRemediation.Equal(state.EnableAutoRemediation)
+
+	if plan.Context.ValueString() == tenantString {
+		if !plan.SessionTimeout.IsUnknown() && !plan.SessionTimeout.Equal(state.SessionTimeout) &&
+			!plan.SessionTimeout.IsNull() && plan.SessionTimeout.ValueInt64() != 0 {
+			req, err := sessionTimeoutRequest(plan.SessionTimeout.ValueInt64())
+			if err != nil {
+				return err
+			}
+			if err := c.UpdateSessionTimeout(tenantUID, req); err != nil {
+				return err
+			}
+		}
+		if !plan.AutomaticClusterRoleBinding.Equal(state.AutomaticClusterRoleBinding) {
+			if err := c.UpdateAutomaticClusterRoleBinding(tenantUID, bindingModeEntity(plan.AutomaticClusterRoleBinding.ValueBool())); err != nil {
+				return err
+			}
+		}
+		if !plan.LoginBanner.Equal(state.LoginBanner) {
+			banner, err := plan.loginBannerEntity(ctx)
+			if err != nil {
+				return err
+			}
+			if err := c.UpdateLoginBanner(tenantUID, banner); err != nil {
+				return err
+			}
+		}
+		if remediationChanged {
+			if err := c.UpdateClusterAutoRemediationForTenant(tenantUID, plan.remediationSettings()); err != nil {
+				return err
+			}
+		}
+		if !plan.NonFipsAddonPack.Equal(state.NonFipsAddonPack) || !plan.NonFipsFeatures.Equal(state.NonFipsFeatures) ||
+			!plan.NonFipsClusterImport.Equal(state.NonFipsClusterImport) {
+			if err := c.UpdateFIPSPreference(tenantUID, fipsSettings(plan)); err != nil {
+				return err
+			}
+		}
+	} else if remediationChanged {
+		if err := c.UpdateClusterAutoRemediationForProject(getProviderProjectUID(r.meta), plan.remediationSettings()); err != nil {
+			return err
+		}
+	}
+
 	// pause agent upgrade setting according to context. A changed pause_agent_upgrades_reapply_trigger sends
 	// "lock" again even when pause_agent_upgrades itself is unchanged: Palette applies the most recently written
 	// of the cluster, project and tenant settings, so a new tenant write overrides cluster and project opt-outs.
-	pauseAgentUpgrades := d.Get("pause_agent_upgrades").(string)
-	reapplyPause := platformSettingContext == tenantString && pauseAgentUpgrades == "lock" &&
-		d.HasChange("pause_agent_upgrades_reapply_trigger") && d.Get("pause_agent_upgrades_reapply_trigger").(string) != ""
-	if d.HasChange("pause_agent_upgrades") || reapplyPause {
-		err = c.UpdatePlatformClusterUpgradeSetting(&models.V1ClusterUpgradeSettingsEntity{
-			SpectroComponents: pauseAgentUpgrades})
-		if err != nil {
-			// Keep the prior state so a rejected request doesn't record the new trigger as applied.
-			return updateFailedKeepPriorState(d, err)
-		}
+	reapplyPause := plan.Context.ValueString() == tenantString && plan.PauseAgentUpgrades.ValueString() == pauseAgentUpgradesLocked &&
+		plan.PauseAgentUpgradesReapplyTrigger.ValueString() != state.PauseAgentUpgradesReapplyTrigger.ValueString() &&
+		plan.PauseAgentUpgradesReapplyTrigger.ValueString() != ""
+	if !plan.PauseAgentUpgrades.Equal(state.PauseAgentUpgrades) || reapplyPause {
+		return r.pauseAgentUpgrades(plan)
 	}
-
-	return diags
+	return nil
 }
 
-func updatePlatformSettingsDefault(d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	platformSettingContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, platformSettingContext)
-	tenantUID, err := c.GetTenantUID()
+// Delete resets the settings to the defaults, since they cannot be deleted.
+func (r *platformSettingResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var state platformSettingModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+	_, diags := state.Timeouts.Delete(ctx, platformSettingOperationTimeout)
+	resp.Diagnostics.Append(diags...)
+
+	if err := r.resetSettings(state); err != nil {
+		addAPIError(&resp.Diagnostics, err)
+	}
+}
+
+func (r *platformSettingResource) resetSettings(state platformSettingModel) error {
+	c, tenantUID, err := r.settingsClient(state)
 	if err != nil {
-		return diag.FromErr(err)
+		return err
 	}
-	var diags diag.Diagnostics
-	remediationSettings := &models.V1NodesAutoRemediationSettings{
-		DisableNodesAutoRemediation: true,
-		IsEnabled:                   true,
-	}
-	if platformSettingContext == tenantString {
-		// session timeout
-		err = c.UpdateSessionTimeout(tenantUID,
-			&models.V1AuthTokenSettings{ExpiryTimeMinutes: SafeInt32(240)})
+	remediation := &models.V1NodesAutoRemediationSettings{DisableNodesAutoRemediation: true, IsEnabled: true}
+	if state.Context.ValueString() == tenantString {
+		timeout, err := sessionTimeoutRequest(defaultSessionTimeoutMins)
 		if err != nil {
-			return diag.FromErr(err)
+			return err
 		}
-
-		bindingMode := "disabled"
-		err = c.UpdateAutomaticClusterRoleBinding(tenantUID,
-			&models.V1TenantClusterRbacSettings{AutomaticClusterRoleBinding: &bindingMode})
-		if err != nil {
-			return diag.FromErr(err)
+		if err := c.UpdateSessionTimeout(tenantUID, timeout); err != nil {
+			return err
 		}
-
-		bannerSetting := &models.V1LoginBannerSettings{
-			Message:   "",
-			IsEnabled: false,
-			Title:     "",
+		if err := c.UpdateAutomaticClusterRoleBinding(tenantUID, bindingModeEntity(false)); err != nil {
+			return err
 		}
-		err = c.UpdateLoginBanner(tenantUID, bannerSetting)
-		if err != nil {
-			return diag.FromErr(err)
+		if err := c.UpdateLoginBanner(tenantUID, &models.V1LoginBannerSettings{}); err != nil {
+			return err
 		}
-		// cluster node remediation for tenant
-		err = c.UpdateClusterAutoRemediationForTenant(tenantUID, remediationSettings)
-		if err != nil {
-			return diag.FromErr(err)
+		if err := c.UpdateClusterAutoRemediationForTenant(tenantUID, remediation); err != nil {
+			return err
 		}
-		// fips setting to default
-		_, fpOk := d.GetOk("non_fips_addon_pack")
-		_, ffOk := d.GetOk("non_fips_features")
-		_, fiOk := d.GetOk("non_fips_cluster_import")
-
-		fipsAddonPack := "nonFipsDisabled"
-		fipsFeatures := "nonFipsDisabled"
-		fipsClusterImport := "nonFipsDisabled"
-		if fiOk || ffOk || fpOk {
-			err = c.UpdateFIPSPreference(tenantUID, &models.V1FipsSettings{
-				FipsClusterFeatureConfig: &models.V1NonFipsConfig{Mode: &fipsFeatures},
-				FipsClusterImportConfig:  &models.V1NonFipsConfig{Mode: &fipsClusterImport},
-				FipsPackConfig:           &models.V1NonFipsConfig{Mode: &fipsAddonPack},
-			})
-			if err != nil {
-				return diag.FromErr(err)
+		// the FIPS settings are only reset when they are used
+		if state.anyNonFips() {
+			if err := c.UpdateFIPSPreference(tenantUID, fipsSettings(platformSettingModel{})); err != nil {
+				return err
 			}
 		}
-	} else {
-		// cluster node remediation for project
-		err = c.UpdateClusterAutoRemediationForProject(getProviderProjectUID(m), remediationSettings)
-		if err != nil {
-			return diag.FromErr(err)
-		}
+	} else if err := c.UpdateClusterAutoRemediationForProject(getProviderProjectUID(r.meta), remediation); err != nil {
+		return err
 	}
-	// pause agent upgrade setting according to context
-	err = c.UpdatePlatformClusterUpgradeSetting(&models.V1ClusterUpgradeSettingsEntity{
-		SpectroComponents: "unlock"})
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	return diags
+	return c.UpdatePlatformClusterUpgradeSetting(&models.V1ClusterUpgradeSettingsEntity{SpectroComponents: pauseAgentUpgradesUnlocked})
 }
 
-func resourcePlatformSettingDelete(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	return updatePlatformSettingsDefault(d, m)
-}
-
-func resourcePlatformSettingImport(ctx context.Context, d *schema.ResourceData, m interface{}) ([]*schema.ResourceData, error) {
-	platformContext, uid, err := ParseResourceID(d)
-	if err != nil {
-		return nil, err
+// ImportState imports the settings of the tenant or the project, with the ID "<tenant or project>:tenant|project".
+func (r *platformSettingResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if !r.providerConfigured(&resp.Diagnostics) {
+		return
 	}
-	err = ValidateContext(platformContext)
+	platformContext, uid, err := parseScopedID(req.ID)
 	if err != nil {
-		return nil, err
+		resp.Diagnostics.AddError(err.Error(), "")
+		return
 	}
-
-	c := getV1ClientWithResourceContext(m, platformContext)
+	c := r.client(platformContext)
 
 	// Resolve name → UID for both tenant and project contexts
-	resolvedID, err := resolveUidorNameToContextID(m, c, strings.TrimPrefix(uid, "platformsetting-"), platformContext)
+	resolvedID, err := resolveUidorNameToContextID(r.meta, c, strings.TrimPrefix(uid, platformSettingIDPrefix), platformContext)
 	if err != nil {
-		return nil, err
+		resp.Diagnostics.AddError(err.Error(), "")
+		return
 	}
-
 	// Re-acquire the client after name resolution (resolveUidorNameToContextID may mutate the shared client scope)
-	c = getV1ClientWithResourceContext(m, platformContext)
+	c = r.client(platformContext)
 
+	var id string
 	if platformContext == tenantString {
-		actualTenantId, err := c.GetTenantUID()
+		actualTenantID, err := c.GetTenantUID()
 		if err != nil {
-			return nil, err
+			resp.Diagnostics.AddError(err.Error(), "")
+			return
 		}
-		if resolvedID != actualTenantId {
-			return nil, fmt.Errorf("invalid import: tenant %q does not match your authorized tenant UID %q", uid, actualTenantId)
+		if resolvedID != actualTenantID {
+			resp.Diagnostics.AddError(fmt.Sprintf("invalid import: tenant %q does not match your authorized tenant UID %q", uid, actualTenantID), "")
+			return
 		}
-		if err = d.Set("context", tenantString); err != nil {
-			return nil, err
-		}
-		d.SetId(fmt.Sprintf("platformsetting-%s", actualTenantId))
+		id = platformSettingIDPrefix + actualTenantID
 	} else {
-		if resolvedID != getProviderProjectUID(m) {
-			return nil, fmt.Errorf("invalid import: given project %q and provider project UID %q are different — project must match the provider configuration", uid, getProviderProjectUID(m))
+		projectUID := getProviderProjectUID(r.meta)
+		if resolvedID != projectUID {
+			resp.Diagnostics.AddError(fmt.Sprintf("invalid import: given project %q and provider project UID %q are different — project must match the provider configuration", uid, projectUID), "")
+			return
 		}
-		if err = d.Set("context", "project"); err != nil {
-			return nil, err
-		}
-		d.SetId(fmt.Sprintf("platformsetting-%s", getProviderProjectUID(m)))
+		id = platformSettingIDPrefix + projectUID
 	}
-
-	diags := resourcePlatformSettingRead(ctx, d, m)
-	if diags.HasError() {
-		return nil, fmt.Errorf("could not read platform settings for import: %v", diags)
-	}
-	return []*schema.ResourceData{d}, nil
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("context"), platformContext)...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), id)...)
 }

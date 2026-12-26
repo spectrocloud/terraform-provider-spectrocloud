@@ -51,6 +51,17 @@ docs-score-check: ## Fail when docs score has unresolved defects
 	python3 tools/docs_score/score.py --json-only
 	@python3 -c 'import json,sys; d=json.load(open("tools/docs_score/score.json")); ts=d.get("total_score",0); pf=d.get("pages_failing",0); print(f"docs score check: total_score={ts}, pages_failing={pf}"); sys.exit(1 if (ts > 0 and pf > 0) else 0)'
 
+##@ Schema Guard Targets
+# The schema snapshot guards the SDK v2 -> Plugin Framework migration: moving a
+# resource or data source must not change the provider schema Terraform sees.
+# See tools/schemadiff/README.md.
+.PHONY: schema-check schema-snapshot
+schema-check: ## Fail when the provider schema differs from tools/schemadiff/schema_snapshot.txt
+	go run ./tools/schemadiff
+
+schema-snapshot: ## Regenerate tools/schemadiff/schema_snapshot.txt after an intended schema change
+	go run ./tools/schemadiff -write
+
 ##@ Test Targets
 # Note: despite the historical `testacc` name, nothing in this repo uses the
 # Terraform acceptance-test framework (no resource.TestCase blocks gated on

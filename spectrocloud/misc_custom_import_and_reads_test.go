@@ -28,18 +28,6 @@ func TestResourceClusterCustomImport_ValidID(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// GetCommonRegistryOci (6.6%) - non-empty ID branch
-// ---------------------------------------------------------------------------
-
-func TestGetCommonRegistryOci_ValidID(t *testing.T) {
-	defer func() { _ = recover() }()
-
-	d := resourceRegistryOciEcr().TestResourceData()
-	d.SetId("test-registry-uid")
-	_, _ = GetCommonRegistryOci(d, unitTestMockAPIClient)
-}
-
-// ---------------------------------------------------------------------------
 // resolveAccountByName variants (part of cloud account import)
 // ---------------------------------------------------------------------------
 

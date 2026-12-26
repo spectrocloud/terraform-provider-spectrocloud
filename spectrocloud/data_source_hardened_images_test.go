@@ -4,66 +4,61 @@ import (
 	"context"
 	"testing"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	"github.com/spectrocloud/terraform-provider-spectrocloud/tests/mockApiServer/routes"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	"github.com/spectrocloud/terraform-provider-spectrocloud/tests/mockApiServer/routes"
 )
 
-func TestDataSourceHardenedImagesRead(t *testing.T) {
+func TestHardenedImagesDataSourceRead(t *testing.T) {
 	routes.ResetHardenedImagesState()
-	d := dataSourceHardenedImages().TestResourceData()
+	resp := readFrameworkDataSource(t, NewHardenedImagesDataSource(), unitTestMockAPIClient, nil)
 
-	diags := dataSourceHardenedImagesRead(context.Background(), d, unitTestMockAPIClient)
+	requireNoDiags(t, resp)
+	assert.Equal(t, "test-tenant-uid", stateString(t, resp, "id"))
+	assert.Equal(t, "InProgress", stateString(t, resp, "state"))
 
-	assert.Empty(t, diags)
-	assert.Equal(t, "test-tenant-uid", d.Id())
-	assert.Equal(t, "InProgress", d.Get("state"))
+	var failed int64
+	require.False(t, resp.State.GetAttribute(context.Background(), path.Root("failed_clusters_count"), &failed).HasError())
 	// Every third synthetic cluster is reported as failed.
-	assert.Equal(t, routes.MockHardenedImagesClusterCount/3, d.Get("failed_clusters_count"))
-	assert.Len(t, d.Get("clusters").([]interface{}), routes.MockHardenedImagesClusterCount)
-	assert.Equal(t, 0, d.Get("excluded_cluster_uids").(*schema.Set).Len())
+	assert.Equal(t, int64(routes.MockHardenedImagesClusterCount/3), failed)
 
-	first := d.Get("clusters").([]interface{})[0].(map[string]interface{})
-	assert.Equal(t, routes.MockHardenedImagesClusterUID(1), first["uid"])
-	assert.Equal(t, "Default", first["project_name"])
+	clusters := stateList(t, resp, "clusters")
+	assert.Len(t, clusters, routes.MockHardenedImagesClusterCount)
+	assert.Empty(t, stateStrings(t, resp, "excluded_cluster_uids"))
+
+	first := objectAttrs(t, clusters[0])
+	assert.Equal(t, types.StringValue(routes.MockHardenedImagesClusterUID(1)), first["uid"])
+	assert.Equal(t, types.StringValue("Default"), first["project_name"])
 }
 
 // The data source must report the clusters that have been opted out.
-func TestDataSourceHardenedImagesReadReportsExclusions(t *testing.T) {
+func TestHardenedImagesDataSourceReadReportsExclusions(t *testing.T) {
 	routes.ResetHardenedImagesState()
+	defer routes.ResetHardenedImagesState()
 	c := getV1ClientWithResourceContext(unitTestMockAPIClient, tenantString)
-	require.NoError(t, c.UpdateImagePullSecretClusterExclusion(
-		[]string{routes.MockHardenedImagesClusterUID(4)}, true))
+	require.NoError(t, c.UpdateImagePullSecretClusterExclusion([]string{routes.MockHardenedImagesClusterUID(4)}, true))
 
-	d := dataSourceHardenedImages().TestResourceData()
-	require.Empty(t, dataSourceHardenedImagesRead(context.Background(), d, unitTestMockAPIClient))
+	resp := readFrameworkDataSource(t, NewHardenedImagesDataSource(), unitTestMockAPIClient, nil)
 
-	excluded := d.Get("excluded_cluster_uids").(*schema.Set)
-	assert.Equal(t, 1, excluded.Len())
-	assert.True(t, excluded.Contains(routes.MockHardenedImagesClusterUID(4)))
-
-	routes.ResetHardenedImagesState()
+	requireNoDiags(t, resp)
+	assert.Equal(t, []string{routes.MockHardenedImagesClusterUID(4)}, stateStrings(t, resp, "excluded_cluster_uids"))
 }
 
-func TestDataSourceHardenedImagesReadWithFilters(t *testing.T) {
+func TestHardenedImagesDataSourceReadWithFilters(t *testing.T) {
 	routes.ResetHardenedImagesState()
-	d := dataSourceHardenedImages().TestResourceData()
-	require.NoError(t, d.Set("cluster_name", "hardened-cluster-1"))
-	require.NoError(t, d.Set("project_uid", "test-project-uid"))
+	resp := readFrameworkDataSource(t, NewHardenedImagesDataSource(), unitTestMockAPIClient, map[string]tftypes.Value{
+		"cluster_name": strVal("hardened-cluster-1"), "project_uid": strVal("test-project-uid"),
+	})
 
-	diags := dataSourceHardenedImagesRead(context.Background(), d, unitTestMockAPIClient)
-
-	assert.Empty(t, diags)
-	assert.Equal(t, "test-tenant-uid", d.Id())
+	requireNoDiags(t, resp)
+	assert.Equal(t, "test-tenant-uid", stateString(t, resp, "id"))
+	assert.Equal(t, "hardened-cluster-1", stateString(t, resp, "cluster_name"), "filters are echoed")
 }
 
-func TestDataSourceHardenedImagesReadNegative(t *testing.T) {
-	d := dataSourceHardenedImages().TestResourceData()
-
-	diags := dataSourceHardenedImagesRead(context.Background(), d, unitTestMockAPINegativeClient)
-
-	require.NotEmpty(t, diags)
-	assert.Contains(t, diags[0].Summary, "Invalid hardened images status request")
+func TestHardenedImagesDataSourceReadNegative(t *testing.T) {
+	resp := readFrameworkDataSource(t, NewHardenedImagesDataSource(), unitTestMockAPINegativeClient, nil)
+	requireErrorContains(t, resp, "Invalid hardened images status request")
 }

@@ -1,39 +1,32 @@
 package spectrocloud
 
 import (
-	"context"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-// TestDataSourceClusterConfigPolicyRead exercises the success path against
-// the mock's getClusterConfigPolicyResponse() fixture
-// (tests/mockApiServer/routes/mockClusterConfigPolicy.go), which returns a
-// policy named "test-cluster-config-policy" with UID
-// "test-cluster-config-policy-id".
-func TestDataSourceClusterConfigPolicyRead(t *testing.T) {
-	d := dataSourceClusterConfigPolicy().TestResourceData()
-	_ = d.Set("name", "test-cluster-config-policy")
-	_ = d.Set("context", "project")
+// The mock's policy fixture is named "test-cluster-config-policy", with UID
+// "test-cluster-config-policy-id" and one schedule.
+func TestClusterConfigPolicyDataSourceRead(t *testing.T) {
+	resp := readFrameworkDataSource(t, NewClusterConfigPolicyDataSource(), unitTestMockAPIClient, map[string]tftypes.Value{
+		"name": strVal("test-cluster-config-policy"), "context": strVal("project"),
+	})
 
-	diags := dataSourceClusterConfigPolicyRead(context.Background(), d, unitTestMockAPIClient)
-	assert.False(t, diags.HasError(), "diags: %+v", diags)
-	assert.Equal(t, "test-cluster-config-policy-id", d.Id())
-	assert.Equal(t, "test-cluster-config-policy", d.Get("name"))
-	schedules := d.Get("schedules").([]interface{})
-	assert.Len(t, schedules, 1)
+	requireNoDiags(t, resp)
+	assert.Equal(t, "test-cluster-config-policy-id", stateString(t, resp, "id"))
+	assert.Equal(t, "test-cluster-config-policy", stateString(t, resp, "name"))
+	schedules := stateList(t, resp, "schedules")
+	require.Len(t, schedules, 1)
+	assert.NotEmpty(t, objectAttrs(t, schedules[0])["start_cron"].String())
 }
 
-// TestDataSourceClusterConfigPolicyRead_NotFound exercises the
-// GetClusterConfigPolicyByName error branch: the mock's policy list only
-// contains "test-cluster-config-policy", so any other name is filtered out
-// client-side and the SDK returns a clean "not found" error.
-func TestDataSourceClusterConfigPolicyRead_NotFound(t *testing.T) {
-	d := dataSourceClusterConfigPolicy().TestResourceData()
-	_ = d.Set("name", "does-not-exist")
-	_ = d.Set("context", "project")
-
-	diags := dataSourceClusterConfigPolicyRead(context.Background(), d, unitTestMockAPIClient)
-	assert.True(t, diags.HasError())
+// The mock's policy list only has the policy above, so any other name is not found.
+func TestClusterConfigPolicyDataSourceReadNotFound(t *testing.T) {
+	resp := readFrameworkDataSource(t, NewClusterConfigPolicyDataSource(), unitTestMockAPIClient, map[string]tftypes.Value{
+		"name": strVal("does-not-exist"), "context": strVal("project"),
+	})
+	assert.True(t, resp.Diagnostics.HasError())
 }

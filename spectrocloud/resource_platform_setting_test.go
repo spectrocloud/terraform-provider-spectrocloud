@@ -4,177 +4,517 @@ import (
 	"context"
 	"testing"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	"github.com/spectrocloud/palette-sdk-go/api/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/spectrocloud/terraform-provider-spectrocloud/tests/mockApiServer/routes"
 )
 
-////
-// This resource is a singleton that touches ~10 SDK endpoints
-// (session_timeout, cluster_role_binding, login_banner, remediation × 2,
-// FIPS × 3, upgrade settings). All were previously unmocked, which
-// pinned coverage at 9.1%. Batch 2b wires the endpoints (see
-// tests/mockApiServer/routes/mockPlatformSetting.go) and adds:
-//   - full CRUD for the tenant context
-//   - Read for the project context (project has fewer branches)
-//   - the customize-diff branch (project context rejects tenant-only fields)
-//   - the FIPS conversion helpers convertFIPSBool / convertFIPSString
+// The mock API (tests/mockApiServer/routes/mockPlatformSetting.go) serves a session timeout of 240, an enabled
+// cluster role binding, the login banner "Welcome" and unlocked agent upgrades.
 
-// prepareTenantPlatformSettingResourceData builds a fixture in the
-// tenant context. The tenant path exercises the FIPS/login-banner/
-// role-binding branches project can't reach.
-func prepareTenantPlatformSettingResourceData(t *testing.T) *schema.ResourceData {
-	t.Helper()
-	d := resourcePlatformSetting().TestResourceData()
-	require.NoError(t, d.Set("context", "tenant"))
-	require.NoError(t, d.Set("session_timeout", 240))
-	require.NoError(t, d.Set("pause_agent_upgrades", "unlock"))
-	require.NoError(t, d.Set("cluster_auto_remediation", false))
-	require.NoError(t, d.Set("automatic_cluster_role_binding", true))
-	require.NoError(t, d.Set("non_fips_addon_pack", false))
-	require.NoError(t, d.Set("non_fips_features", false))
-	require.NoError(t, d.Set("non_fips_cluster_import", false))
-	require.NoError(t, d.Set("login_banner", []interface{}{
-		map[string]interface{}{
-			"title":   "Welcome",
-			"message": "Login banner message",
-		},
-	}))
-	return d
+const (
+	reapplyT1 = "2026-12-01T10:00:00Z"
+	reapplyT2 = "2026-12-01T11:00:00Z"
+)
+
+var loginBannerTf = tftypes.Object{AttributeTypes: map[string]tftypes.Type{"title": tftypes.String, "message": tftypes.String}}
+
+func bannerTf(title, message string) tftypes.Value {
+	return tfList(loginBannerTf, tfObj(loginBannerTf, map[string]tftypes.Value{"title": strVal(title), "message": strVal(message)}))
 }
 
-func prepareProjectPlatformSettingResourceData(t *testing.T) *schema.ResourceData {
-	t.Helper()
-	d := resourcePlatformSetting().TestResourceData()
-	require.NoError(t, d.Set("context", "project"))
-	require.NoError(t, d.Set("cluster_auto_remediation", false))
-	require.NoError(t, d.Set("enable_auto_remediation", true))
-	require.NoError(t, d.Set("pause_agent_upgrades", "unlock"))
-	return d
+func newPlatformSettingHarness(t *testing.T, meta any) *resourceHarness {
+	return newResourceHarness(t, NewPlatformSettingResource(), meta)
 }
 
-func TestResourcePlatformSettingCreateTenant(t *testing.T) {
-	// resourcePlatformSettingCreate delegates to updatePlatformSettings
-	// which fans out across all the tenant-scoped endpoints. The mock
-	// answers each with 204/success; Create should set d.Id() to the
-	// canonical "platformsetting-<tenantUid>".
-	d := prepareTenantPlatformSettingResourceData(t)
-
-	diags := resourcePlatformSettingCreate(context.Background(), d, unitTestMockAPIClient)
-	assert.False(t, diags.HasError(), "diags: %+v", diags)
-	assert.Equal(t, "platformsetting-test-tenant-uid", d.Id(),
-		"tenant Create must set the platformsetting-<tenantUid> ID")
+// platformSettingConfig is a configuration with the defaults, plus the given attributes.
+func platformSettingConfig(context string, extra map[string]tftypes.Value) map[string]tftypes.Value {
+	cfg := map[string]tftypes.Value{
+		"context":                        strVal(context),
+		"pause_agent_upgrades":           strVal("unlock"),
+		"enable_auto_remediation":        boolVal(true),
+		"cluster_auto_remediation":       boolVal(false),
+		"automatic_cluster_role_binding": boolVal(true),
+		"login_banner":                   tfList(loginBannerTf),
+	}
+	for k, v := range extra {
+		cfg[k] = v
+	}
+	return cfg
 }
 
-func TestResourcePlatformSettingCreateProject(t *testing.T) {
-	// Project context skips the tenant-only endpoints and calls the
-	// project remediation PUT plus the upgrade-setting POST.
-	d := prepareProjectPlatformSettingResourceData(t)
-
-	diags := resourcePlatformSettingCreate(context.Background(), d, unitTestMockAPIClient)
-	assert.False(t, diags.HasError(), "diags: %+v", diags)
-	assert.Contains(t, d.Id(), "platformsetting-",
-		"project Create must set an ID with the platformsetting- prefix")
+func platformSettingState(h *resourceHarness, id string, cfg map[string]tftypes.Value) tftypes.Value {
+	attrs := map[string]tftypes.Value{"id": strVal(id)}
+	if _, ok := cfg["session_timeout"]; !ok && cfg["context"].Equal(strVal("tenant")) {
+		attrs["session_timeout"] = intVal(240)
+	}
+	for k, v := range cfg {
+		attrs[k] = v
+	}
+	return h.value(attrs)
 }
 
-func TestResourcePlatformSettingReadTenant(t *testing.T) {
-	d := prepareTenantPlatformSettingResourceData(t)
-	d.SetId("platformsetting-test-tenant-uid")
+const tenantSettingID = "platformsetting-test-tenant-uid"
 
-	diags := resourcePlatformSettingRead(context.Background(), d, unitTestMockAPIClient)
-	assert.False(t, diags.HasError(), "diags: %+v", diags)
-	// The mock's authTokenSettings returns ExpiryTimeMinutes=240 — Read
-	// should push that back into state.
-	assert.Equal(t, 240, d.Get("session_timeout"))
-	// clusterRbacSettings returns AutomaticClusterRoleBinding="enabled".
-	assert.Equal(t, true, d.Get("automatic_cluster_role_binding"))
-	// upgrade settings → pause_agent_upgrades="unlock"
-	assert.Equal(t, "unlock", d.Get("pause_agent_upgrades"))
-	// login_banner should be populated with the mock's fixture values.
-	banner := d.Get("login_banner").([]interface{})
-	require.Len(t, banner, 1)
-	b := banner[0].(map[string]interface{})
-	assert.Equal(t, "Welcome", b["title"])
-	assert.Equal(t, "Login banner message", b["message"])
+// projectSettingID is the ID of the settings of the provider's project; the mock client exists once TestMain ran.
+func projectSettingID() string {
+	return "platformsetting-" + getProviderProjectUID(unitTestMockAPIClient)
 }
 
-func TestResourcePlatformSettingReadProject(t *testing.T) {
-	d := prepareProjectPlatformSettingResourceData(t)
-	d.SetId("platformsetting-test-project-uid")
+func TestPlatformSettingSchema(t *testing.T) {
+	var meta resource.MetadataResponse
+	NewPlatformSettingResource().Metadata(context.Background(), resource.MetadataRequest{ProviderTypeName: "spectrocloud"}, &meta)
+	assert.Equal(t, "spectrocloud_platform_setting", meta.TypeName)
 
-	diags := resourcePlatformSettingRead(context.Background(), d, unitTestMockAPIClient)
-	assert.False(t, diags.HasError(), "diags: %+v", diags)
-	// project remediation Read sets both cluster_auto_remediation and
-	// enable_auto_remediation from the SDK response.
-	assert.Equal(t, true, d.Get("enable_auto_remediation"))
-	assert.Equal(t, "unlock", d.Get("pause_agent_upgrades"))
+	h := newPlatformSettingHarness(t, nil)
+	assert.Equal(t, int64(2), h.schema.Schema.Version)
+	assert.Contains(t, h.schema.Schema.Blocks, "timeouts")
+	assert.Contains(t, h.schema.Schema.Blocks, "login_banner")
+	for _, name := range []string{"context", "session_timeout", "pause_agent_upgrades", "enable_auto_remediation", "cluster_auto_remediation", "automatic_cluster_role_binding"} {
+		a := h.schema.Schema.Attributes[name]
+		assert.True(t, a.IsOptional() && a.IsComputed(), name)
+	}
+	for _, name := range []string{"non_fips_addon_pack", "non_fips_features", "non_fips_cluster_import", "pause_agent_upgrades_reapply_trigger"} {
+		a := h.schema.Schema.Attributes[name]
+		assert.True(t, a.IsOptional() && !a.IsComputed(), name)
+	}
 }
 
-func TestResourcePlatformSettingReadWithoutID(t *testing.T) {
-	// Same singleton-ID guard we've pinned on other tenant-wide
-	// resources: a Read against an empty ID early-returns after
-	// resolving the tenant UID.
-	d := prepareTenantPlatformSettingResourceData(t)
-	d.SetId("")
-	diags := resourcePlatformSettingRead(context.Background(), d, unitTestMockAPIClient)
-	assert.Empty(t, diags)
-	assert.Empty(t, d.Id())
-}
-
-func TestResourcePlatformSettingUpdate(t *testing.T) {
-	// Update calls the specific PUT endpoints when HasChange fires.
-	// On TestResourceData HasChange won't trigger for double-Set, so
-	// most branches are no-ops; but Update still returns diags empty
-	// and exercises the outer tenant-UID resolution + the always-run
-	// upgrade-setting POST.
-	d := prepareTenantPlatformSettingResourceData(t)
-	d.SetId("platformsetting-test-tenant-uid")
-
-	diags := resourcePlatformSettingUpdate(context.Background(), d, unitTestMockAPIClient)
-	assert.False(t, diags.HasError(), "diags: %+v", diags)
-}
-
-func TestResourcePlatformSettingDelete(t *testing.T) {
-	// Delete delegates to updatePlatformSettingsDefault which resets
-	// values on the API side but doesn't clear d.Id() — Terraform
-	// handles state removal after a successful Delete. So we only
-	// assert diags stay clean.
-	d := prepareTenantPlatformSettingResourceData(t)
-	d.SetId("platformsetting-test-tenant-uid")
-
-	diags := resourcePlatformSettingDelete(context.Background(), d, unitTestMockAPIClient)
-	assert.False(t, diags.HasError(), "diags: %+v", diags)
-}
-
-// TestValidateContextDependencies covers the CustomizeDiff guard —
-// project context rejects tenant-only fields.
-func TestValidateContextDependencies(t *testing.T) {
-	// Can't directly build a *schema.ResourceDiff, but the func only
-	// reads via diff.Get/GetOk which TestResourceData satisfies via
-	// its own Get/GetOk. Since we can't build the type, exercise the
-	// guard indirectly by verifying resourcePlatformSetting()'s schema
-	// wires it up. The passthrough for tenant context is already
-	// tested implicitly by TestResourcePlatformSettingCreateTenant.
-	assert.NotNil(t, validateContextDependencies)
-}
-
-// TestConvertFIPS_Bool_String pins the two-line FIPS helpers. Kept
-// as a small paired test because both direction converters share
-// domain semantics and a break in either is a data corruption bug.
-func TestConvertFIPS_Bool_String(t *testing.T) {
+func TestFIPSConversions(t *testing.T) {
 	assert.Equal(t, "nonFipsEnabled", convertFIPSBool(true))
 	assert.Equal(t, "nonFipsDisabled", convertFIPSBool(false))
-
 	assert.True(t, convertFIPSString("nonFipsEnabled"))
 	assert.False(t, convertFIPSString("nonFipsDisabled"))
 	assert.False(t, convertFIPSString("garbage"), "unknown values must not silently equal true")
+	assert.False(t, fipsConfigEnabled(nil))
+	assert.False(t, fipsConfigEnabled(&models.V1NonFipsConfig{}))
 }
 
-// TestResourcePlatformSettingImport covers the empty-ID guard on the
-// importer.
-func TestResourcePlatformSettingImport_InvalidID(t *testing.T) {
-	d := resourcePlatformSetting().TestResourceData()
-	d.SetId("no-separator")
-	_, err := resourcePlatformSettingImport(context.Background(), d, unitTestMockAPIClient)
-	require.Error(t, err, "import ID must be scope:name — no-separator should fail ParseResourceID")
+func TestValidatePlatformSetting(t *testing.T) {
+	noBanner := types.ListValueMust(types.ObjectType{AttrTypes: loginBannerAttrTypes}, nil)
+	banner := types.ListValueMust(types.ObjectType{AttrTypes: loginBannerAttrTypes}, []attr.Value{
+		types.ObjectValueMust(loginBannerAttrTypes, map[string]attr.Value{"title": types.StringValue("t"), "message": types.StringValue("m")}),
+	})
+	model := func(ctx, pause, trigger string) platformSettingModel {
+		m := platformSettingModel{
+			Context:                          types.StringValue(ctx),
+			PauseAgentUpgrades:               types.StringValue(pause),
+			PauseAgentUpgradesReapplyTrigger: types.StringNull(),
+			LoginBanner:                      noBanner,
+		}
+		if trigger != "" {
+			m.PauseAgentUpgradesReapplyTrigger = types.StringValue(trigger)
+		}
+		return m
+	}
+
+	t.Run("project rejects the tenant attributes", func(t *testing.T) {
+		withBanner := model("project", "unlock", "")
+		withBanner.LoginBanner = banner
+		withFIPS := model("project", "unlock", "")
+		withFIPS.NonFipsFeatures = types.BoolValue(true)
+		for name, tc := range map[string]struct {
+			plan       platformSettingModel
+			session    bool
+			attributes string
+		}{
+			"session_timeout":                      {model("project", "unlock", ""), true, "session_timeout"},
+			"login_banner":                         {withBanner, false, "login_banner"},
+			"non_fips_features":                    {withFIPS, false, "non_fips_features"},
+			"pause_agent_upgrades_reapply_trigger": {model("project", "lock", reapplyT1), false, "pause_agent_upgrades_reapply_trigger"},
+		} {
+			err := validatePlatformSetting(tc.plan, platformSettingModel{}, tc.session, true)
+			require.Error(t, err, name)
+			assert.Contains(t, err.Error(), `"`+tc.attributes+`" is not allowed when context is set to 'project'`, name)
+		}
+	})
+
+	t.Run("project allows a FIPS attribute set to false", func(t *testing.T) {
+		m := model("project", "unlock", "")
+		m.NonFipsAddonPack = types.BoolValue(false)
+		require.NoError(t, validatePlatformSetting(m, platformSettingModel{}, false, true))
+	})
+
+	t.Run("a changed trigger needs lock", func(t *testing.T) {
+		err := validatePlatformSetting(model("tenant", "unlock", reapplyT1), model("tenant", "unlock", ""), false, false)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `can only be changed when pause_agent_upgrades is "lock"`)
+		require.Error(t, validatePlatformSetting(model("tenant", "unlock", reapplyT1), platformSettingModel{}, false, true), "a new resource")
+		require.Error(t, validatePlatformSetting(model("tenant", "unlock", reapplyT2), model("tenant", "lock", reapplyT1), false, false))
+		require.NoError(t, validatePlatformSetting(model("tenant", "lock", reapplyT2), model("tenant", "lock", reapplyT1), false, false))
+	})
+
+	t.Run("an unchanged leftover trigger is ignored when switching to unlock", func(t *testing.T) {
+		require.NoError(t, validatePlatformSetting(model("tenant", "unlock", reapplyT1), model("tenant", "lock", reapplyT1), false, false))
+	})
+
+	t.Run("a removed trigger is fine", func(t *testing.T) {
+		require.NoError(t, validatePlatformSetting(model("tenant", "unlock", ""), model("tenant", "lock", reapplyT1), false, false))
+	})
+
+	t.Run("unknown values are skipped", func(t *testing.T) {
+		m := model("tenant", "unlock", "")
+		m.PauseAgentUpgradesReapplyTrigger = types.StringUnknown()
+		require.NoError(t, validatePlatformSetting(m, platformSettingModel{}, false, true))
+	})
+}
+
+func modifyPlatformSettingPlan(t *testing.T, h *resourceHarness, config map[string]tftypes.Value, state tftypes.Value) *resource.ModifyPlanResponse {
+	t.Helper()
+	req := resource.ModifyPlanRequest{
+		Config: tfsdk.Config{Schema: h.schema.Schema, Raw: h.value(config)},
+		Plan:   tfsdk.Plan{Schema: h.schema.Schema, Raw: h.plan(config)},
+		State:  h.tfState(state),
+	}
+	resp := &resource.ModifyPlanResponse{Plan: req.Plan}
+	h.r.(resource.ResourceWithModifyPlan).ModifyPlan(context.Background(), req, resp)
+	return resp
+}
+
+func TestPlatformSettingModifyPlan(t *testing.T) {
+	h := newPlatformSettingHarness(t, nil)
+	none := tftypes.NewValue(h.objType, nil)
+
+	t.Run("tenant settings are valid", func(t *testing.T) {
+		requireNoResourceDiags(t, modifyPlatformSettingPlan(t, h, platformSettingConfig("tenant", map[string]tftypes.Value{"session_timeout": intVal(60)}), none).Diagnostics)
+	})
+	t.Run("project with a session timeout", func(t *testing.T) {
+		resp := modifyPlatformSettingPlan(t, h, platformSettingConfig("project", map[string]tftypes.Value{"session_timeout": intVal(60)}), none)
+		require.True(t, resp.Diagnostics.HasError())
+		assert.Contains(t, resp.Diagnostics[0].Summary(), `"session_timeout" is not allowed`)
+	})
+	t.Run("a session timeout left in state by the tenant context is not an error for a project", func(t *testing.T) {
+		// session_timeout is computed: a value Palette reported must not trip the check, only a configured one does.
+		state := platformSettingState(h, tenantSettingID, platformSettingConfig("tenant", nil))
+		requireNoResourceDiags(t, modifyPlatformSettingPlan(t, h, platformSettingConfig("project", nil), state).Diagnostics)
+	})
+	t.Run("trigger while unlock", func(t *testing.T) {
+		resp := modifyPlatformSettingPlan(t, h, platformSettingConfig("tenant", map[string]tftypes.Value{"pause_agent_upgrades_reapply_trigger": strVal(reapplyT1)}), none)
+		require.True(t, resp.Diagnostics.HasError())
+		assert.Contains(t, resp.Diagnostics[0].Summary(), `can only be changed when pause_agent_upgrades is "lock"`)
+	})
+	t.Run("destroy", func(t *testing.T) {
+		resp := &resource.ModifyPlanResponse{}
+		h.r.(resource.ResourceWithModifyPlan).ModifyPlan(context.Background(), resource.ModifyPlanRequest{
+			Plan: tfsdk.Plan{Schema: h.schema.Schema, Raw: tftypes.NewValue(h.objType, nil)},
+		}, resp)
+		requireNoResourceDiags(t, resp.Diagnostics)
+	})
+}
+
+func TestPlatformSettingTriggerValidator(t *testing.T) {
+	invalid := func(value types.String) bool {
+		resp := &validator.StringResponse{}
+		rfc3339Validator{}.ValidateString(context.Background(), validator.StringRequest{Path: path.Root("pause_agent_upgrades_reapply_trigger"), ConfigValue: value}, resp)
+		return resp.Diagnostics.HasError()
+	}
+	assert.False(t, invalid(types.StringValue(reapplyT1)))
+	assert.False(t, invalid(types.StringNull()))
+	assert.False(t, invalid(types.StringUnknown()))
+	assert.True(t, invalid(types.StringValue("now")))
+	assert.NotEmpty(t, rfc3339Validator{}.Description(context.Background()))
+	assert.NotEmpty(t, rfc3339Validator{}.MarkdownDescription(context.Background()))
+}
+
+func TestPlatformSettingCreate(t *testing.T) {
+	h := newPlatformSettingHarness(t, unitTestMockAPIClient)
+
+	t.Run("tenant", func(t *testing.T) {
+		routes.ResetUpgradeSettingsCalls()
+		resp := h.create(platformSettingConfig("tenant", map[string]tftypes.Value{
+			"session_timeout":         intVal(60),
+			"non_fips_addon_pack":     boolVal(true),
+			"login_banner":            bannerTf("Welcome", "Login banner message"),
+			"pause_agent_upgrades":    strVal("lock"),
+			"non_fips_features":       boolVal(false),
+			"non_fips_cluster_import": boolVal(true),
+		}))
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.Equal(t, tenantSettingID, attrString(t, resp.State, "id"))
+		assert.Equal(t, int64(60), attrInt(t, resp.State, "session_timeout"))
+		assert.Equal(t, []string{"lock"}, routes.UpgradeSettingsCalls())
+	})
+
+	t.Run("tenant without a session timeout takes the one from Palette", func(t *testing.T) {
+		resp := h.create(platformSettingConfig("tenant", nil))
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.Equal(t, int64(240), attrInt(t, resp.State, "session_timeout"))
+	})
+
+	t.Run("project", func(t *testing.T) {
+		routes.ResetUpgradeSettingsCalls()
+		resp := h.create(platformSettingConfig("project", nil))
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.Equal(t, projectSettingID(), attrString(t, resp.State, "id"))
+		assert.True(t, attrIsNull(t, resp.State, "session_timeout"))
+		assert.Equal(t, []string{"unlock"}, routes.UpgradeSettingsCalls())
+	})
+
+	t.Run("a session timeout out of range", func(t *testing.T) {
+		resp := h.create(platformSettingConfig("tenant", map[string]tftypes.Value{"session_timeout": intVal(1 << 40)}))
+		require.True(t, resp.Diagnostics.HasError())
+		assert.Contains(t, resp.Diagnostics[0].Summary(), "out of range for int32")
+		assert.True(t, resp.State.Raw.IsNull(), "nothing was created")
+	})
+
+	t.Run("API error creates nothing", func(t *testing.T) {
+		hn := newPlatformSettingHarness(t, unitTestMockAPINegativeClient)
+		for _, ctx := range []string{"tenant", "project"} {
+			resp := hn.create(platformSettingConfig(ctx, nil))
+			require.True(t, resp.Diagnostics.HasError(), ctx)
+			assert.True(t, resp.State.Raw.IsNull(), ctx)
+		}
+	})
+}
+
+func TestPlatformSettingRead(t *testing.T) {
+	h := newPlatformSettingHarness(t, unitTestMockAPIClient)
+
+	t.Run("tenant", func(t *testing.T) {
+		// Palette reports other values than the state holds: they are refreshed.
+		cfg := platformSettingConfig("tenant", map[string]tftypes.Value{
+			"session_timeout":                intVal(10),
+			"automatic_cluster_role_binding": boolVal(false),
+			"pause_agent_upgrades":           strVal("lock"),
+			"login_banner":                   bannerTf("Old", "Old message"),
+		})
+		resp := h.read(platformSettingState(h, tenantSettingID, cfg))
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.Equal(t, int64(240), attrInt(t, resp.State, "session_timeout"))
+		assert.Equal(t, "unlock", attrString(t, resp.State, "pause_agent_upgrades"))
+		var binding, enable types.Bool
+		require.False(t, resp.State.GetAttribute(context.Background(), path.Root("automatic_cluster_role_binding"), &binding).HasError())
+		require.False(t, resp.State.GetAttribute(context.Background(), path.Root("enable_auto_remediation"), &enable).HasError())
+		assert.True(t, binding.ValueBool())
+		assert.True(t, enable.ValueBool())
+		var banner types.List
+		require.False(t, resp.State.GetAttribute(context.Background(), path.Root("login_banner"), &banner).HasError())
+		got, ok, _ := firstElement[loginBannerModel](context.Background(), banner)
+		require.True(t, ok)
+		assert.Equal(t, "Welcome", got.Title.ValueString())
+		assert.Equal(t, "Login banner message", got.Message.ValueString())
+	})
+
+	t.Run("FIPS settings are only refreshed when enabled in state", func(t *testing.T) {
+		cfg := platformSettingConfig("tenant", map[string]tftypes.Value{
+			"non_fips_addon_pack": boolVal(true), // Palette reports it disabled
+			"non_fips_features":   boolVal(false),
+		})
+		resp := h.read(platformSettingState(h, tenantSettingID, cfg))
+		requireNoResourceDiags(t, resp.Diagnostics)
+		var pack, features, imports types.Bool
+		for name, v := range map[string]*types.Bool{"non_fips_addon_pack": &pack, "non_fips_features": &features, "non_fips_cluster_import": &imports} {
+			require.False(t, resp.State.GetAttribute(context.Background(), path.Root(name), v).HasError())
+		}
+		assert.False(t, pack.IsNull() || pack.ValueBool(), "refreshed to disabled")
+		assert.False(t, features.IsNull())
+		assert.False(t, features.ValueBool())
+		assert.True(t, imports.IsNull(), "not configured, not refreshed")
+	})
+
+	t.Run("the trigger is not read from Palette", func(t *testing.T) {
+		cfg := platformSettingConfig("tenant", map[string]tftypes.Value{"pause_agent_upgrades": strVal("lock"), "pause_agent_upgrades_reapply_trigger": strVal(reapplyT1)})
+		resp := h.read(platformSettingState(h, tenantSettingID, cfg))
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.Equal(t, reapplyT1, attrString(t, resp.State, "pause_agent_upgrades_reapply_trigger"))
+	})
+
+	t.Run("project", func(t *testing.T) {
+		cfg := platformSettingConfig("project", map[string]tftypes.Value{"cluster_auto_remediation": boolVal(true), "enable_auto_remediation": boolVal(false), "automatic_cluster_role_binding": tftypes.NewValue(tftypes.Bool, nil)})
+		resp := h.read(platformSettingState(h, projectSettingID(), cfg))
+		requireNoResourceDiags(t, resp.Diagnostics)
+		var enable, cluster types.Bool
+		require.False(t, resp.State.GetAttribute(context.Background(), path.Root("enable_auto_remediation"), &enable).HasError())
+		require.False(t, resp.State.GetAttribute(context.Background(), path.Root("cluster_auto_remediation"), &cluster).HasError())
+		assert.True(t, enable.ValueBool())
+		assert.False(t, cluster.ValueBool())
+		assert.True(t, attrIsNull(t, resp.State, "session_timeout"))
+		// An imported project has no value for it: the attribute default is used so no change is planned.
+		var binding types.Bool
+		require.False(t, resp.State.GetAttribute(context.Background(), path.Root("automatic_cluster_role_binding"), &binding).HasError())
+		assert.False(t, binding.IsNull())
+		assert.False(t, binding.ValueBool())
+	})
+
+	t.Run("a state without ID is removed", func(t *testing.T) {
+		resp := h.read(platformSettingState(h, "", platformSettingConfig("tenant", nil)))
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.True(t, resp.State.Raw.IsNull())
+	})
+
+	t.Run("a null login banner becomes an empty list", func(t *testing.T) {
+		cfg := platformSettingConfig("project", nil)
+		delete(cfg, "login_banner")
+		resp := h.read(platformSettingState(h, projectSettingID(), cfg))
+		requireNoResourceDiags(t, resp.Diagnostics)
+		var banner types.List
+		require.False(t, resp.State.GetAttribute(context.Background(), path.Root("login_banner"), &banner).HasError())
+		assert.False(t, banner.IsNull())
+		assert.Empty(t, banner.Elements())
+	})
+}
+
+func TestPlatformSettingUpdate(t *testing.T) {
+	h := newPlatformSettingHarness(t, unitTestMockAPIClient)
+
+	// update plans cfg against the state of old, and returns the pause values sent to Palette.
+	update := func(t *testing.T, old, cfg map[string]tftypes.Value) (*resource.UpdateResponse, []string) {
+		t.Helper()
+		routes.ResetUpgradeSettingsCalls()
+		resp := h.update(cfg, platformSettingState(h, tenantSettingID, old))
+		requireNoResourceDiags(t, resp.Diagnostics)
+		return resp, routes.UpgradeSettingsCalls()
+	}
+	with := func(pause, trigger string, extra map[string]tftypes.Value) map[string]tftypes.Value {
+		cfg := platformSettingConfig("tenant", map[string]tftypes.Value{"pause_agent_upgrades": strVal(pause)})
+		if trigger != "" {
+			cfg["pause_agent_upgrades_reapply_trigger"] = strVal(trigger)
+		}
+		for k, v := range extra {
+			cfg[k] = v
+		}
+		return cfg
+	}
+
+	t.Run("only the trigger changes: one lock, no unlock", func(t *testing.T) {
+		resp, calls := update(t, with("lock", "", nil), with("lock", reapplyT1, nil))
+		assert.Equal(t, []string{"lock"}, calls)
+		assert.Equal(t, reapplyT1, attrString(t, resp.State, "pause_agent_upgrades_reapply_trigger"))
+		assert.Equal(t, tenantSettingID, attrString(t, resp.State, "id"))
+	})
+	t.Run("trigger changes again: one lock", func(t *testing.T) {
+		_, calls := update(t, with("lock", reapplyT1, nil), with("lock", reapplyT2, nil))
+		assert.Equal(t, []string{"lock"}, calls)
+	})
+	t.Run("trigger and unlock to lock together: a single lock", func(t *testing.T) {
+		_, calls := update(t, with("unlock", "", nil), with("lock", reapplyT1, nil))
+		assert.Equal(t, []string{"lock"}, calls)
+	})
+	t.Run("other fields change: pause is not re-applied", func(t *testing.T) {
+		resp, calls := update(t, with("lock", reapplyT1, nil), with("lock", reapplyT1, map[string]tftypes.Value{"session_timeout": intVal(120)}))
+		assert.Empty(t, calls)
+		assert.Equal(t, int64(120), attrInt(t, resp.State, "session_timeout"))
+	})
+	t.Run("same trigger value: no request", func(t *testing.T) {
+		_, calls := update(t, with("lock", reapplyT1, nil), with("lock", reapplyT1, nil))
+		assert.Empty(t, calls)
+	})
+	t.Run("trigger removed: no request", func(t *testing.T) {
+		_, calls := update(t, with("lock", reapplyT1, nil), with("lock", "", nil))
+		assert.Empty(t, calls)
+	})
+	t.Run("unlock with an unchanged leftover trigger: only the unlock is sent", func(t *testing.T) {
+		_, calls := update(t, with("lock", reapplyT1, nil), with("unlock", reapplyT1, nil))
+		assert.Equal(t, []string{"unlock"}, calls)
+	})
+	t.Run("every tenant setting changes", func(t *testing.T) {
+		old := with("unlock", "", map[string]tftypes.Value{"automatic_cluster_role_binding": boolVal(false)})
+		resp, calls := update(t, old, with("lock", "", map[string]tftypes.Value{
+			"session_timeout":                intVal(30),
+			"automatic_cluster_role_binding": boolVal(true),
+			"login_banner":                   bannerTf("Hi", "There"),
+			"cluster_auto_remediation":       boolVal(true),
+			"non_fips_addon_pack":            boolVal(true),
+			"non_fips_features":              boolVal(true),
+			"non_fips_cluster_import":        boolVal(true),
+		}))
+		assert.Equal(t, []string{"lock"}, calls)
+		assert.Equal(t, int64(30), attrInt(t, resp.State, "session_timeout"))
+	})
+	t.Run("the login banner is removed", func(t *testing.T) {
+		_, _ = update(t, with("unlock", "", map[string]tftypes.Value{"login_banner": bannerTf("Hi", "There")}), with("unlock", "", nil))
+	})
+	t.Run("project", func(t *testing.T) {
+		routes.ResetUpgradeSettingsCalls()
+		resp := h.update(platformSettingConfig("project", map[string]tftypes.Value{"cluster_auto_remediation": boolVal(true), "pause_agent_upgrades": strVal("lock")}),
+			platformSettingState(h, projectSettingID(), platformSettingConfig("project", nil)))
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.Equal(t, []string{"lock"}, routes.UpgradeSettingsCalls())
+		assert.Equal(t, projectSettingID(), attrString(t, resp.State, "id"))
+	})
+	t.Run("a session timeout out of range keeps the prior state", func(t *testing.T) {
+		state := platformSettingState(h, tenantSettingID, with("unlock", "", nil))
+		resp := h.update(with("unlock", "", map[string]tftypes.Value{"session_timeout": intVal(1 << 40)}), state)
+		require.True(t, resp.Diagnostics.HasError())
+		assert.True(t, resp.State.Raw.Equal(state), "the prior state is kept")
+	})
+}
+
+func TestPlatformSettingUpdateFailedKeepsPriorState(t *testing.T) {
+	h := newPlatformSettingHarness(t, unitTestMockAPINegativeClient)
+	cfg := platformSettingConfig("tenant", map[string]tftypes.Value{"pause_agent_upgrades": strVal("lock"), "pause_agent_upgrades_reapply_trigger": strVal(reapplyT2)})
+	oldCfg := platformSettingConfig("tenant", map[string]tftypes.Value{"pause_agent_upgrades": strVal("lock"), "pause_agent_upgrades_reapply_trigger": strVal(reapplyT1)})
+	state := platformSettingState(h, tenantSettingID, oldCfg)
+
+	resp := h.update(cfg, state)
+	require.True(t, resp.Diagnostics.HasError(), "the negative server rejects the request")
+	// What Terraform saves after the failed apply: the old trigger, so the next plan retries.
+	assert.True(t, resp.State.Raw.Equal(state))
+	assert.Equal(t, reapplyT1, attrString(t, resp.State, "pause_agent_upgrades_reapply_trigger"))
+}
+
+func TestPlatformSettingDelete(t *testing.T) {
+	h := newPlatformSettingHarness(t, unitTestMockAPIClient)
+
+	t.Run("tenant resets to the defaults", func(t *testing.T) {
+		routes.ResetUpgradeSettingsCalls()
+		cfg := platformSettingConfig("tenant", map[string]tftypes.Value{"non_fips_features": boolVal(true), "pause_agent_upgrades": strVal("lock")})
+		resp := h.delete(platformSettingState(h, tenantSettingID, cfg))
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.Equal(t, []string{"unlock"}, routes.UpgradeSettingsCalls())
+	})
+	t.Run("project resets to the defaults", func(t *testing.T) {
+		routes.ResetUpgradeSettingsCalls()
+		resp := h.delete(platformSettingState(h, projectSettingID(), platformSettingConfig("project", nil)))
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.Equal(t, []string{"unlock"}, routes.UpgradeSettingsCalls())
+	})
+	t.Run("API error", func(t *testing.T) {
+		hn := newPlatformSettingHarness(t, unitTestMockAPINegativeClient)
+		for _, ctx := range []string{"tenant", "project"} {
+			require.True(t, hn.delete(platformSettingState(hn, tenantSettingID, platformSettingConfig(ctx, nil))).Diagnostics.HasError(), ctx)
+		}
+	})
+}
+
+func TestPlatformSettingImport(t *testing.T) {
+	h := newPlatformSettingHarness(t, unitTestMockAPIClient)
+
+	t.Run("invalid ID", func(t *testing.T) {
+		require.True(t, h.importState("no-separator").Diagnostics.HasError(), "the import ID is <id>:<tenant|project>")
+	})
+	t.Run("tenant", func(t *testing.T) {
+		resp := h.importState("test-tenant-uid:tenant")
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.Equal(t, "tenant", attrString(t, resp.State, "context"))
+		assert.Equal(t, tenantSettingID, attrString(t, resp.State, "id"))
+	})
+	t.Run("tenant with the prefixed ID", func(t *testing.T) {
+		requireNoResourceDiags(t, h.importState(tenantSettingID+":tenant").Diagnostics)
+	})
+	t.Run("another tenant", func(t *testing.T) {
+		require.True(t, h.importState("not-the-tenant:tenant").Diagnostics.HasError())
+	})
+	t.Run("project", func(t *testing.T) {
+		resp := h.importState(getProviderProjectUID(unitTestMockAPIClient) + ":project")
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.Equal(t, "project", attrString(t, resp.State, "context"))
+		assert.Equal(t, "platformsetting-"+getProviderProjectUID(unitTestMockAPIClient), attrString(t, resp.State, "id"))
+	})
+	t.Run("another project than the provider's", func(t *testing.T) {
+		require.True(t, h.importState("other-project-uid:project").Diagnostics.HasError())
+	})
+	t.Run("API error", func(t *testing.T) {
+		hn := newPlatformSettingHarness(t, unitTestMockAPINegativeClient)
+		require.True(t, hn.importState(getProviderProjectUID(unitTestMockAPINegativeClient)+":project").Diagnostics.HasError())
+	})
 }

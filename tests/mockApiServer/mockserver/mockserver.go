@@ -254,6 +254,7 @@ func DefaultNegativeRoutes() []routes.Route {
 		routes.UserNegativeRoutes,
 		routes.FilterNegativeRoutes,
 		routes.RolesNegativeRoutes,
+		routes.TeamNegativeRoutes,
 		routes.RegistriesNegativeRoutes,
 		routes.PacksNegativeRoutes,
 		routes.ClusterProfileNegativeRoutes,
