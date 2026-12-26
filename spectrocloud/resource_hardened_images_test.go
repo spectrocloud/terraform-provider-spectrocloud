@@ -4,7 +4,10 @@ import (
 	"context"
 	"testing"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -12,19 +15,34 @@ import (
 	"github.com/spectrocloud/terraform-provider-spectrocloud/tests/mockApiServer/routes"
 )
 
-func prepareHardenedImagesResourceData() *schema.ResourceData {
+func newHardenedImagesHarness(t *testing.T, meta any) *resourceHarness {
 	routes.ResetHardenedImagesState()
-	d := resourceHardenedImages().TestResourceData()
-	_ = d.Set("excluded_cluster_uids", []interface{}{
-		routes.MockHardenedImagesClusterUID(1),
-		routes.MockHardenedImagesClusterUID(2),
-	})
-	return d
+	return newResourceHarness(t, NewHardenedImagesResource(), meta)
 }
 
-// ---------------------------------------------------------------------------
-// Flatten
-// ---------------------------------------------------------------------------
+func hardenedImagesConfig(uids ...string) map[string]tftypes.Value {
+	return map[string]tftypes.Value{"excluded_cluster_uids": setOfStrings(uids...)}
+}
+
+func hardenedImagesState(h *resourceHarness, id string, excluded ...string) tftypes.Value {
+	attrs := hardenedImagesConfig(excluded...)
+	attrs["id"] = strVal(id)
+	return h.value(attrs)
+}
+
+func TestHardenedImagesSchema(t *testing.T) {
+	var meta resource.MetadataResponse
+	NewHardenedImagesResource().Metadata(context.Background(), resource.MetadataRequest{ProviderTypeName: "spectrocloud"}, &meta)
+	assert.Equal(t, "spectrocloud_hardened_images", meta.TypeName)
+
+	h := newHardenedImagesHarness(t, nil)
+	assert.Equal(t, int64(1), h.schema.Schema.Version)
+	assert.Contains(t, h.schema.Schema.Blocks, "timeouts")
+	assert.True(t, h.schema.Schema.Attributes["excluded_cluster_uids"].IsOptional())
+	for _, name := range []string{"state", "failed_clusters_count", "clusters"} {
+		assert.True(t, h.schema.Schema.Attributes[name].IsComputed(), name)
+	}
+}
 
 func TestFlattenHardenedImagesClusters(t *testing.T) {
 	items := []*models.V1ImagePullSecretTenantPropagationClusterStatus{
@@ -75,8 +93,7 @@ func TestExcludedClusterUIDs(t *testing.T) {
 	assert.Equal(t, []string{"cluster-1"}, excludedClusterUIDs(items))
 }
 
-func TestFlattenHardenedImages(t *testing.T) {
-	d := resourceHardenedImages().TestResourceData()
+func TestFlattenHardenedImagesStatus(t *testing.T) {
 	status := &models.V1ImagePullSecretTenantPropagationStatus{
 		State:    models.V1ImagePullSecretPropagationStateInProgress,
 		Clusters: &models.V1ImagePullSecretTenantPropagationClusterCounts{Failed: 3},
@@ -85,23 +102,31 @@ func TestFlattenHardenedImages(t *testing.T) {
 		},
 	}
 
-	require.NoError(t, flattenHardenedImages(status, d))
-	assert.Equal(t, "InProgress", d.Get("state"))
-	assert.Equal(t, 3, d.Get("failed_clusters_count"))
-	assert.Len(t, d.Get("clusters").([]interface{}), 1)
+	var m hardenedImagesModel
+	require.False(t, flattenHardenedImagesStatus(&m, status).HasError())
+	assert.Equal(t, "InProgress", m.State.ValueString())
+	assert.Equal(t, int64(3), m.FailedClustersCount.ValueInt64())
+	assert.Len(t, m.Clusters.Elements(), 1)
 }
 
 // A status payload with no cluster counts must flatten to a zero failure count rather than panic.
 func TestFlattenHardenedImagesWithoutCounts(t *testing.T) {
-	d := resourceHardenedImages().TestResourceData()
-	status := &models.V1ImagePullSecretTenantPropagationStatus{
+	var m hardenedImagesModel
+	require.False(t, flattenHardenedImagesStatus(&m, &models.V1ImagePullSecretTenantPropagationStatus{
 		State: models.V1ImagePullSecretPropagationStateCompleted,
-	}
+	}).HasError())
+	assert.Equal(t, "Completed", m.State.ValueString())
+	assert.Equal(t, int64(0), m.FailedClustersCount.ValueInt64())
+	assert.False(t, m.Clusters.IsNull())
+	assert.Empty(t, m.Clusters.Elements())
+}
 
-	require.NoError(t, flattenHardenedImages(status, d))
-	assert.Equal(t, "Completed", d.Get("state"))
-	assert.Equal(t, 0, d.Get("failed_clusters_count"))
-	assert.Empty(t, d.Get("clusters").([]interface{}))
+func TestClearHardenedImagesStatus(t *testing.T) {
+	m := hardenedImagesModel{State: types.StringValue("x")}
+	clearHardenedImagesStatus(&m)
+	assert.True(t, m.State.IsNull())
+	assert.True(t, m.FailedClustersCount.IsNull())
+	assert.True(t, m.Clusters.IsNull())
 }
 
 // ---------------------------------------------------------------------------
@@ -128,108 +153,136 @@ func TestGetHardenedImagesStatusPagesThroughEveryCluster(t *testing.T) {
 // CRUD
 // ---------------------------------------------------------------------------
 
-func TestResourceHardenedImagesCRUD(t *testing.T) {
-	testResourceCRUD(t, prepareHardenedImagesResourceData, unitTestMockAPIClient,
-		resourceHardenedImagesCreate, resourceHardenedImagesRead,
-		resourceHardenedImagesUpdate, resourceHardenedImagesDelete)
+// Create must push the configured exclusions, and the state must hold the rollout report.
+func TestHardenedImagesCreateAppliesExclusions(t *testing.T) {
+	h := newHardenedImagesHarness(t, unitTestMockAPIClient)
+	uids := []string{routes.MockHardenedImagesClusterUID(1), routes.MockHardenedImagesClusterUID(2)}
+
+	resp := h.create(hardenedImagesConfig(uids...))
+
+	requireNoResourceDiags(t, resp.Diagnostics)
+	assert.Equal(t, hardenedImagesID, attrString(t, resp.State, "id"))
+	assert.ElementsMatch(t, uids, attrStrings(t, resp.State, "excluded_cluster_uids"))
+	assert.Equal(t, "InProgress", attrString(t, resp.State, "state"))
+	var clusters types.List
+	require.False(t, resp.State.GetAttribute(context.Background(), path.Root("clusters"), &clusters).HasError())
+	assert.Len(t, clusters.Elements(), routes.MockHardenedImagesClusterCount)
+
+	// Palette has them excluded now.
+	c := getV1ClientWithResourceContext(unitTestMockAPIClient, tenantString)
+	status, err := getHardenedImagesStatus(c, "", "")
+	require.NoError(t, err)
+	assert.ElementsMatch(t, uids, excludedClusterUIDs(status.Items))
 }
 
-// Create must push the configured exclusions, and the following Read must observe them.
-func TestResourceHardenedImagesCreateAppliesExclusions(t *testing.T) {
-	d := prepareHardenedImagesResourceData()
+func TestHardenedImagesCreateWithoutExclusions(t *testing.T) {
+	h := newHardenedImagesHarness(t, unitTestMockAPIClient)
+	resp := h.create(map[string]tftypes.Value{})
+	requireNoResourceDiags(t, resp.Diagnostics)
+	assert.Equal(t, hardenedImagesID, attrString(t, resp.State, "id"))
+	assert.True(t, attrIsNull(t, resp.State, "excluded_cluster_uids"))
+}
 
-	diags := resourceHardenedImagesCreate(context.Background(), d, unitTestMockAPIClient)
+func TestHardenedImagesRead(t *testing.T) {
+	t.Run("refreshes the exclusions", func(t *testing.T) {
+		h := newHardenedImagesHarness(t, unitTestMockAPIClient)
+		require.False(t, h.create(hardenedImagesConfig(routes.MockHardenedImagesClusterUID(1))).Diagnostics.HasError())
 
-	require.Empty(t, diags)
-	assert.Equal(t, hardenedImagesID, d.Id())
-	excluded := d.Get("excluded_cluster_uids").(*schema.Set)
-	assert.Equal(t, 2, excluded.Len())
-	assert.True(t, excluded.Contains(routes.MockHardenedImagesClusterUID(1)))
-	assert.True(t, excluded.Contains(routes.MockHardenedImagesClusterUID(2)))
-	assert.Equal(t, "InProgress", d.Get("state"))
-	assert.Len(t, d.Get("clusters").([]interface{}), routes.MockHardenedImagesClusterCount)
+		resp := h.read(hardenedImagesState(h, hardenedImagesID))
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.Equal(t, []string{routes.MockHardenedImagesClusterUID(1)}, attrStrings(t, resp.State, "excluded_cluster_uids"))
+		assert.Equal(t, "InProgress", attrString(t, resp.State, "state"))
+	})
+
+	t.Run("nothing excluded stays null", func(t *testing.T) {
+		h := newHardenedImagesHarness(t, unitTestMockAPIClient)
+		// State written by SDK v2 held an empty set.
+		resp := h.read(hardenedImagesState(h, hardenedImagesID))
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.True(t, attrIsNull(t, resp.State, "excluded_cluster_uids"))
+	})
+
+	// A state entry that does not carry the singleton ID is dropped rather than refreshed.
+	t.Run("non-canonical ID removes the resource", func(t *testing.T) {
+		h := newHardenedImagesHarness(t, unitTestMockAPIClient)
+		resp := h.read(hardenedImagesState(h, "some-other-id"))
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.True(t, resp.State.Raw.IsNull())
+	})
 }
 
 // Dropping a UID from the set must re-enroll that cluster on the next apply.
-func TestResourceHardenedImagesUpdateReenrollsDroppedCluster(t *testing.T) {
-	d := prepareHardenedImagesResourceData()
-	require.Empty(t, resourceHardenedImagesCreate(context.Background(), d, unitTestMockAPIClient))
+func TestHardenedImagesUpdateReenrollsDroppedCluster(t *testing.T) {
+	h := newHardenedImagesHarness(t, unitTestMockAPIClient)
+	first, second := routes.MockHardenedImagesClusterUID(1), routes.MockHardenedImagesClusterUID(2)
+	created := h.create(hardenedImagesConfig(first, second))
+	require.False(t, created.Diagnostics.HasError())
 
-	require.NoError(t, d.Set("excluded_cluster_uids", []interface{}{routes.MockHardenedImagesClusterUID(2)}))
-	diags := resourceHardenedImagesUpdate(context.Background(), d, unitTestMockAPIClient)
-
-	require.Empty(t, diags)
-	excluded := d.Get("excluded_cluster_uids").(*schema.Set)
-	assert.Equal(t, 1, excluded.Len())
-	assert.False(t, excluded.Contains(routes.MockHardenedImagesClusterUID(1)))
-	assert.True(t, excluded.Contains(routes.MockHardenedImagesClusterUID(2)))
+	resp := h.update(hardenedImagesConfig(second), hardenedImagesState(h, hardenedImagesID, first, second))
+	requireNoResourceDiags(t, resp.Diagnostics)
+	assert.Equal(t, []string{second}, attrStrings(t, resp.State, "excluded_cluster_uids"))
+	assert.Equal(t, hardenedImagesID, attrString(t, resp.State, "id"))
 }
 
 // Destroying the resource drops it from state and deliberately leaves the tenant untouched.
-func TestResourceHardenedImagesDeleteLeavesExclusionsInPlace(t *testing.T) {
-	d := prepareHardenedImagesResourceData()
-	require.Empty(t, resourceHardenedImagesCreate(context.Background(), d, unitTestMockAPIClient))
+func TestHardenedImagesDeleteLeavesExclusionsInPlace(t *testing.T) {
+	h := newHardenedImagesHarness(t, unitTestMockAPIClient)
+	first, second := routes.MockHardenedImagesClusterUID(1), routes.MockHardenedImagesClusterUID(2)
+	require.False(t, h.create(hardenedImagesConfig(first, second)).Diagnostics.HasError())
 
-	diags := resourceHardenedImagesDelete(context.Background(), d, unitTestMockAPIClient)
-
-	require.Empty(t, diags)
-	assert.Empty(t, d.Id())
+	resp := h.delete(hardenedImagesState(h, hardenedImagesID, first, second))
+	requireNoResourceDiags(t, resp.Diagnostics)
 
 	// The clusters excluded before the destroy are still excluded afterwards.
 	c := getV1ClientWithResourceContext(unitTestMockAPIClient, tenantString)
 	status, err := getHardenedImagesStatus(c, "", "")
 	require.NoError(t, err)
-	assert.ElementsMatch(t,
-		[]string{routes.MockHardenedImagesClusterUID(1), routes.MockHardenedImagesClusterUID(2)},
-		excludedClusterUIDs(status.Items))
+	assert.ElementsMatch(t, []string{first, second}, excludedClusterUIDs(status.Items))
 }
 
-// A state entry that does not carry the singleton ID is dropped rather than refreshed.
-func TestResourceHardenedImagesReadWithoutID(t *testing.T) {
-	routes.ResetHardenedImagesState()
-	d := resourceHardenedImages().TestResourceData()
-	d.SetId("some-other-id")
+func TestHardenedImagesErrors(t *testing.T) {
+	h := newHardenedImagesHarness(t, unitTestMockAPINegativeClient)
+	const apiError = "Invalid hardened images status request"
+	uid := routes.MockHardenedImagesClusterUID(1)
 
-	diags := resourceHardenedImagesRead(context.Background(), d, unitTestMockAPIClient)
+	t.Run("Create", func(t *testing.T) {
+		resp := h.create(hardenedImagesConfig(uid))
+		require.True(t, resp.Diagnostics.HasError())
+		assert.Contains(t, resp.Diagnostics[0].Summary(), apiError)
+		assert.True(t, resp.State.Raw.IsNull())
+	})
 
-	assert.Empty(t, diags)
-	assert.Empty(t, d.Id())
-}
+	t.Run("Read", func(t *testing.T) {
+		resp := h.read(hardenedImagesState(h, hardenedImagesID))
+		require.True(t, resp.Diagnostics.HasError())
+		assert.Contains(t, resp.Diagnostics[0].Summary(), apiError)
+	})
 
-func TestResourceHardenedImagesCRUDNegative(t *testing.T) {
-	// Delete is intentionally excluded: it makes no API call, so it has no error path.
-	for _, op := range []string{"Create", "Read", "Update"} {
-		t.Run(op+" surfaces API error", func(t *testing.T) {
-			testResourceCRUDNegative(t, op, prepareHardenedImagesResourceData,
-				unitTestMockAPINegativeClient,
-				resourceHardenedImagesCreate, resourceHardenedImagesRead,
-				resourceHardenedImagesUpdate, resourceHardenedImagesDelete,
-				op != "Create", "Invalid hardened images status request")
-		})
-	}
+	t.Run("Update keeps the prior state", func(t *testing.T) {
+		prior := hardenedImagesState(h, hardenedImagesID)
+		resp := h.update(hardenedImagesConfig(uid), prior)
+		require.True(t, resp.Diagnostics.HasError())
+		assert.Contains(t, resp.Diagnostics[0].Summary(), apiError)
+		assert.True(t, resp.State.Raw.Equal(prior))
+	})
 }
 
 // ---------------------------------------------------------------------------
 // Import
 // ---------------------------------------------------------------------------
 
-func TestResourceHardenedImagesImport(t *testing.T) {
+func TestHardenedImagesImport(t *testing.T) {
+	h := newHardenedImagesHarness(t, unitTestMockAPIClient)
+
 	t.Run("uid matches tenant", func(t *testing.T) {
-		routes.ResetHardenedImagesState()
-		d := resourceHardenedImages().TestResourceData()
-		d.SetId("test-tenant-uid") // matches getMockUserInfoPayload().tenantUid
-		got, err := resourceHardenedImagesImport(context.Background(), d, unitTestMockAPIClient)
-		require.NoError(t, err)
-		require.Len(t, got, 1)
-		assert.Equal(t, hardenedImagesID, got[0].Id())
-		assert.Len(t, got[0].Get("clusters").([]interface{}), routes.MockHardenedImagesClusterCount)
+		resp := h.importState("test-tenant-uid") // matches getMockUserInfoPayload().tenantUid
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.Equal(t, hardenedImagesID, attrString(t, resp.State, "id"))
 	})
 
 	t.Run("uid mismatch errors", func(t *testing.T) {
-		d := resourceHardenedImages().TestResourceData()
-		d.SetId("some-other-tenant-uid")
-		_, err := resourceHardenedImagesImport(context.Background(), d, unitTestMockAPIClient)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "does not match")
+		resp := h.importState("some-other-tenant-uid")
+		require.True(t, resp.Diagnostics.HasError())
+		assert.Contains(t, resp.Diagnostics[0].Summary(), "does not match")
 	})
 }

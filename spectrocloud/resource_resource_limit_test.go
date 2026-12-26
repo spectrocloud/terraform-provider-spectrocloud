@@ -4,158 +4,183 @@ import (
 	"context"
 	"testing"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func TestToResourceLimits(t *testing.T) {
-	d := resourceResourceLimit().TestResourceData()
-
-	// Set custom values for testing
-	d.Set("alert", 50)
-	d.Set("api_keys", 10)
-	d.Set("application_deployment", 80)
-
-	resourceLimits, err := toResourceLimits(d)
-	assert.NoError(t, err)
-	assert.NotNil(t, resourceLimits)
-
-	// Verify specific values
-	assert.Equal(t, int64(50), resourceLimits.Resources[0].Limit)
-	assert.Equal(t, int64(10), resourceLimits.Resources[1].Limit)
-	assert.Equal(t, int64(80), resourceLimits.Resources[2].Limit)
+func newResourceLimitHarness(t *testing.T, meta any) *resourceHarness {
+	return newResourceHarness(t, NewResourceLimitResource(), meta)
 }
 
-func TestToResourceDefaultLimits(t *testing.T) {
-	d := resourceResourceLimit().TestResourceData()
+// resourceLimitConfig sets a few limits; the defaults fill in the rest, which is what Terraform's
+// plan holds. The values mirror the payload served by tests/mockApiServer/routes/mockResourceLimit.go.
+func resourceLimitConfig(h *resourceHarness, override map[string]int64) map[string]tftypes.Value {
+	attrs := map[string]tftypes.Value{}
+	for _, a := range resourceLimitAttributes {
+		attrs[a.name] = intVal(a.defaultVal)
+	}
+	for name, v := range override {
+		attrs[name] = intVal(v)
+	}
+	return attrs
+}
 
-	resourceLimits, err := toResourceDefaultLimits(d)
-	assert.NoError(t, err)
-	assert.NotNil(t, resourceLimits)
+func resourceLimitState(h *resourceHarness, id string, override map[string]int64) tftypes.Value {
+	attrs := resourceLimitConfig(h, override)
+	attrs["id"] = strVal(id)
+	return h.value(attrs)
+}
 
-	// Verify default values from KindToFieldMapping
-	for i, mapping := range KindToFieldMapping {
-		assert.Equal(t, mapping.Default, resourceLimits.Resources[i].Limit)
+func TestResourceLimitSchema(t *testing.T) {
+	var meta resource.MetadataResponse
+	NewResourceLimitResource().Metadata(context.Background(), resource.MetadataRequest{ProviderTypeName: "spectrocloud"}, &meta)
+	assert.Equal(t, "spectrocloud_resource_limit", meta.TypeName)
+
+	h := newResourceLimitHarness(t, nil)
+	assert.Equal(t, int64(2), h.schema.Schema.Version)
+	assert.Contains(t, h.schema.Schema.Blocks, "timeouts")
+	// id and every limit
+	assert.Len(t, h.schema.Schema.Attributes, len(KindToFieldMapping)+1)
+	for _, mapping := range KindToFieldMapping {
+		a, ok := h.schema.Schema.Attributes[mapping.Field]
+		require.True(t, ok, mapping.Field)
+		assert.True(t, a.IsOptional() && a.IsComputed(), mapping.Field)
 	}
 }
 
-func TestFlattenResourceLimits(t *testing.T) {
-	d := resourceResourceLimit().TestResourceData()
+// Every attribute has an API kind, so none is silently left out of the request.
+func TestResourceLimitAttributesMatchKinds(t *testing.T) {
+	assert.Len(t, resourceLimitAttributes, len(KindToFieldMapping))
+	fields := map[string]bool{}
+	for _, mapping := range KindToFieldMapping {
+		fields[mapping.Field] = true
+	}
+	for _, a := range resourceLimitAttributes {
+		assert.True(t, fields[a.name], a.name)
+	}
+}
 
-	resourceLimits := &models.V1TenantResourceLimits{
+func TestToResourceLimits(t *testing.T) {
+	h := newResourceLimitHarness(t, nil)
+	cfg := resourceLimitConfig(h, map[string]int64{"alert": 50, "api_keys": 10, "application_deployment": 80})
+	plan := h.tfState(h.value(cfg))
+
+	limits, diags := resourceLimitsFromModel(context.Background(), plan)
+	require.False(t, diags.HasError())
+	got := toResourceLimits(limits)
+
+	require.Len(t, got.Resources, len(KindToFieldMapping))
+	assert.Equal(t, int64(50), got.Resources[0].Limit)
+	assert.Equal(t, int64(10), got.Resources[1].Limit)
+	assert.Equal(t, int64(80), got.Resources[2].Limit)
+}
+
+func TestToResourceDefaultLimits(t *testing.T) {
+	got := toResourceDefaultLimits()
+	require.Len(t, got.Resources, len(KindToFieldMapping))
+	for i, mapping := range KindToFieldMapping {
+		assert.Equal(t, mapping.Kind, got.Resources[i].Kind)
+		assert.Equal(t, mapping.Default, got.Resources[i].Limit)
+	}
+}
+
+func TestResourceLimitsFromAPI(t *testing.T) {
+	got := resourceLimitsFromAPI(&models.V1TenantResourceLimits{
 		Resources: []*models.V1TenantResourceLimit{
 			{Kind: models.V1ResourceLimitTypeAlert, Limit: 75},
 			{Kind: models.V1ResourceLimitTypeAPIKey, Limit: 15},
 			{Kind: models.V1ResourceLimitTypeAppdeployment, Limit: 90},
+			{Kind: "unknownKind", Limit: 1},
 		},
-	}
-
-	err := flattenResourceLimits(resourceLimits, d)
-	assert.NoError(t, err)
-
-	// Verify the values were correctly set
-	assert.Equal(t, 75, d.Get("alert"))
-	assert.Equal(t, 15, d.Get("api_keys"))
-	assert.Equal(t, 90, d.Get("application_deployment"))
+	})
+	assert.Equal(t, map[string]int64{"alert": 75, "api_keys": 15, "application_deployment": 90}, got,
+		"kinds that are not in the payload are left out, and unknown kinds are ignored")
 }
 
-// ---------------------------------------------------------------------------
-// CRUD coverage
-// ---------------------------------------------------------------------------
-
-func prepareResourceLimitData() *schema.ResourceData {
-	d := resourceResourceLimit().TestResourceData()
-	// Only set a few — the schema defaults fill in the rest, which
-	// keeps this fixture short without making toResourceLimits crash
-	// (KindToFieldMapping iterates all 22 fields).
-	_ = d.Set("alert", 100)
-	_ = d.Set("api_keys", 20)
-	_ = d.Set("cluster", 10000)
-	return d
+func TestResourceLimitCreate(t *testing.T) {
+	h := newResourceLimitHarness(t, unitTestMockAPIClient)
+	resp := h.create(resourceLimitConfig(h, map[string]int64{"alert": 100, "api_keys": 20, "cluster": 10000}))
+	requireNoResourceDiags(t, resp.Diagnostics)
+	assert.Equal(t, resourceLimitID, attrString(t, resp.State, "id"))
+	assert.Equal(t, int64(20), attrInt(t, resp.State, "api_keys"))
+	assert.Equal(t, int64(10000), attrInt(t, resp.State, "cluster"))
 }
 
-func TestResourceLimitCRUD(t *testing.T) {
-	testResourceCRUD(t, prepareResourceLimitData, unitTestMockAPIClient,
-		resourceResourceLimitsCreate, resourceResourceLimitsRead,
-		resourceResourceLimitsUpdate, resourceResourceLimitsDelete)
-}
+func TestResourceLimitRead(t *testing.T) {
+	h := newResourceLimitHarness(t, unitTestMockAPIClient)
 
-func TestResourceLimitReadWithoutID(t *testing.T) {
-	// Singleton guard: a non-canonical ID should clear rather than
-	// flatten. Same pattern as password_policy / developer_setting.
-	d := prepareResourceLimitData()
-	d.SetId("some-random-id")
-	diags := resourceResourceLimitsRead(context.Background(), d, unitTestMockAPIClient)
-	assert.Empty(t, diags)
-	assert.Empty(t, d.Id())
-}
-
-func TestResourceLimitCRUDNegative(t *testing.T) {
-	// Read's negative path intentionally not covered — GetResourceLimits
-	// derefs resp.Payload before checking err, same SDK bug shared by
-	// GetPasswordPolicy / GetDeveloperSetting / GetSystemClusterGroupPreference.
-
-	t.Run("Create surfaces API error", func(t *testing.T) {
-		testResourceCRUDNegative(t, "Create", prepareResourceLimitData,
-			unitTestMockAPINegativeClient,
-			resourceResourceLimitsCreate, resourceResourceLimitsRead,
-			resourceResourceLimitsUpdate, resourceResourceLimitsDelete,
-			false, "Invalid resource limits")
+	t.Run("refreshes the reported limits only", func(t *testing.T) {
+		resp := h.read(resourceLimitState(h, resourceLimitID, map[string]int64{"alert": 1, "api_keys": 2, "workspace": 7}))
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.Equal(t, int64(100), attrInt(t, resp.State, "alert"))
+		assert.Equal(t, int64(20), attrInt(t, resp.State, "api_keys"))
+		assert.Equal(t, int64(10000), attrInt(t, resp.State, "cluster"))
+		assert.Equal(t, int64(7), attrInt(t, resp.State, "workspace"), "a kind that Palette does not report keeps its value")
 	})
 
-	t.Run("Update surfaces API error", func(t *testing.T) {
-		testResourceCRUDNegative(t, "Update", prepareResourceLimitData,
-			unitTestMockAPINegativeClient,
-			resourceResourceLimitsCreate, resourceResourceLimitsRead,
-			resourceResourceLimitsUpdate, resourceResourceLimitsDelete,
-			true, "Invalid resource limits")
+	// A different ID means the state belongs to another provider (cross-plane singleton).
+	t.Run("non-canonical ID removes the resource", func(t *testing.T) {
+		resp := h.read(resourceLimitState(h, "some-random-id", nil))
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.True(t, resp.State.Raw.IsNull())
+	})
+}
+
+func TestResourceLimitUpdate(t *testing.T) {
+	h := newResourceLimitHarness(t, unitTestMockAPIClient)
+	resp := h.update(resourceLimitConfig(h, map[string]int64{"alert": 5}), resourceLimitState(h, resourceLimitID, nil))
+	requireNoResourceDiags(t, resp.Diagnostics)
+	assert.Equal(t, resourceLimitID, attrString(t, resp.State, "id"))
+	assert.Equal(t, int64(5), attrInt(t, resp.State, "alert"))
+}
+
+func TestResourceLimitDelete(t *testing.T) {
+	h := newResourceLimitHarness(t, unitTestMockAPIClient)
+	requireNoResourceDiags(t, h.delete(resourceLimitState(h, resourceLimitID, nil)).Diagnostics)
+}
+
+// Read's negative path is not tested: GetResourceLimits dereferences resp.Payload before checking
+// err, so a failing read would panic in the SDK, not the provider.
+func TestResourceLimitErrors(t *testing.T) {
+	h := newResourceLimitHarness(t, unitTestMockAPINegativeClient)
+
+	t.Run("Create", func(t *testing.T) {
+		resp := h.create(resourceLimitConfig(h, nil))
+		require.True(t, resp.Diagnostics.HasError())
+		assert.Contains(t, resp.Diagnostics[0].Summary(), "Invalid resource limits")
+		assert.True(t, resp.State.Raw.IsNull())
 	})
 
-	t.Run("Delete surfaces API error", func(t *testing.T) {
-		testResourceCRUDNegative(t, "Delete", prepareResourceLimitData,
-			unitTestMockAPINegativeClient,
-			resourceResourceLimitsCreate, resourceResourceLimitsRead,
-			resourceResourceLimitsUpdate, resourceResourceLimitsDelete,
-			true, "Invalid resource limits")
+	t.Run("Update keeps the prior state", func(t *testing.T) {
+		prior := resourceLimitState(h, resourceLimitID, nil)
+		resp := h.update(resourceLimitConfig(h, map[string]int64{"alert": 5}), prior)
+		require.True(t, resp.Diagnostics.HasError())
+		assert.Contains(t, resp.Diagnostics[0].Summary(), "Invalid resource limits")
+		assert.True(t, resp.State.Raw.Equal(prior))
+	})
+
+	t.Run("Delete", func(t *testing.T) {
+		resp := h.delete(resourceLimitState(h, resourceLimitID, nil))
+		require.True(t, resp.Diagnostics.HasError())
+		assert.Contains(t, resp.Diagnostics[0].Summary(), "Invalid resource limits")
 	})
 }
 
 func TestResourceLimitImport(t *testing.T) {
+	h := newResourceLimitHarness(t, unitTestMockAPIClient)
+
 	t.Run("uid matches tenant", func(t *testing.T) {
-		d := resourceResourceLimit().TestResourceData()
-		d.SetId("test-tenant-uid")
-		got, err := resourceResourceLimitsImport(context.Background(), d, unitTestMockAPIClient)
-		require.NoError(t, err)
-		require.Len(t, got, 1)
-		assert.Equal(t, "default-resource-limit-id", got[0].Id())
+		resp := h.importState("test-tenant-uid")
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.Equal(t, resourceLimitID, attrString(t, resp.State, "id"))
 	})
 
 	t.Run("uid mismatch errors", func(t *testing.T) {
-		d := resourceResourceLimit().TestResourceData()
-		d.SetId("some-other-tenant-uid")
-		_, err := resourceResourceLimitsImport(context.Background(), d, unitTestMockAPIClient)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "does not match")
+		resp := h.importState("some-other-tenant-uid")
+		require.True(t, resp.Diagnostics.HasError())
+		assert.Contains(t, resp.Diagnostics[0].Summary(), "does not match")
 	})
-}
-
-// TestFlattenResourceLimitsPreservesMissingKinds ensures kinds NOT in the
-// payload are left alone (default-preserving behavior). Without this
-// guarantee a partial API response would zero out schema fields.
-func TestFlattenResourceLimitsPreservesMissingKinds(t *testing.T) {
-	d := resourceResourceLimit().TestResourceData()
-	_ = d.Set("appliance", 999)
-
-	partial := &models.V1TenantResourceLimits{
-		Resources: []*models.V1TenantResourceLimit{
-			// Only "alert" — appliance must survive untouched.
-			{Kind: models.V1ResourceLimitTypeAlert, Limit: 42},
-		},
-	}
-	require.NoError(t, flattenResourceLimits(partial, d))
-	assert.Equal(t, 42, d.Get("alert"))
-	assert.Equal(t, 999, d.Get("appliance"),
-		"kind not in payload should not overwrite existing schema value")
 }

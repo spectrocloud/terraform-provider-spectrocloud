@@ -32,23 +32,21 @@ func resourceClusterEdgeNativeImport(ctx context.Context, d *schema.ResourceData
 }
 
 func ParseResourceID(d *schema.ResourceData) (string, string, error) {
-	// d.Id() will contain the ID of the resource to import. This ID is provided by the user
-	// during the import command, and should be parsed to find the existing resource.
-	// Example: `terraform import spectrocloud_cluster.my_cluster [id]`
+	return parseScopedID(d.Id())
+}
 
-	// Parse the ID to find the existing resource. This might involve making API requests
-	// to your infrastructure with the client `c`.
-	// Example: If the ID is a combination of ClusterId, then name of context/scope: `project` or `tenant`
-	// and if scope is then followed by projectID  "cluster456:project" or "cluster456:tenant"
-	parts := strings.Split(d.Id(), ":")
-	// if 2 parts - last part should be `tenant`
+// parseScopedID parses an import ID of the form "<id>:<scope>", where scope is `tenant` or `project`.
+// For example, `terraform import spectrocloud_cluster.my_cluster cluster456:project`.
+func parseScopedID(id string) (string, string, error) {
+	parts := strings.Split(id, ":")
+	// if 2 parts - last part should be `tenant` or `project`
 	scope := "invalid"
-	clusterID := ""
+	resourceID := ""
 	if len(parts) == 2 && (parts[1] == "tenant" || parts[1] == "project") {
-		clusterID, scope = parts[0], parts[1]
+		resourceID, scope = parts[0], parts[1]
 	}
 	if scope == "invalid" {
-		return "", "", fmt.Errorf("invalid cluster ID format specified for import %s", d.Id())
+		return "", "", fmt.Errorf("invalid cluster ID format specified for import %s", id)
 	}
-	return scope, clusterID, nil
+	return scope, resourceID, nil
 }
