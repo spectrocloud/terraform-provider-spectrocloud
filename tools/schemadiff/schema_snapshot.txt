@@ -223,7 +223,7 @@ provider :: response_idle_timeout | Number optional
 provider :: retry_attempts | Number optional
 provider :: trace | Bool optional
 resource spectrocloud_addon_deployment :: @version | 3
-resource spectrocloud_addon_deployment :: apply_setting | String optional
+resource spectrocloud_addon_deployment :: apply_setting | String optional,computed
 resource spectrocloud_addon_deployment :: cluster_profile.id | String required
 resource spectrocloud_addon_deployment :: cluster_profile.name | String computed
 resource spectrocloud_addon_deployment :: cluster_profile.pack.manifest.content | String required
@@ -234,21 +234,21 @@ resource spectrocloud_addon_deployment :: cluster_profile.pack.name | String req
 resource spectrocloud_addon_deployment :: cluster_profile.pack.registry_name | String optional
 resource spectrocloud_addon_deployment :: cluster_profile.pack.registry_uid | String optional
 resource spectrocloud_addon_deployment :: cluster_profile.pack.tag | String optional
-resource spectrocloud_addon_deployment :: cluster_profile.pack.type | String optional
+resource spectrocloud_addon_deployment :: cluster_profile.pack.type | String optional,computed
 resource spectrocloud_addon_deployment :: cluster_profile.pack.uid | String optional,computed
 resource spectrocloud_addon_deployment :: cluster_profile.pack.values | String optional
 resource spectrocloud_addon_deployment :: cluster_profile.pack{} | list min=0 max=0
 resource spectrocloud_addon_deployment :: cluster_profile.variables | Map[String] optional
 resource spectrocloud_addon_deployment :: cluster_profile{} | set min=0 max=0
 resource spectrocloud_addon_deployment :: cluster_uid | String required
-resource spectrocloud_addon_deployment :: context | String optional
+resource spectrocloud_addon_deployment :: context | String optional,computed
 resource spectrocloud_addon_deployment :: id | String optional,computed
 resource spectrocloud_addon_deployment :: timeouts.create | String optional
 resource spectrocloud_addon_deployment :: timeouts.delete | String optional
 resource spectrocloud_addon_deployment :: timeouts.update | String optional
 resource spectrocloud_addon_deployment :: timeouts{} | single min=0 max=0
 resource spectrocloud_alert :: @version | 2
-resource spectrocloud_alert :: alert_all_users | Bool optional
+resource spectrocloud_alert :: alert_all_users | Bool optional,computed
 resource spectrocloud_alert :: component | String required
 resource spectrocloud_alert :: created_by | String optional
 resource spectrocloud_alert :: http.body | String required
@@ -268,14 +268,14 @@ resource spectrocloud_alert :: timeouts.create | String optional
 resource spectrocloud_alert :: timeouts.delete | String optional
 resource spectrocloud_alert :: timeouts.update | String optional
 resource spectrocloud_alert :: timeouts{} | single min=0 max=0
-resource spectrocloud_alert :: type | String optional
+resource spectrocloud_alert :: type | String optional,computed
 resource spectrocloud_appliance :: @version | 2
-resource spectrocloud_appliance :: arch_type | String optional
+resource spectrocloud_appliance :: arch_type | String optional,computed
 resource spectrocloud_appliance :: id | String optional,computed
 resource spectrocloud_appliance :: pairing_key | String optional,deprecated
-resource spectrocloud_appliance :: remote_shell | String optional
+resource spectrocloud_appliance :: remote_shell | String optional,computed
 resource spectrocloud_appliance :: tags | Map[String] optional
-resource spectrocloud_appliance :: temporary_shell_credentials | String optional
+resource spectrocloud_appliance :: temporary_shell_credentials | String optional,computed
 resource spectrocloud_appliance :: timeouts.create | String optional
 resource spectrocloud_appliance :: timeouts.delete | String optional
 resource spectrocloud_appliance :: timeouts.update | String optional
@@ -301,12 +301,12 @@ resource spectrocloud_application :: timeouts.delete | String optional
 resource spectrocloud_application :: timeouts.update | String optional
 resource spectrocloud_application :: timeouts{} | single min=0 max=0
 resource spectrocloud_application_profile :: @version | 0
-resource spectrocloud_application_profile :: cloud | String optional
-resource spectrocloud_application_profile :: context | String optional
+resource spectrocloud_application_profile :: cloud | String optional,computed
+resource spectrocloud_application_profile :: context | String optional,computed
 resource spectrocloud_application_profile :: description | String optional
 resource spectrocloud_application_profile :: id | String optional,computed
 resource spectrocloud_application_profile :: name | String required
-resource spectrocloud_application_profile :: pack.install_order | Number optional
+resource spectrocloud_application_profile :: pack.install_order | Number optional,computed
 resource spectrocloud_application_profile :: pack.manifest.content | String required
 resource spectrocloud_application_profile :: pack.manifest.name | String required
 resource spectrocloud_application_profile :: pack.manifest.uid | String computed
@@ -317,7 +317,7 @@ resource spectrocloud_application_profile :: pack.registry_name | String optiona
 resource spectrocloud_application_profile :: pack.registry_uid | String optional
 resource spectrocloud_application_profile :: pack.source_app_tier | String optional
 resource spectrocloud_application_profile :: pack.tag | String optional
-resource spectrocloud_application_profile :: pack.type | String optional
+resource spectrocloud_application_profile :: pack.type | String optional,computed
 resource spectrocloud_application_profile :: pack.uid | String optional,computed
 resource spectrocloud_application_profile :: pack.values | String optional
 resource spectrocloud_application_profile :: pack{} | list min=1 max=0
@@ -326,7 +326,7 @@ resource spectrocloud_application_profile :: timeouts.create | String optional
 resource spectrocloud_application_profile :: timeouts.delete | String optional
 resource spectrocloud_application_profile :: timeouts.update | String optional
 resource spectrocloud_application_profile :: timeouts{} | single min=0 max=0
-resource spectrocloud_application_profile :: version | String optional
+resource spectrocloud_application_profile :: version | String optional,computed
 resource spectrocloud_audit_trail :: @version | 2
 resource spectrocloud_audit_trail :: cloudwatch.access_key | String optional,sensitive
 resource spectrocloud_audit_trail :: cloudwatch.arn | String optional
@@ -366,12 +366,12 @@ resource spectrocloud_backup_storage_location :: azure_storage_config.subscripti
 resource spectrocloud_backup_storage_location :: azure_storage_config{} | list min=0 max=1
 resource spectrocloud_backup_storage_location :: bucket_name | String optional
 resource spectrocloud_backup_storage_location :: ca_cert | String optional
-resource spectrocloud_backup_storage_location :: context | String optional
+resource spectrocloud_backup_storage_location :: context | String optional,computed
 resource spectrocloud_backup_storage_location :: gcp_storage_config.gcp_json_credentials | String required,sensitive
 resource spectrocloud_backup_storage_location :: gcp_storage_config.project_id | String required
 resource spectrocloud_backup_storage_location :: gcp_storage_config{} | list min=0 max=1
 resource spectrocloud_backup_storage_location :: id | String optional,computed
-resource spectrocloud_backup_storage_location :: is_default | Bool optional
+resource spectrocloud_backup_storage_location :: is_default | Bool optional,computed
 resource spectrocloud_backup_storage_location :: name | String required
 resource spectrocloud_backup_storage_location :: region | String optional
 resource spectrocloud_backup_storage_location :: s3.access_key | String optional,sensitive
@@ -382,7 +382,7 @@ resource spectrocloud_backup_storage_location :: s3.s3_force_path_style | Bool o
 resource spectrocloud_backup_storage_location :: s3.s3_url | String optional
 resource spectrocloud_backup_storage_location :: s3.secret_key | String optional,sensitive
 resource spectrocloud_backup_storage_location :: s3{} | list min=0 max=1
-resource spectrocloud_backup_storage_location :: storage_provider | String optional
+resource spectrocloud_backup_storage_location :: storage_provider | String optional,computed
 resource spectrocloud_backup_storage_location :: timeouts.create | String optional
 resource spectrocloud_backup_storage_location :: timeouts.delete | String optional
 resource spectrocloud_backup_storage_location :: timeouts.update | String optional
@@ -1065,10 +1065,10 @@ resource spectrocloud_cluster_brownfield :: timeouts.read | String optional
 resource spectrocloud_cluster_brownfield :: timeouts.update | String optional
 resource spectrocloud_cluster_brownfield :: timeouts{} | single min=0 max=0
 resource spectrocloud_cluster_config_policy :: @version | 1
-resource spectrocloud_cluster_config_policy :: context | String optional
+resource spectrocloud_cluster_config_policy :: context | String optional,computed
 resource spectrocloud_cluster_config_policy :: id | String optional,computed
 resource spectrocloud_cluster_config_policy :: name | String required
-resource spectrocloud_cluster_config_policy :: policy_type | String optional
+resource spectrocloud_cluster_config_policy :: policy_type | String optional,computed
 resource spectrocloud_cluster_config_policy :: schedules.duration_hrs | Number required
 resource spectrocloud_cluster_config_policy :: schedules.name | String required
 resource spectrocloud_cluster_config_policy :: schedules.start_cron | String required
@@ -1082,13 +1082,13 @@ resource spectrocloud_cluster_config_template :: @version | 1
 resource spectrocloud_cluster_config_template :: attached_cluster | List[Object["cluster_uid":String, "name":String]] computed
 resource spectrocloud_cluster_config_template :: cloud_type | String required
 resource spectrocloud_cluster_config_template :: cluster_profile.id | String required
-resource spectrocloud_cluster_config_template :: cluster_profile.variables.assign_strategy | String optional
+resource spectrocloud_cluster_config_template :: cluster_profile.variables.assign_strategy | String optional,computed
 resource spectrocloud_cluster_config_template :: cluster_profile.variables.cluster_ids | Set[String] optional
 resource spectrocloud_cluster_config_template :: cluster_profile.variables.name | String required
 resource spectrocloud_cluster_config_template :: cluster_profile.variables.value | String optional
 resource spectrocloud_cluster_config_template :: cluster_profile.variables{} | set min=0 max=0
 resource spectrocloud_cluster_config_template :: cluster_profile{} | set min=0 max=0
-resource spectrocloud_cluster_config_template :: context | String optional
+resource spectrocloud_cluster_config_template :: context | String optional,computed
 resource spectrocloud_cluster_config_template :: description | String optional
 resource spectrocloud_cluster_config_template :: execution_state | String computed
 resource spectrocloud_cluster_config_template :: id | String optional,computed
@@ -1823,7 +1823,7 @@ resource spectrocloud_cluster_group :: cluster_profile.pack.name | String requir
 resource spectrocloud_cluster_group :: cluster_profile.pack.registry_name | String optional
 resource spectrocloud_cluster_group :: cluster_profile.pack.registry_uid | String optional
 resource spectrocloud_cluster_group :: cluster_profile.pack.tag | String optional
-resource spectrocloud_cluster_group :: cluster_profile.pack.type | String optional
+resource spectrocloud_cluster_group :: cluster_profile.pack.type | String optional,computed
 resource spectrocloud_cluster_group :: cluster_profile.pack.uid | String optional,computed
 resource spectrocloud_cluster_group :: cluster_profile.pack.values | String optional
 resource spectrocloud_cluster_group :: cluster_profile.pack{} | list min=0 max=0
@@ -1833,15 +1833,15 @@ resource spectrocloud_cluster_group :: clusters.cluster_uid | String required
 resource spectrocloud_cluster_group :: clusters.host_dns | String optional
 resource spectrocloud_cluster_group :: clusters{} | list min=0 max=0
 resource spectrocloud_cluster_group :: config.cpu_millicore | Number optional
-resource spectrocloud_cluster_group :: config.host_endpoint_type | String optional
-resource spectrocloud_cluster_group :: config.k8s_distribution | String optional
+resource spectrocloud_cluster_group :: config.host_endpoint_type | String optional,computed
+resource spectrocloud_cluster_group :: config.k8s_distribution | String optional,computed
 resource spectrocloud_cluster_group :: config.memory_in_mb | Number optional
 resource spectrocloud_cluster_group :: config.oversubscription_percent | Number optional
 resource spectrocloud_cluster_group :: config.storage_in_gb | Number optional
-resource spectrocloud_cluster_group :: config.values | String optional
+resource spectrocloud_cluster_group :: config.values | String optional,computed
 resource spectrocloud_cluster_group :: config{} | list min=1 max=1
-resource spectrocloud_cluster_group :: context | String optional
-resource spectrocloud_cluster_group :: description | String optional
+resource spectrocloud_cluster_group :: context | String optional,computed
+resource spectrocloud_cluster_group :: description | String optional,computed
 resource spectrocloud_cluster_group :: id | String optional,computed
 resource spectrocloud_cluster_group :: name | String required
 resource spectrocloud_cluster_group :: tags | Set[String] optional
@@ -1985,8 +1985,8 @@ resource spectrocloud_cluster_maas :: timeouts.update | String optional
 resource spectrocloud_cluster_maas :: timeouts{} | single min=0 max=0
 resource spectrocloud_cluster_maas :: update_worker_pools_in_parallel | Bool optional
 resource spectrocloud_cluster_profile :: @version | 0
-resource spectrocloud_cluster_profile :: cloud | String optional
-resource spectrocloud_cluster_profile :: context | String optional
+resource spectrocloud_cluster_profile :: cloud | String optional,computed
+resource spectrocloud_cluster_profile :: context | String optional,computed
 resource spectrocloud_cluster_profile :: description | String optional
 resource spectrocloud_cluster_profile :: id | String optional,computed
 resource spectrocloud_cluster_profile :: name | String required
@@ -1998,17 +1998,17 @@ resource spectrocloud_cluster_profile :: pack.name | String required
 resource spectrocloud_cluster_profile :: pack.registry_name | String optional
 resource spectrocloud_cluster_profile :: pack.registry_uid | String optional
 resource spectrocloud_cluster_profile :: pack.tag | String optional
-resource spectrocloud_cluster_profile :: pack.type | String optional
+resource spectrocloud_cluster_profile :: pack.type | String optional,computed
 resource spectrocloud_cluster_profile :: pack.uid | String optional,computed
 resource spectrocloud_cluster_profile :: pack.values | String optional
 resource spectrocloud_cluster_profile :: pack{} | list min=0 max=0
 resource spectrocloud_cluster_profile :: profile_variables.variable.default_value | String optional
 resource spectrocloud_cluster_profile :: profile_variables.variable.description | String optional
 resource spectrocloud_cluster_profile :: profile_variables.variable.display_name | String required
-resource spectrocloud_cluster_profile :: profile_variables.variable.format | String optional
+resource spectrocloud_cluster_profile :: profile_variables.variable.format | String optional,computed
 resource spectrocloud_cluster_profile :: profile_variables.variable.hidden | Bool optional
 resource spectrocloud_cluster_profile :: profile_variables.variable.immutable | Bool optional
-resource spectrocloud_cluster_profile :: profile_variables.variable.input_type | String optional
+resource spectrocloud_cluster_profile :: profile_variables.variable.input_type | String optional,computed
 resource spectrocloud_cluster_profile :: profile_variables.variable.is_sensitive | Bool optional
 resource spectrocloud_cluster_profile :: profile_variables.variable.name | String required
 resource spectrocloud_cluster_profile :: profile_variables.variable.options.default | Bool computed
@@ -2020,16 +2020,16 @@ resource spectrocloud_cluster_profile :: profile_variables.variable.regex | Stri
 resource spectrocloud_cluster_profile :: profile_variables.variable.required | Bool optional
 resource spectrocloud_cluster_profile :: profile_variables.variable{} | list min=1 max=0
 resource spectrocloud_cluster_profile :: profile_variables{} | list min=0 max=1
-resource spectrocloud_cluster_profile :: skip_destroy | Bool optional
+resource spectrocloud_cluster_profile :: skip_destroy | Bool optional,computed
 resource spectrocloud_cluster_profile :: tags | Set[String] optional
 resource spectrocloud_cluster_profile :: timeouts.create | String optional
 resource spectrocloud_cluster_profile :: timeouts.delete | String optional
 resource spectrocloud_cluster_profile :: timeouts.update | String optional
 resource spectrocloud_cluster_profile :: timeouts{} | single min=0 max=0
-resource spectrocloud_cluster_profile :: type | String optional
-resource spectrocloud_cluster_profile :: version | String optional
+resource spectrocloud_cluster_profile :: type | String optional,computed
+resource spectrocloud_cluster_profile :: version | String optional,computed
 resource spectrocloud_cluster_profile_import :: @version | 0
-resource spectrocloud_cluster_profile_import :: context | String optional
+resource spectrocloud_cluster_profile_import :: context | String optional,computed
 resource spectrocloud_cluster_profile_import :: id | String optional,computed
 resource spectrocloud_cluster_profile_import :: import_file | String required
 resource spectrocloud_cluster_vsphere :: @version | 1
@@ -2254,7 +2254,7 @@ resource spectrocloud_filter :: metadata.name | String required
 resource spectrocloud_filter :: metadata{} | list min=1 max=1
 resource spectrocloud_filter :: spec.filter_group.conjunction | String required
 resource spectrocloud_filter :: spec.filter_group.filters.key | String required
-resource spectrocloud_filter :: spec.filter_group.filters.negation | Bool optional
+resource spectrocloud_filter :: spec.filter_group.filters.negation | Bool optional,computed
 resource spectrocloud_filter :: spec.filter_group.filters.operator | String required
 resource spectrocloud_filter :: spec.filter_group.filters.values | List[String] required
 resource spectrocloud_filter :: spec.filter_group.filters{} | set min=1 max=0
@@ -2336,7 +2336,7 @@ resource spectrocloud_privatecloudgateway_ippool :: nameserver_search_suffix | S
 resource spectrocloud_privatecloudgateway_ippool :: network_type | String required
 resource spectrocloud_privatecloudgateway_ippool :: prefix | Number required
 resource spectrocloud_privatecloudgateway_ippool :: private_cloud_gateway_id | String required
-resource spectrocloud_privatecloudgateway_ippool :: restrict_to_single_cluster | Bool optional
+resource spectrocloud_privatecloudgateway_ippool :: restrict_to_single_cluster | Bool optional,computed
 resource spectrocloud_privatecloudgateway_ippool :: subnet_cidr | String optional
 resource spectrocloud_privatecloudgateway_ippool :: timeouts.create | String optional
 resource spectrocloud_privatecloudgateway_ippool :: timeouts.delete | String optional
@@ -2956,9 +2956,9 @@ resource spectrocloud_workspace :: backup_policy.backup_location_id | String req
 resource spectrocloud_workspace :: backup_policy.cluster_uids | Set[String] optional
 resource spectrocloud_workspace :: backup_policy.expiry_in_hour | Number required
 resource spectrocloud_workspace :: backup_policy.include_all_clusters | Bool optional
-resource spectrocloud_workspace :: backup_policy.include_cluster_resources | Bool optional
+resource spectrocloud_workspace :: backup_policy.include_cluster_resources | Bool optional,computed
 resource spectrocloud_workspace :: backup_policy.include_cluster_resources_mode | String optional
-resource spectrocloud_workspace :: backup_policy.include_disks | Bool optional
+resource spectrocloud_workspace :: backup_policy.include_disks | Bool optional,computed
 resource spectrocloud_workspace :: backup_policy.namespaces | Set[String] optional
 resource spectrocloud_workspace :: backup_policy.prefix | String required
 resource spectrocloud_workspace :: backup_policy.schedule | String required

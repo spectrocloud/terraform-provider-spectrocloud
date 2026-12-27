@@ -124,15 +124,6 @@ func New(version string) func() *schema.Provider {
 			},
 			ResourcesMap: map[string]*schema.Resource{
 
-				"spectrocloud_filter": resourceFilter(),
-
-				"spectrocloud_cluster_config_template": resourceClusterConfigTemplate(),
-				"spectrocloud_cluster_config_policy":   resourceClusterConfigPolicy(),
-
-				"spectrocloud_application_profile":    resourceApplicationProfile(),
-				"spectrocloud_cluster_profile":        resourceClusterProfile(),
-				"spectrocloud_cluster_profile_import": resourceClusterProfileImportFeature(),
-
 				"spectrocloud_cluster_custom_cloud": resourceClusterCustomCloud(),
 
 				"spectrocloud_cluster_aws": resourceClusterAws(),
@@ -160,26 +151,10 @@ func New(version string) func() *schema.Provider {
 
 				"spectrocloud_virtual_cluster": resourceClusterVirtual(),
 
-				"spectrocloud_cluster_group": resourceClusterGroup(),
-
-				"spectrocloud_addon_deployment": resourceAddonDeployment(),
-
 				"spectrocloud_virtual_machine": resourceKubevirtVirtualMachine(),
 
 				"spectrocloud_datavolume": resourceKubevirtDataVolume(),
 
-				"spectrocloud_application": resourceApplication(),
-
-				"spectrocloud_privatecloudgateway_ippool": resourcePrivateCloudGatewayIpPool(),
-
-				"spectrocloud_privatecloudgateway_dns_map": resourcePrivateCloudGatewayDNSMap(),
-
-				"spectrocloud_backup_storage_location": resourceBackupStorageLocation(),
-
-				"spectrocloud_appliance": resourceAppliance(),
-
-				"spectrocloud_workspace":   resourceWorkspace(),
-				"spectrocloud_alert":       resourceAlert(),
 				"spectrocloud_rate_config": resourceRateConfig(),
 			},
 			// Every data source is served by the Plugin Framework provider (NewFrameworkProvider).

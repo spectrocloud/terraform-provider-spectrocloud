@@ -1,244 +1,271 @@
 package spectrocloud
 
 import (
-	"reflect"
+	"context"
 	"testing"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-/*
-Type - Unit Test
-Description - Testing ToAlert function for email schema
-*/
-func TestToAlertEmail(t *testing.T) {
-	rd := resourceAlert().TestResourceData()
-	err := rd.Set("type", "email")
-	if err != nil {
-		return
+func newAlertHarness(t *testing.T, meta any) *resourceHarness {
+	return newResourceHarness(t, NewAlertResource(), meta)
+}
+
+func alertHTTPValue(h *resourceHarness, method, url, body string, headers map[string]string) tftypes.Value {
+	elem := h.objType.AttributeTypes["http"].(tftypes.List).ElementType
+	hdrs := map[string]tftypes.Value{}
+	for k, v := range headers {
+		hdrs[k] = strVal(v)
 	}
-	err = rd.Set("is_active", true)
-	if err != nil {
-		return
+	headerValue := tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, nil)
+	if headers != nil {
+		headerValue = tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, hdrs)
 	}
-	err = rd.Set("alert_all_users", false)
-	if err != nil {
-		return
-	}
-	emails := []string{"testuser1@spectrocloud.com", "testuser2@spectrocloud.com"}
-	err = rd.Set("identifiers", emails)
-	if err != nil {
-		return
-	}
-	alertChannelEmail := toAlert(rd)
-	if alertChannelEmail.Type != "email" || alertChannelEmail.IsActive != true ||
-		alertChannelEmail.AlertAllUsers != false || alertChannelEmail == nil {
-		t.Fail()
-		t.Logf("Alert email channel schema definition is failing")
-	}
-	if !reflect.DeepEqual(emails, alertChannelEmail.Identifiers) {
-		t.Fail()
-		t.Logf("Alert email identifiers are not matching with input")
+	return tftypes.NewValue(tftypes.List{ElementType: elem}, []tftypes.Value{
+		tfObjectOf(elem.(tftypes.Object).AttributeTypes, map[string]tftypes.Value{
+			"method": strVal(method), "url": strVal(url), "body": strVal(body), "headers": headerValue,
+		}),
+	})
+}
+
+// alertConfig mirrors the project served by tests/mockApiServer/routes/mockProjects.go: an email
+// and an http channel, which Palette reports as an alert of the empty (auto-detect) type.
+func alertConfig(h *resourceHarness) map[string]tftypes.Value {
+	return map[string]tftypes.Value{
+		"project":         strVal("Default"),
+		"component":       strVal("ClusterHealth"),
+		"type":            strVal(""),
+		"is_active":       boolVal(true),
+		"alert_all_users": boolVal(false),
+		"identifiers":     setOfStrings("testuser1@spectrocloud.com", "testuser2@spectrocloud.com"),
+		"http":            alertHTTPValue(h, "POST", "https://www.openhook.com/spc/notify", "{ \"text\": \"{{message}}\" }", map[string]string{"tag": "Health"}),
 	}
 }
 
-/*
-Type - Unit Test
-Description - Testing ToAlert function for http schema
-*/
-func TestToAlertHttp(t *testing.T) {
-	rd := resourceAlert().TestResourceData()
-	rd.Set("type", "http")
-	rd.Set("is_active", true)
-	rd.Set("alert_all_users", false)
-	rd.Set("identifiers", []string{})
-	var http []map[string]interface{}
-	hookConfig := map[string]interface{}{
-		"method": "POST",
-		"url":    "https://www.openhook.com/spc/notify",
-		"body":   "{ \"text\": \"{{message}}\" }",
-		"headers": map[string]interface{}{
-			"tag":    "Health",
-			"source": "spectrocloud",
-		},
+func alertState(h *resourceHarness, override map[string]tftypes.Value) tftypes.Value {
+	attrs := alertConfig(h)
+	attrs["id"] = strVal("testprojectuid:ClusterHealth")
+	for k, v := range override {
+		attrs[k] = v
 	}
-	http = append(http, hookConfig)
-	rd.Set("http", http)
-	alertChannelHttp := toAlert(rd)
-	if alertChannelHttp.Type != "http" || alertChannelHttp.IsActive != true ||
-		alertChannelHttp.AlertAllUsers != false || alertChannelHttp == nil {
-		t.Fail()
-		t.Logf("Alert http channel schema definition is failing")
+	return h.value(attrs)
+}
+
+func alertModelFrom(t *testing.T, h *resourceHarness, config map[string]tftypes.Value) alertModel {
+	t.Helper()
+	var m alertModel
+	requireNoResourceDiags(t, h.tfState(h.value(config)).Get(context.Background(), &m))
+	return m
+}
+
+func TestAlertSchema(t *testing.T) {
+	var meta resource.MetadataResponse
+	NewAlertResource().Metadata(context.Background(), resource.MetadataRequest{ProviderTypeName: "spectrocloud"}, &meta)
+	assert.Equal(t, "spectrocloud_alert", meta.TypeName)
+
+	h := newAlertHarness(t, nil)
+	assert.Equal(t, int64(2), h.schema.Schema.Version)
+	for _, name := range []string{"status", "http", "timeouts"} {
+		assert.Contains(t, h.schema.Schema.Blocks, name)
 	}
-	if http[0]["method"] != alertChannelHttp.HTTP.Method || http[0]["url"] != alertChannelHttp.HTTP.URL ||
-		http[0]["body"] != alertChannelHttp.HTTP.Body || len(http[0]["headers"].(map[string]interface{})) != len(alertChannelHttp.HTTP.Headers) {
-		t.Fail()
-		t.Logf("Alert http configurations are not matching with test http input")
+	for value, ok := range map[string]bool{"ClusterHealth": true, "Other": false} {
+		assert.Equal(t, ok, stringAttributeValid(t, h, "component", value), value)
+	}
+	for value, ok := range map[string]bool{"": true, "email": true, "http": true, "sms": false} {
+		assert.Equal(t, ok, stringAttributeValid(t, h, "type", value), value)
 	}
 }
 
-/*
-Type - Unit Test
-Description - Testing ToAlertChannels function for auto-detect with both email and http schema.
-*/
-func TestToAlertChannelsAutoDetect(t *testing.T) {
-	rd := resourceAlert().TestResourceData()
-	err := rd.Set("type", "") // Auto-detect based on configuration
-	if err != nil {
-		return
+func TestEmailAddressValidator(t *testing.T) {
+	for value, ok := range map[string]bool{"good@example.com": true, "not-an-email": false} {
+		resp := &validator.StringResponse{}
+		emailAddressValidator{}.ValidateString(context.Background(), validator.StringRequest{Path: path.Root("identifiers"), ConfigValue: types.StringValue(value)}, resp)
+		assert.Equal(t, ok, !resp.Diagnostics.HasError(), value)
 	}
-	err = rd.Set("is_active", true)
-	if err != nil {
-		return
+	// Null and unknown values are not validated.
+	for _, v := range []types.String{types.StringNull(), types.StringUnknown()} {
+		resp := &validator.StringResponse{}
+		emailAddressValidator{}.ValidateString(context.Background(), validator.StringRequest{ConfigValue: v}, resp)
+		assert.False(t, resp.Diagnostics.HasError())
 	}
-	err = rd.Set("alert_all_users", false)
-	if err != nil {
-		return
-	}
-	emails := []string{"testuser1@spectrocloud.com", "testuser2@spectrocloud.com"}
-	err = rd.Set("identifiers", emails)
-	if err != nil {
-		return
-	}
-	var http []map[string]interface{}
-	hookConfig := map[string]interface{}{
-		"method": "POST",
-		"url":    "https://www.openhook.com/spc/notify",
-		"body":   "{ \"text\": \"{{message}}\" }",
-		"headers": map[string]interface{}{
-			"tag":    "Health",
-			"source": "spectrocloud",
-		},
-	}
-	http = append(http, hookConfig)
-	err = rd.Set("http", http)
-	if err != nil {
-		return
-	}
-
-	// Test toAlertChannels returns both email and http channels
-	channels := toAlertChannels(rd)
-	if len(channels) != 2 {
-		t.Fail()
-		t.Logf("Expected 2 channels (email and http), got %d", len(channels))
-		return
-	}
-
-	// First channel should be email
-	emailChannel := channels[0]
-	if emailChannel.Type != "email" || emailChannel.IsActive != true {
-		t.Fail()
-		t.Logf("Email channel schema definition is failing")
-	}
-	if !reflect.DeepEqual(emails, emailChannel.Identifiers) {
-		t.Fail()
-		t.Logf("Alert email identifiers are not matching with input")
-	}
-
-	// Second channel should be http
-	httpChannel := channels[1]
-	if httpChannel.Type != "http" || httpChannel.IsActive != true {
-		t.Fail()
-		t.Logf("HTTP channel schema definition is failing")
-	}
-	if http[0]["method"] != httpChannel.HTTP.Method || http[0]["url"] != httpChannel.HTTP.URL ||
-		http[0]["body"] != httpChannel.HTTP.Body || len(http[0]["headers"].(map[string]interface{})) != len(httpChannel.HTTP.Headers) {
-		t.Fail()
-		t.Logf("Alert http configurations are not matching with test http input")
-	}
+	v := emailAddressValidator{}
+	assert.NotEmpty(t, v.Description(context.Background()))
+	assert.NotEmpty(t, v.MarkdownDescription(context.Background()))
 }
 
-/*
-Type - Unit Test
-Description - Testing ToAlertChannels function with multiple HTTP configurations.
-*/
-func TestToAlertMultipleHttp(t *testing.T) {
-	rd := resourceAlert().TestResourceData()
-	err := rd.Set("type", "http")
-	if err != nil {
-		return
-	}
-	err = rd.Set("is_active", true)
-	if err != nil {
-		return
-	}
-	err = rd.Set("alert_all_users", false)
-	if err != nil {
-		return
-	}
+func TestToAlertChannels(t *testing.T) {
+	ctx := context.Background()
+	h := newAlertHarness(t, nil)
 
-	var httpConfigs []map[string]interface{}
-	// First HTTP webhook
-	hookConfig1 := map[string]interface{}{
-		"method": "POST",
-		"url":    "https://www.webhook1.com/notify",
-		"body":   "{ \"text\": \"{{message}}\" }",
-		"headers": map[string]interface{}{
-			"tag": "Health",
-		},
-	}
-	// Second HTTP webhook
-	hookConfig2 := map[string]interface{}{
-		"method": "POST",
-		"url":    "https://www.webhook2.com/alert",
-		"body":   "{ \"alert\": \"{{message}}\" }",
-		"headers": map[string]interface{}{
-			"source": "spectrocloud",
-		},
-	}
-	httpConfigs = append(httpConfigs, hookConfig1, hookConfig2)
-	err = rd.Set("http", httpConfigs)
-	if err != nil {
-		return
-	}
-
-	// Test toAlertChannels returns multiple http channels
-	channels := toAlertChannels(rd)
-	if len(channels) != 2 {
-		t.Fail()
-		t.Logf("Expected 2 HTTP channels, got %d", len(channels))
-		return
-	}
-
-	// Verify first HTTP channel
-	if channels[0].Type != "http" || channels[0].HTTP.URL != "https://www.webhook1.com/notify" {
-		t.Fail()
-		t.Logf("First HTTP channel configuration is incorrect")
-	}
-
-	// Verify second HTTP channel
-	if channels[1].Type != "http" || channels[1].HTTP.URL != "https://www.webhook2.com/alert" {
-		t.Fail()
-		t.Logf("Second HTTP channel configuration is incorrect")
-	}
+	t.Run("auto-detect creates email and http", func(t *testing.T) {
+		channels, diags := toAlertChannels(ctx, alertModelFrom(t, h, alertConfig(h)))
+		requireNoResourceDiags(t, diags)
+		require.Len(t, channels, 2)
+		assert.Equal(t, "email", channels[0].Type)
+		assert.True(t, channels[0].IsActive)
+		assert.ElementsMatch(t, []string{"testuser1@spectrocloud.com", "testuser2@spectrocloud.com"}, channels[0].Identifiers)
+		assert.Equal(t, "http", channels[1].Type)
+		assert.Equal(t, "POST", channels[1].HTTP.Method)
+		assert.Equal(t, map[string]string{"tag": "Health"}, channels[1].HTTP.Headers)
+	})
+	t.Run("email only", func(t *testing.T) {
+		cfg := alertConfig(h)
+		cfg["type"] = strVal("email")
+		channels, _ := toAlertChannels(ctx, alertModelFrom(t, h, cfg))
+		require.Len(t, channels, 1)
+		assert.Equal(t, "email", channels[0].Type)
+	})
+	t.Run("http only without headers", func(t *testing.T) {
+		cfg := alertConfig(h)
+		cfg["type"] = strVal("http")
+		cfg["http"] = alertHTTPValue(h, "GET", "https://x", "b", nil)
+		channels, _ := toAlertChannels(ctx, alertModelFrom(t, h, cfg))
+		require.Len(t, channels, 1)
+		assert.Empty(t, channels[0].HTTP.Headers)
+		assert.NotNil(t, channels[0].HTTP.Headers)
+	})
+	t.Run("alert all users without identifiers", func(t *testing.T) {
+		cfg := alertConfig(h)
+		delete(cfg, "identifiers")
+		delete(cfg, "http")
+		cfg["alert_all_users"] = boolVal(true)
+		channels, _ := toAlertChannels(ctx, alertModelFrom(t, h, cfg))
+		require.Len(t, channels, 1)
+		assert.True(t, channels[0].AlertAllUsers)
+		assert.Nil(t, channels[0].Identifiers)
+	})
+	t.Run("nothing configured", func(t *testing.T) {
+		cfg := alertConfig(h)
+		delete(cfg, "identifiers")
+		delete(cfg, "http")
+		channels, _ := toAlertChannels(ctx, alertModelFrom(t, h, cfg))
+		assert.Empty(t, channels)
+	})
 }
 
-func prepareAlertTestData() *schema.ResourceData {
-	rd := resourceAlert().TestResourceData()
-	rd.SetId("test-alert-id")
-	_ = rd.Set("type", "") // Auto-detect based on configuration
-	_ = rd.Set("is_active", true)
-	_ = rd.Set("alert_all_users", false)
-	_ = rd.Set("project", "Default")
-	_ = rd.Set("component", "ClusterHealth")
-	emails := []string{"testuser1@spectrocloud.com", "testuser2@spectrocloud.com"}
-	_ = rd.Set("identifiers", emails)
-	var http []map[string]interface{}
-	hookConfig := map[string]interface{}{
-		"method": "POST",
-		"url":    "https://www.openhook.com/spc/notify",
-		"body":   "{ \"text\": \"{{message}}\" }",
-		"headers": map[string]interface{}{
-			"tag":    "Health",
-			"source": "spectrocloud",
-		},
-	}
-	http = append(http, hookConfig)
-	_ = rd.Set("http", http)
-	return rd
+func TestAlertCreate(t *testing.T) {
+	h := newAlertHarness(t, unitTestMockAPIClient)
+	resp := h.create(alertConfig(h))
+	requireNoResourceDiags(t, resp.Diagnostics)
+	assert.Equal(t, "testprojectuid:ClusterHealth", attrString(t, resp.State, "id"))
+
+	t.Run("nothing to alert", func(t *testing.T) {
+		cfg := alertConfig(h)
+		delete(cfg, "identifiers")
+		delete(cfg, "http")
+		resp := h.create(cfg)
+		require.True(t, resp.Diagnostics.HasError())
+		assert.Contains(t, resp.Diagnostics[0].Summary(), "at least one of")
+	})
+	t.Run("project name is required", func(t *testing.T) {
+		cfg := alertConfig(h)
+		cfg["project"] = strVal("")
+		require.True(t, h.create(cfg).Diagnostics.HasError())
+	})
+	t.Run("API error", func(t *testing.T) {
+		hn := newAlertHarness(t, unitTestMockAPINegativeClient)
+		require.True(t, hn.create(alertConfig(hn)).Diagnostics.HasError())
+	})
 }
 
-func TestResourceAlertCRUD(t *testing.T) {
-	testResourceCRUD(t, prepareAlertTestData, unitTestMockAPIClient,
-		resourceAlertCreate, resourceAlertRead, resourceAlertUpdate, resourceAlertDelete)
+func TestAlertRead(t *testing.T) {
+	h := newAlertHarness(t, unitTestMockAPIClient)
+	t.Run("refreshes from Palette", func(t *testing.T) {
+		resp := h.read(alertState(h, map[string]tftypes.Value{
+			"is_active":   boolVal(false),
+			"identifiers": setOfStrings("old@example.com"),
+		}))
+		requireNoResourceDiags(t, resp.Diagnostics)
+		var m alertModel
+		requireNoResourceDiags(t, resp.State.Get(context.Background(), &m))
+		assert.True(t, m.IsActive.ValueBool())
+		assert.Equal(t, "", m.Type.ValueString(), "email and http together are the auto-detect type")
+		assert.ElementsMatch(t, []string{"testuser1@spectrocloud.com", "testuser2@spectrocloud.com"}, attrStrings(t, resp.State, "identifiers"))
+		httpElem, ok, _ := firstElement[alertHTTPModel](context.Background(), m.HTTP)
+		require.True(t, ok)
+		assert.Equal(t, "https://www.openhook.com/spc/notify", httpElem.URL.ValueString())
+		assert.Len(t, httpElem.Headers.Elements(), 1)
+	})
+	t.Run("an empty project keeps the state", func(t *testing.T) {
+		resp := h.read(alertState(h, map[string]tftypes.Value{"project": strVal("")}))
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.Equal(t, "testprojectuid:ClusterHealth", attrString(t, resp.State, "id"))
+	})
+	t.Run("an unknown project keeps the state", func(t *testing.T) {
+		resp := h.read(alertState(h, map[string]tftypes.Value{"project": strVal("no-such-project")}))
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.Equal(t, "testprojectuid:ClusterHealth", attrString(t, resp.State, "id"))
+	})
+	t.Run("another component is gone", func(t *testing.T) {
+		resp := h.read(alertState(h, map[string]tftypes.Value{"component": strVal("Other")}))
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.True(t, resp.State.Raw.IsNull())
+	})
+	t.Run("API error keeps the state", func(t *testing.T) {
+		hn := newAlertHarness(t, unitTestMockAPINegativeClient)
+		resp := hn.read(alertState(hn, nil))
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.Equal(t, "testprojectuid:ClusterHealth", attrString(t, resp.State, "id"))
+	})
+}
+
+func TestAlertUpdateAndDelete(t *testing.T) {
+	h := newAlertHarness(t, unitTestMockAPIClient)
+	cfg := alertConfig(h)
+	cfg["is_active"] = boolVal(false)
+	resp := h.update(cfg, alertState(h, nil))
+	requireNoResourceDiags(t, resp.Diagnostics)
+	var m alertModel
+	requireNoResourceDiags(t, resp.State.Get(context.Background(), &m))
+	assert.False(t, m.IsActive.ValueBool())
+	assert.Equal(t, "testprojectuid:ClusterHealth", m.ID.ValueString())
+
+	requireNoResourceDiags(t, h.delete(alertState(h, nil)).Diagnostics)
+
+	t.Run("failure", func(t *testing.T) {
+		hn := newAlertHarness(t, unitTestMockAPINegativeClient)
+		failed := hn.update(cfg, alertState(hn, nil))
+		require.True(t, failed.Diagnostics.HasError())
+		var kept alertModel
+		requireNoResourceDiags(t, failed.State.Get(context.Background(), &kept))
+		assert.True(t, kept.IsActive.ValueBool(), "a failed update keeps the prior state")
+		require.True(t, hn.delete(alertState(hn, nil)).Diagnostics.HasError())
+	})
+}
+
+func TestAlertImport(t *testing.T) {
+	h := newAlertHarness(t, unitTestMockAPIClient)
+	t.Run("invalid ID", func(t *testing.T) {
+		resp := h.importState("missing-component")
+		require.True(t, resp.Diagnostics.HasError())
+		assert.Contains(t, resp.Diagnostics[0].Summary(), "invalid import ID format")
+	})
+	t.Run("unsupported component", func(t *testing.T) {
+		resp := h.importState("testprojectuid:NodeHealth")
+		require.True(t, resp.Diagnostics.HasError())
+		assert.Contains(t, resp.Diagnostics[0].Summary(), "Only 'ClusterHealth' is supported")
+	})
+	t.Run("project UID", func(t *testing.T) {
+		resp := h.importState("testprojectuid:ClusterHealth")
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.Equal(t, "Default", attrString(t, resp.State, "project"))
+		assert.Equal(t, "ClusterHealth", attrString(t, resp.State, "component"))
+		assert.Equal(t, "testprojectuid:ClusterHealth", attrString(t, resp.State, "id"))
+	})
+	t.Run("project name", func(t *testing.T) {
+		resp := h.importState("Default:ClusterHealth")
+		if !resp.Diagnostics.HasError() {
+			assert.Equal(t, "Default", attrString(t, resp.State, "project"))
+		}
+	})
+	t.Run("API error", func(t *testing.T) {
+		hn := newAlertHarness(t, unitTestMockAPINegativeClient)
+		require.True(t, hn.importState("testprojectuid:ClusterHealth").Diagnostics.HasError())
+	})
 }

@@ -39,9 +39,22 @@ type blockLimit struct {
 // provider, whose SDK v2 schema had MinItems or MaxItems.
 var frameworkBlockLimits = []blockLimit{
 	{kind: dataSourceLimit, typeName: "spectrocloud_pack", path: "advance_filters", min: 0, max: 1},
+	{kind: resourceLimit, typeName: "spectrocloud_application", path: "config", min: 0, max: 1},
+	{kind: resourceLimit, typeName: "spectrocloud_application_profile", path: "pack", min: 1, max: 0},
 	{kind: resourceLimit, typeName: "spectrocloud_audit_trail", path: "cloudwatch", min: 0, max: 1},
 	{kind: resourceLimit, typeName: "spectrocloud_audit_trail", path: "splunk", min: 0, max: 1},
 	{kind: resourceLimit, typeName: "spectrocloud_audit_trail", path: "splunk.tls_config", min: 0, max: 1},
+	{kind: resourceLimit, typeName: "spectrocloud_backup_storage_location", path: "s3", min: 0, max: 1},
+	{kind: resourceLimit, typeName: "spectrocloud_backup_storage_location", path: "gcp_storage_config", min: 0, max: 1},
+	{kind: resourceLimit, typeName: "spectrocloud_backup_storage_location", path: "azure_storage_config", min: 0, max: 1},
+	{kind: resourceLimit, typeName: "spectrocloud_cluster_config_template", path: "policy", min: 0, max: 1},
+	{kind: resourceLimit, typeName: "spectrocloud_cluster_group", path: "config", min: 1, max: 1},
+	{kind: resourceLimit, typeName: "spectrocloud_cluster_profile", path: "profile_variables", min: 0, max: 1},
+	{kind: resourceLimit, typeName: "spectrocloud_cluster_profile", path: "profile_variables.variable", min: 1, max: 0},
+	{kind: resourceLimit, typeName: "spectrocloud_filter", path: "metadata", min: 1, max: 1},
+	{kind: resourceLimit, typeName: "spectrocloud_filter", path: "spec", min: 1, max: 1},
+	{kind: resourceLimit, typeName: "spectrocloud_filter", path: "spec.filter_group", min: 1, max: 1},
+	{kind: resourceLimit, typeName: "spectrocloud_filter", path: "spec.filter_group.filters", min: 1, max: 0},
 	{kind: resourceLimit, typeName: "spectrocloud_sso", path: "oidc", min: 0, max: 1},
 	{kind: resourceLimit, typeName: "spectrocloud_sso", path: "oidc.user_info_endpoint", min: 0, max: 1},
 	{kind: resourceLimit, typeName: "spectrocloud_sso", path: "saml", min: 0, max: 1},
@@ -53,6 +66,11 @@ var frameworkBlockLimits = []blockLimit{
 	{kind: resourceLimit, typeName: "spectrocloud_registry_pack", path: "credentials", min: 1, max: 1},
 	{kind: resourceLimit, typeName: "spectrocloud_registry_pack", path: "credentials.tls_config", min: 0, max: 1},
 	{kind: resourceLimit, typeName: "spectrocloud_user", path: "workspace_role.workspace", min: 1, max: 0},
+	{kind: resourceLimit, typeName: "spectrocloud_workspace", path: "backup_policy", min: 0, max: 1},
+	{kind: resourceLimit, typeName: "spectrocloud_workspace", path: "workspace_quota", min: 0, max: 1},
+	{kind: resourceLimit, typeName: "spectrocloud_workspace", path: "clusters", min: 1, max: 0},
+	{kind: resourceLimit, typeName: "spectrocloud_workspace", path: "namespaces", min: 1, max: 0},
+	{kind: resourceLimit, typeName: "spectrocloud_workspace", path: "namespaces.cluster_resource_allocations", min: 0, max: 1},
 }
 
 // blockLimitServer wraps a provider server and restores block limits in the

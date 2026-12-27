@@ -7,9 +7,7 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
-	"github.com/spectrocloud/palette-sdk-go/client"
 	"github.com/spectrocloud/terraform-provider-spectrocloud/spectrocloud/constants"
 )
 
@@ -75,108 +73,10 @@ func toWorkspaceResourceAllocation(resourceAllocation map[string]interface{}) (*
 	return resource_alloc, nil
 }
 
-func toWorkspaceNamespaces(d *schema.ResourceData) []*models.V1WorkspaceClusterNamespace {
-	workspaceNamespaces := make([]*models.V1WorkspaceClusterNamespace, 0)
-	if d.Get("namespaces") == nil {
-		return nil
-	}
-	// Handle both TypeSet and TypeList for backward compatibility
-	var namespaceList []interface{}
-	namespacesRaw := d.Get("namespaces")
-	if namespaceSet, ok := namespacesRaw.(*schema.Set); ok {
-		namespaceList = namespaceSet.List()
-	} else if namespaceListRaw, ok := namespacesRaw.([]interface{}); ok {
-		namespaceList = namespaceListRaw // Backward compatibility during migration
-	} else {
-		return nil
-	}
-
-	for _, clusterNamespace := range namespaceList {
-		ns := toWorkspaceNamespace(clusterNamespace)
-		if ns != nil {
-			workspaceNamespaces = append(workspaceNamespaces, ns)
-		}
-	}
-
-	return workspaceNamespaces
-}
-
-func toWorkspaceNamespace(clusterNamespaceConfig interface{}) *models.V1WorkspaceClusterNamespace {
-	m := clusterNamespaceConfig.(map[string]interface{})
-
-	resourceAllocationRaw, exists := m["resource_allocation"]
-	if !exists || resourceAllocationRaw == nil {
-		return nil // Return nil if resource_allocation is missing
-	}
-
-	// Handle default resource allocation
-	resourceAllocation, ok := m["resource_allocation"].(map[string]interface{})
-	if !ok {
-		return nil // Return nil if type assertion fails
-	}
-	defaultResourceAlloc, err := toWorkspaceResourceAllocation(resourceAllocation)
-	if err != nil {
-		return nil
-	}
-
-	// Handle cluster resource allocations
-	var clusterResourceAllocations []*models.V1ClusterResourceAllocation
-	if clusterAllocationsData, exists := m["cluster_resource_allocations"]; exists {
-		clusterAllocations := clusterAllocationsData.([]interface{})
-		for _, clusterAlloc := range clusterAllocations {
-			clusterAllocMap := clusterAlloc.(map[string]interface{})
-			uid := clusterAllocMap["uid"].(string)
-
-			clusterResourceAllocationRaw, exists := clusterAllocMap["resource_allocation"]
-			if !exists || clusterResourceAllocationRaw == nil {
-				continue // Skip if missing
-			}
-
-			clusterResourceAllocation, ok := clusterResourceAllocationRaw.(map[string]interface{})
-			if !ok {
-				continue // Skip if type assertion fails
-			}
-
-			//clusterResourceAllocation := clusterAllocMap["resource_allocation"].(map[string]interface{})
-
-			resourceAlloc, err := toWorkspaceResourceAllocation(clusterResourceAllocation)
-			if err != nil {
-				continue // Skip invalid allocations
-			}
-
-			clusterResourceAllocations = append(clusterResourceAllocations, &models.V1ClusterResourceAllocation{
-				ClusterUID:         uid,
-				ResourceAllocation: resourceAlloc,
-			})
-		}
-	}
-
-	// Handle images blacklist
-	images, _ := m["images_blacklist"].([]interface{})
-	blacklist := make([]string, 0)
-	for _, image := range images {
-		blacklist = append(blacklist, image.(string))
-	}
-
-	name := m["name"].(string)
-	IsRegex := IsRegex(name)
-
-	ns := &models.V1WorkspaceClusterNamespace{
-		Image: &models.V1WorkspaceNamespaceImage{
-			BlackListedImages: blacklist,
-		},
-		Name:    name,
-		IsRegex: IsRegex,
-		NamespaceResourceAllocation: &models.V1WorkspaceNamespaceResourceAllocation{
-			ClusterResourceAllocations: clusterResourceAllocations,
-			DefaultResourceAllocation:  defaultResourceAlloc,
-		},
-	}
-
-	return ns
-}
-
 func IsRegex(name string) bool {
+	if name == "" {
+		return false
+	}
 	last := string(name[len(name)-1])
 
 	if !((strings.HasPrefix(name, "~/") || strings.HasPrefix(name, "/")) && last == "/") {
@@ -197,19 +97,6 @@ func IsRegex(name string) bool {
 	} else {
 		return false // not a valid regex doesn't compile
 	}
-}
-
-func toUpdateWorkspaceNamespaces(d *schema.ResourceData, c *client.V1Client) (*models.V1WorkspaceClusterNamespacesEntity, error) {
-	quota, err := toQuota(d)
-	if err != nil {
-		return nil, err
-	}
-
-	return &models.V1WorkspaceClusterNamespacesEntity{
-		ClusterNamespaces: toWorkspaceNamespaces(d),
-		ClusterRefs:       toClusterRefs(d, c),
-		Quota:             quota,
-	}, nil
 }
 
 // Helper function to flatten V1WorkspaceResourceAllocation to resource allocation map
@@ -260,41 +147,5 @@ func flattenWorkspaceResourceAllocation(resourceAlloc *models.V1WorkspaceResourc
 		}
 	}
 
-	return result
-}
-
-func flattenWorkspaceClusterNamespaces(items []*models.V1WorkspaceClusterNamespace) []interface{} {
-	result := make([]interface{}, 0)
-	for _, namespace := range items {
-		flattenNamespace := make(map[string]interface{})
-		flattenNamespace["name"] = namespace.Name
-
-		// Flatten default resource allocation using helper (include gpu_provider)
-		if namespace.NamespaceResourceAllocation != nil && namespace.NamespaceResourceAllocation.DefaultResourceAllocation != nil {
-			flattenNamespace["resource_allocation"] = flattenWorkspaceResourceAllocation(namespace.NamespaceResourceAllocation.DefaultResourceAllocation, true)
-		}
-
-		// Flatten cluster resource allocations (exclude gpu_provider)
-		if namespace.NamespaceResourceAllocation != nil && len(namespace.NamespaceResourceAllocation.ClusterResourceAllocations) > 0 {
-			clusterAllocations := make([]interface{}, 0)
-			for _, clusterAlloc := range namespace.NamespaceResourceAllocation.ClusterResourceAllocations {
-				clusterAllocMap := map[string]interface{}{
-					"uid": clusterAlloc.ClusterUID,
-				}
-				if clusterAlloc.ResourceAllocation != nil {
-					clusterAllocMap["resource_allocation"] = flattenWorkspaceResourceAllocation(clusterAlloc.ResourceAllocation, false)
-				}
-				clusterAllocations = append(clusterAllocations, clusterAllocMap)
-			}
-			flattenNamespace["cluster_resource_allocations"] = clusterAllocations
-		}
-
-		// Handle images blacklist
-		if namespace.Image != nil {
-			flattenNamespace["images_blacklist"] = namespace.Image.BlackListedImages
-		}
-
-		result = append(result, flattenNamespace)
-	}
 	return result
 }

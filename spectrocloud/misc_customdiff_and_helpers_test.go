@@ -18,24 +18,6 @@ import (
 // flattenAddonDeployment (0%)
 // ---------------------------------------------------------------------------
 
-func TestFlattenAddonDeployment_NoPacks(t *testing.T) {
-	// Without packs in cluster_profile config, hasPacksInConfig stays
-	// false → the pack-flatten branch is skipped and the func just
-	// writes cluster_profile[].id + optional variables from cluster.
-	defer func() { _ = recover() }()
-
-	d := resourceAddonDeployment().TestResourceData()
-	_ = d.Set("context", "project")
-	_ = d.Set("cluster_uid", "test-cluster-uid")
-	c := castV1Client(t, unitTestMockAPIClient)
-
-	profile := &models.V1ClusterProfileTemplate{
-		UID:  "test-profile-uid",
-		Name: "test-profile",
-	}
-	_, _ = flattenAddonDeployment(c, d, profile)
-}
-
 // ---------------------------------------------------------------------------
 // resource_cluster_virtual_import (0%)
 // ---------------------------------------------------------------------------
@@ -50,16 +32,6 @@ func TestResourceClusterVirtualImport_Invalid(t *testing.T) {
 // ---------------------------------------------------------------------------
 // resource_application — resourceApplicationRead is at 9.7%
 // ---------------------------------------------------------------------------
-
-func TestResourceApplicationRead_BadID(t *testing.T) {
-	// A malformed ID means the mock returns a 404 (or the SDK errors)
-	// and handleReadError clears the ID.
-	defer func() { _ = recover() }()
-
-	d := resourceApplication().TestResourceData()
-	d.SetId("no-such-app")
-	_ = resourceApplicationRead(context.Background(), d, unitTestMockAPIClient)
-}
 
 // ---------------------------------------------------------------------------
 // resource_cluster_eks — resourceClusterEksCustomizeDiff at 0% (wired-check)

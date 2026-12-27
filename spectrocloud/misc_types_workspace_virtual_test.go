@@ -37,21 +37,6 @@ func TestTypesVal(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// toUpdateWorkspaceNamespaces (0%)
-// ---------------------------------------------------------------------------
-
-func TestToUpdateWorkspaceNamespaces(t *testing.T) {
-	d := resourceWorkspace().TestResourceData()
-	c := castV1Client(t, unitTestMockAPIClient)
-	// With no populated blocks, toQuota may return nil/empty and
-	// toClusterRefs may return an empty slice — but the top-level
-	// function body runs regardless.
-	got, err := toUpdateWorkspaceNamespaces(d, c)
-	_ = err
-	_ = got
-}
-
-// ---------------------------------------------------------------------------
 // resource_cluster_virtual — Create/Read/Update at 0%
 // ---------------------------------------------------------------------------
 
@@ -97,25 +82,3 @@ func TestResourceClusterVirtualUpdate_Attempt(t *testing.T) {
 // ---------------------------------------------------------------------------
 // resource_cluster_config_policy — Import + Read (10-50% partial)
 // ---------------------------------------------------------------------------
-
-func TestResourceClusterConfigPolicyImport_ValidFormat(t *testing.T) {
-	// Valid "uid:context" → tries GetClusterConfigPolicy which may miss
-	// against the mock but the branch runs.
-	defer func() { _ = recover() }()
-
-	d := resourceClusterConfigPolicy().TestResourceData()
-	d.SetId("test-policy-uid:project")
-	_, _ = resourceClusterConfigPolicyImport(context.Background(), d, unitTestMockAPIClient)
-}
-
-// ---------------------------------------------------------------------------
-// resource_cluster_config_template — Import + Read (10-40% partial)
-// ---------------------------------------------------------------------------
-
-func TestResourceClusterConfigTemplateImport_ValidFormat(t *testing.T) {
-	defer func() { _ = recover() }()
-
-	d := resourceClusterConfigTemplate().TestResourceData()
-	d.SetId("test-template-uid:project")
-	_, _ = resourceClusterConfigTemplateImport(context.Background(), d, unitTestMockAPIClient)
-}

@@ -22,7 +22,27 @@ func getMockProjectPayload() models.V1Project {
 			UID:                   defaultProjectUID,
 		},
 		Spec: &models.V1ProjectSpec{
-			Alerts:  nil,
+			// A ClusterHealth alert with an email and an http channel, read by the alert resource.
+			Alerts: []*models.V1Alert{{
+				Component: "ClusterHealth",
+				Channels: []*models.V1Channel{
+					{
+						Type:        "email",
+						IsActive:    true,
+						Identifiers: []string{"testuser1@spectrocloud.com", "testuser2@spectrocloud.com"},
+					},
+					{
+						Type:     "http",
+						IsActive: true,
+						HTTP: &models.V1ChannelHTTP{
+							Method:  "POST",
+							URL:     "https://www.openhook.com/spc/notify",
+							Body:    "{ \"text\": \"{{message}}\" }",
+							Headers: map[string]string{"tag": "Health"},
+						},
+					},
+				},
+			}},
 			LogoURL: "",
 			Teams:   nil,
 			Users:   nil,

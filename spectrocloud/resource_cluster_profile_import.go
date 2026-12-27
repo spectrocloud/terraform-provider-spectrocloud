@@ -1,13 +1,11 @@
 package spectrocloud
 
 import (
-	"context"
 	"fmt"
 	"sort"
 	"strings"
 
 	"github.com/Masterminds/semver/v3"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
 	"github.com/spectrocloud/palette-sdk-go/client"
 )
@@ -35,62 +33,6 @@ func ParseClusterProfileImportID(importID string) (idOrName, resourceContext, ve
 		version = strings.TrimSpace(parts[2])
 	}
 	return idOrName, resourceContext, version, nil
-}
-
-func resourceClusterProfileImport(ctx context.Context, d *schema.ResourceData, m interface{}) ([]*schema.ResourceData, error) {
-	_, err := GetCommonClusterProfile(d, m)
-	if err != nil {
-		return nil, err
-	}
-
-	diags := resourceClusterProfileRead(ctx, d, m)
-	if diags.HasError() {
-		return nil, fmt.Errorf("could not read cluster profile for import: %v", diags)
-	}
-
-	return []*schema.ResourceData{d}, nil
-}
-
-func GetCommonClusterProfile(d *schema.ResourceData, m interface{}) (*client.V1Client, error) {
-	idOrName, resourceContext, requestedVersion, err := ParseClusterProfileImportID(d.Id())
-	if err != nil {
-		return nil, err
-	}
-
-	c := getV1ClientWithResourceContext(m, resourceContext)
-
-	// 1) Try as UID first (works for UID:CONTEXT and UID:CONTEXT:VERSION)
-	profile, err := c.GetClusterProfile(idOrName)
-	if err == nil && profile != nil {
-		scope := ""
-		if profile.Metadata != nil && profile.Metadata.Annotations != nil {
-			scope = profile.Metadata.Annotations["scope"]
-		}
-		if scope != resourceContext {
-			return nil, fmt.Errorf("cluster profile with id %q not found in context %q (profile is in context %q)", idOrName, resourceContext, scope)
-		}
-		profileVersion := ""
-		if profile.Spec != nil && profile.Spec.Published != nil {
-			profileVersion = profile.Spec.Published.ProfileVersion
-		}
-		if requestedVersion != "" && profileVersion != requestedVersion {
-			return nil, fmt.Errorf("cluster profile version mismatch: requested %q, profile has version %q", requestedVersion, profileVersion)
-		}
-		if err := setClusterProfileImportState(d, profile, resourceContext); err != nil {
-			return nil, err
-		}
-		return c, nil
-	}
-
-	// 2) Treat as NAME: resolve by name (and optional version) from list
-	profile, err = resolveClusterProfileByNameAndVersion(c, idOrName, resourceContext, requestedVersion)
-	if err != nil {
-		return nil, err
-	}
-	if err := setClusterProfileImportState(d, profile, resourceContext); err != nil {
-		return nil, err
-	}
-	return c, nil
 }
 
 // resolveClusterProfileByNameAndVersion finds a profile by name in the given context.
@@ -161,20 +103,4 @@ func getProfileVersion(p *models.V1ClusterProfile) string {
 		return p.Spec.Published.ProfileVersion
 	}
 	return "0.0.0"
-}
-
-func setClusterProfileImportState(d *schema.ResourceData, profile *models.V1ClusterProfile, resourceContext string) error {
-	if err := d.Set("name", profile.Metadata.Name); err != nil {
-		return err
-	}
-	if err := d.Set("context", resourceContext); err != nil {
-		return err
-	}
-	if profile.Spec != nil && profile.Spec.Published != nil && profile.Spec.Published.ProfileVersion != "" {
-		if err := d.Set("version", profile.Spec.Published.ProfileVersion); err != nil {
-			return err
-		}
-	}
-	d.SetId(profile.Metadata.UID)
-	return nil
 }

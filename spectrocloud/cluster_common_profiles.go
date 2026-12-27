@@ -425,16 +425,7 @@ func toProfiles(c *client.V1Client, d *schema.ResourceData, clusterContext strin
 }
 
 func toAddonDeplProfiles(c *client.V1Client, d *schema.ResourceData) ([]*models.V1SpectroClusterProfileEntity, error) {
-	clusterUid := ""
 	clusterContext := ""
-	// handling cluster attachment flow for cluster created outside terraform and attaching addon profile to it
-	if uid, ok := d.GetOk("cluster_uid"); ok && uid != nil {
-		clusterUid = uid.(string) //d.Get("cluster_uid").(string)
-	}
-	// handling cluster day 2 addon profile operation flow
-	if clusterUid == "" {
-		clusterUid = d.Id()
-	}
 	if ct, ok := d.GetOk("context"); ok && c != nil {
 		clusterContext = ct.(string)
 	}
@@ -442,7 +433,7 @@ func toAddonDeplProfiles(c *client.V1Client, d *schema.ResourceData) ([]*models.
 	if err != nil {
 		return nil, err
 	}
-	return toProfilesCommon(c, d, clusterUid, clusterContext)
+	return toProfilesCommon(c, d, d.Id(), clusterContext)
 }
 
 func toProfilesCommon(c *client.V1Client, d *schema.ResourceData, clusterUID, context string) ([]*models.V1SpectroClusterProfileEntity, error) {

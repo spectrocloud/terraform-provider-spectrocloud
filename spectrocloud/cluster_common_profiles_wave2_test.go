@@ -253,30 +253,6 @@ func TestUpdateProfilesRollbackOnBadContext_RealDiff(t *testing.T) {
 	assert.Equal(t, "pre-apply-profile", profiles[0].(map[string]interface{})["id"])
 }
 
-// TestUpdateProfilesGetClusterError_RealDiff exercises the "failed to get
-// cluster for profile update" error path (no rollback call at this site —
-// see cluster_common_profiles.go's updateProfiles). This needs the
-// toAddonDeplProfiles lookup (keyed off "cluster_uid" when present, else
-// d.Id()) to succeed against a *different* UID than the one d.Id() uses for
-// updateProfiles' own c.GetCluster(d.Id()) call — otherwise the earlier
-// toProfilesCommon call in toAddonDeplProfiles fails first on the very same
-// broken UID. resourceAddonDeployment's schema is the one place
-// "cluster_uid" and the resource's own d.Id() are already distinct fields.
-func TestUpdateProfilesGetClusterError_RealDiff(t *testing.T) {
-	c := castV1Client(t, unitTestMockAPIClient)
-	d := resourceAddonDeployment().TestResourceData()
-	require.NoError(t, d.Set("context", "project"))
-	require.NoError(t, d.Set("cluster_uid", "cluster-uid-addon-ready"))
-	require.NoError(t, d.Set("cluster_profile", []interface{}{
-		map[string]interface{}{"id": "some-profile-uid"},
-	}))
-	d.SetId("cluster-uid-server-error")
-
-	err := updateProfiles(c, d)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to get cluster for profile update")
-}
-
 // TestUpdateProfilesSetReplaceWithProfileError_RealDiff forces
 // setReplaceWithProfileForExisting's c.GetClusterProfile lookup to fail
 // (clusterProfileGetErrorUID in mockClusterProfile.go), exercising that

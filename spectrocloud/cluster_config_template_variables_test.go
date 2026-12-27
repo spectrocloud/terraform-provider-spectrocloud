@@ -1,10 +1,12 @@
 package spectrocloud
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
 	"github.com/spectrocloud/terraform-provider-spectrocloud/tests/mockApiServer/routes"
 	"github.com/stretchr/testify/assert"
@@ -191,14 +193,43 @@ func recorderTemplate(t *testing.T) []*models.V1ClusterTemplateProfile {
 	return tmpl.Spec.Profiles
 }
 
-func stateVariables(t *testing.T, set *schema.Set) map[string]string {
+// templateProfileSet builds a cluster_profile set of the model, each profile with its variables.
+func templateProfileSet(t *testing.T, profiles map[string][]clusterTemplateVariableModel) types.Set {
 	t.Helper()
-	require.Equal(t, 1, set.Len())
+	ctx := context.Background()
+	out := []clusterTemplateProfileModel{}
+	for id, vars := range profiles {
+		variables, diags := modelSet(ctx, clusterTemplateVariableAttrTypes, vars)
+		requireNoResourceDiags(t, diags)
+		out = append(out, clusterTemplateProfileModel{ID: types.StringValue(id), Variables: variables})
+	}
+	set, diags := modelSet(ctx, clusterTemplateProfileAttrTypes, out)
+	requireNoResourceDiags(t, diags)
+	return set
+}
+
+func templateVarModel(name, value, strategy string, clusterIDs ...string) clusterTemplateVariableModel {
+	m := clusterTemplateVariableModel{
+		Name: types.StringValue(name), Value: types.StringValue(value), AssignStrategy: types.StringValue(strategy),
+		ClusterIDs: types.SetNull(types.StringType),
+	}
+	if len(clusterIDs) > 0 {
+		set, _ := stringSet(context.Background(), clusterIDs)
+		m.ClusterIDs = set
+	}
+	return m
+}
+
+func stateVariables(t *testing.T, set types.Set) map[string]string {
+	t.Helper()
+	profiles, diags := decodeSet[clusterTemplateProfileModel](context.Background(), set)
+	requireNoResourceDiags(t, diags)
+	require.Len(t, profiles, 1)
+	variables, diags := decodeSet[clusterTemplateVariableModel](context.Background(), profiles[0].Variables)
+	requireNoResourceDiags(t, diags)
 	out := map[string]string{}
-	vars := set.List()[0].(map[string]interface{})["variables"].(*schema.Set)
-	for _, v := range vars.List() {
-		vm := v.(map[string]interface{})
-		out[vm["name"].(string)] = vm["value"].(string)
+	for _, v := range variables {
+		out[v.Name.ValueString()] = v.Value.ValueString()
 	}
 	return out
 }
@@ -209,12 +240,13 @@ func stateVariables(t *testing.T, set *schema.Set) map[string]string {
 // plan shows the value to set. "csi" is not managed and is dropped.
 func TestFlattenClusterTemplateProfilesForState_KeepsOnlyManagedVariables(t *testing.T) {
 	c := castV1Client(t, unitTestMockAPIClient)
-	prior := tplProfiles(map[string][]templateVariable{routes.ClusterConfigTemplateRecorderProfileUID: {
-		tplVar("type", "gp3", "cluster", "cid-1"),
-		tplVar("policy", "Create", "cluster", "cid-1"),
+	prior := templateProfileSet(t, map[string][]clusterTemplateVariableModel{routes.ClusterConfigTemplateRecorderProfileUID: {
+		templateVarModel("type", "gp3", "cluster", "cid-1"),
+		templateVarModel("policy", "Create", "cluster", "cid-1"),
 	}})
 
-	set := flattenClusterTemplateProfilesForState(c, routes.ClusterConfigTemplateRecorderUID, recorderTemplate(t), prior)
+	set, diags := flattenClusterTemplateProfilesForState(context.Background(), c, routes.ClusterConfigTemplateRecorderUID, recorderTemplate(t), prior, explicitEmpty{})
+	requireNoResourceDiags(t, diags)
 
 	assert.Equal(t, map[string]string{"type": "gp3", "policy": ""}, stateVariables(t, set))
 }
@@ -223,40 +255,134 @@ func TestFlattenClusterTemplateProfilesForState_KeepsOnlyManagedVariables(t *tes
 func TestFlattenClusterTemplateProfilesForState_ImportReadsAll(t *testing.T) {
 	c := castV1Client(t, unitTestMockAPIClient)
 
-	set := flattenClusterTemplateProfilesForState(c, routes.ClusterConfigTemplateRecorderUID, recorderTemplate(t), templateProfiles{})
+	set, diags := flattenClusterTemplateProfilesForState(context.Background(), c, routes.ClusterConfigTemplateRecorderUID, recorderTemplate(t), types.SetNull(types.ObjectType{AttrTypes: clusterTemplateProfileAttrTypes}), explicitEmpty{})
+	requireNoResourceDiags(t, diags)
 
 	assert.Equal(t, map[string]string{"type": "gp3", "policy": "", "csi": "ext4"}, stateVariables(t, set))
 }
 
-// rawTemplateVariable is a cluster_profile.variables element in raw config form.
-func rawTemplateVariable(name, value, strategy string, clusterIDs ...string) map[string]interface{} {
-	ids := make([]interface{}, 0, len(clusterIDs))
-	for _, id := range clusterIDs {
-		ids = append(ids, id)
-	}
-	return map[string]interface{}{"name": name, "value": value, "assign_strategy": strategy, "cluster_ids": ids}
-}
+// An empty value or empty cluster_ids is null, as the configuration does not set it, unless it was set empty.
+func TestFlattenClusterTemplateProfilesForState_EmptyValues(t *testing.T) {
+	ctx := context.Background()
+	profiles := []*models.V1ClusterTemplateProfile{{UID: "p", Variables: []*models.V1ClusterTemplateVariable{
+		{Name: "a", AssignStrategy: "all"},
+		{Name: "b", AssignStrategy: "all"},
+	}}}
+	prior := templateProfileSet(t, map[string][]clusterTemplateVariableModel{"p": {
+		{Name: types.StringValue("b"), Value: types.StringValue(""), AssignStrategy: types.StringValue("all"), ClusterIDs: types.SetValueMust(types.StringType, nil)},
+	}})
+	explicit := explicitEmpty{"cluster_profile.p.variables.b.value": true, "cluster_profile.p.variables.b.cluster_ids": true}
 
-func recorderProfileRaw(vars ...map[string]interface{}) map[string]interface{} {
-	vs := make([]interface{}, 0, len(vars))
+	set, diags := flattenClusterTemplateProfilesForState(ctx, nil, "t", profiles, types.SetNull(types.ObjectType{AttrTypes: clusterTemplateProfileAttrTypes}), explicit)
+	requireNoResourceDiags(t, diags)
+	got, _ := decodeSet[clusterTemplateProfileModel](ctx, set)
+	vars, _ := decodeSet[clusterTemplateVariableModel](ctx, got[0].Variables)
 	for _, v := range vars {
-		vs = append(vs, v)
+		assert.True(t, v.Value.IsNull(), v.Name.ValueString())
+		assert.True(t, v.ClusterIDs.IsNull(), v.Name.ValueString())
 	}
-	return map[string]interface{}{
-		"name":       "recorder",
-		"cloud_type": "eks",
-		"cluster_profile": []interface{}{
-			map[string]interface{}{"id": routes.ClusterConfigTemplateRecorderProfileUID, "variables": vs},
-		},
-	}
+
+	// With "b" managed in state, only "b" is read, and its empty values are kept.
+	set, diags = flattenClusterTemplateProfilesForState(ctx, nil, "t", profiles, prior, explicit)
+	requireNoResourceDiags(t, diags)
+	got, _ = decodeSet[clusterTemplateProfileModel](ctx, set)
+	vars, _ = decodeSet[clusterTemplateVariableModel](ctx, got[0].Variables)
+	require.Len(t, vars, 1)
+	assert.Equal(t, "b", vars[0].Name.ValueString())
+	assert.False(t, vars[0].Value.IsNull())
+	assert.False(t, vars[0].ClusterIDs.IsNull())
 }
 
-func buildRecorderUpdateResourceData(t *testing.T, oldRaw, newRaw map[string]interface{}) *schema.ResourceData {
-	t.Helper()
-	d := buildClusterConfigTemplateUpdateResourceData(t, oldRaw, newRaw)
-	d.SetId(routes.ClusterConfigTemplateRecorderUID)
-	require.True(t, d.HasChange("cluster_profile"))
-	return d
+func TestTemplateVariablesFromAPI(t *testing.T) {
+	got := templateVariablesFromAPI([]*models.V1ClusterTemplateVariable{
+		nil,
+		{Name: "region", AssignStrategy: "cluster", Clusters: []*models.V1ClusterVariableValue{nil, {UID: "c2", Value: "x"}, {UID: "c1", Value: "x"}, {UID: ""}}},
+		{Name: "plain", Value: "v"},
+	})
+	require.Len(t, got, 2)
+	assert.Equal(t, templateVariable{Name: "region", Value: "x", AssignStrategy: "cluster", ClusterIDs: []string{"c1", "c2"}}, got[0])
+	assert.Equal(t, "cluster", got[1].AssignStrategy, "the backend treats an empty strategy as cluster")
+}
+
+func TestToClusterTemplateProfiles(t *testing.T) {
+	ctx := context.Background()
+	none, diags := toClusterTemplateProfiles(ctx, types.SetNull(types.ObjectType{AttrTypes: clusterTemplateProfileAttrTypes}))
+	requireNoResourceDiags(t, diags)
+	assert.Nil(t, none)
+
+	set := templateProfileSet(t, map[string][]clusterTemplateVariableModel{
+		"p2": nil,
+		"p1": {
+			templateVarModel("b", "2", "all", "ignored"),
+			templateVarModel("a", "1", "cluster", "c2", "c1"),
+		},
+	})
+	got, diags := toClusterTemplateProfiles(ctx, set)
+	requireNoResourceDiags(t, diags)
+	require.Len(t, got, 2)
+	assert.Equal(t, "p1", got[0].UID)
+	assert.Equal(t, "p2", got[1].UID)
+	assert.Empty(t, got[1].Variables)
+	require.Len(t, got[0].Variables, 2)
+	assert.Equal(t, "a", got[0].Variables[0].Name)
+	require.Len(t, got[0].Variables[0].Clusters, 2)
+	assert.Equal(t, "c1", got[0].Variables[0].Clusters[0].UID)
+	assert.Equal(t, "1", got[0].Variables[0].Clusters[0].Value)
+	assert.Empty(t, got[0].Variables[1].Clusters, "an `all` variable sends no clusters")
+}
+
+func TestCarryStoredTemplateVariables(t *testing.T) {
+	ctx := context.Background()
+	stored := templateProfileSet(t, map[string][]clusterTemplateVariableModel{
+		"p1": {templateVarModel("a", "1", "all")},
+		"p2": {templateVarModel("b", "2", "all")},
+	})
+	run := func(state, plan types.Set) types.Set {
+		req := planmodifier.SetRequest{StateValue: state, PlanValue: plan}
+		resp := &planmodifier.SetResponse{PlanValue: plan}
+		carryStoredTemplateVariables{}.PlanModifySet(ctx, req, resp)
+		requireNoResourceDiags(t, resp.Diagnostics)
+		return resp.PlanValue
+	}
+
+	t.Run("a profile without variables keeps the stored ones", func(t *testing.T) {
+		plan := templateProfileSet(t, map[string][]clusterTemplateVariableModel{
+			"p1": nil,
+			"p2": {templateVarModel("b", "changed", "all")},
+			"p3": nil,
+		})
+		got, diags := decodeSet[clusterTemplateProfileModel](ctx, run(stored, plan))
+		requireNoResourceDiags(t, diags)
+		byID := map[string]int{}
+		for _, p := range got {
+			byID[p.ID.ValueString()] = len(p.Variables.Elements())
+			if p.ID.ValueString() == "p2" {
+				vars, _ := decodeSet[clusterTemplateVariableModel](ctx, p.Variables)
+				assert.Equal(t, "changed", vars[0].Value.ValueString(), "configured variables are not replaced")
+			}
+		}
+		assert.Equal(t, map[string]int{"p1": 1, "p2": 1, "p3": 0}, byID)
+	})
+	t.Run("nothing to carry leaves the plan alone", func(t *testing.T) {
+		plan := templateProfileSet(t, map[string][]clusterTemplateVariableModel{"p9": nil})
+		assert.True(t, plan.Equal(run(stored, plan)))
+	})
+	t.Run("a create, and an unknown plan, are left alone", func(t *testing.T) {
+		plan := templateProfileSet(t, map[string][]clusterTemplateVariableModel{"p1": nil})
+		null := types.SetNull(types.ObjectType{AttrTypes: clusterTemplateProfileAttrTypes})
+		assert.True(t, plan.Equal(run(null, plan)))
+		unknown := types.SetUnknown(types.ObjectType{AttrTypes: clusterTemplateProfileAttrTypes})
+		assert.True(t, unknown.Equal(run(stored, unknown)))
+	})
+	t.Run("a profile of which the id is not known yet is left alone", func(t *testing.T) {
+		plan, diags := modelSet(ctx, clusterTemplateProfileAttrTypes, []clusterTemplateProfileModel{{
+			ID: types.StringUnknown(), Variables: types.SetValueMust(types.ObjectType{AttrTypes: clusterTemplateVariableAttrTypes}, nil),
+		}})
+		requireNoResourceDiags(t, diags)
+		assert.True(t, plan.Equal(run(stored, plan)))
+	})
+	assert.NotEmpty(t, carryStoredTemplateVariables{}.Description(ctx))
+	assert.NotEmpty(t, carryStoredTemplateVariables{}.MarkdownDescription(ctx))
 }
 
 // Changing only "cluster"-strategy values sends one PATCH per variable, the
@@ -265,17 +391,16 @@ func TestUpdateClusterConfigTemplateProfiles_PatchPerVariable(t *testing.T) {
 	c := castV1Client(t, unitTestMockAPIClient)
 	routes.ResetClusterConfigTemplateCalls()
 
-	d := buildRecorderUpdateResourceData(t,
-		recorderProfileRaw(
-			rawTemplateVariable("type", "gp3", "cluster", "cid-1"),
-			rawTemplateVariable("policy", "Create", "cluster", "cid-1"),
-		),
-		recorderProfileRaw(
-			rawTemplateVariable("type", "gp4", "cluster", "cid-1"),
-			rawTemplateVariable("policy", "Delete", "cluster", "cid-1"),
-		),
-	)
-	require.NoError(t, updateClusterConfigTemplateProfiles(c, d))
+	pid := routes.ClusterConfigTemplateRecorderProfileUID
+	oldSet := templateProfileSet(t, map[string][]clusterTemplateVariableModel{pid: {
+		templateVarModel("type", "gp3", "cluster", "cid-1"),
+		templateVarModel("policy", "Create", "cluster", "cid-1"),
+	}})
+	newSet := templateProfileSet(t, map[string][]clusterTemplateVariableModel{pid: {
+		templateVarModel("type", "gp4", "cluster", "cid-1"),
+		templateVarModel("policy", "Delete", "cluster", "cid-1"),
+	}})
+	require.NoError(t, updateClusterConfigTemplateProfiles(context.Background(), c, routes.ClusterConfigTemplateRecorderUID, oldSet, newSet))
 
 	calls := routes.ClusterConfigTemplateCalls()
 	require.Len(t, calls, 2)
@@ -285,7 +410,7 @@ func TestUpdateClusterConfigTemplateProfiles_PatchPerVariable(t *testing.T) {
 		var body models.V1ClusterTemplateProfilesVariablesBatchEntity
 		require.NoError(t, json.Unmarshal(call.Body, &body))
 		require.Len(t, body.Profiles, 1)
-		assert.Equal(t, routes.ClusterConfigTemplateRecorderProfileUID, *body.Profiles[0].UID)
+		assert.Equal(t, pid, *body.Profiles[0].UID)
 		require.Len(t, body.Profiles[0].Variables, 1)
 		v := body.Profiles[0].Variables[0]
 		require.Len(t, v.Clusters, 1)
@@ -301,16 +426,15 @@ func TestUpdateClusterConfigTemplateProfiles_PutKeepsUnmanagedVariables(t *testi
 	c := castV1Client(t, unitTestMockAPIClient)
 	routes.ResetClusterConfigTemplateCalls()
 
-	d := buildRecorderUpdateResourceData(t,
-		recorderProfileRaw(
-			rawTemplateVariable("type", "gp3", "cluster", "cid-1"),
-		),
-		recorderProfileRaw(
-			rawTemplateVariable("type", "gp3", "cluster", "cid-1"),
-			rawTemplateVariable("policy", "Create", "cluster", "cid-1"),
-		),
-	)
-	require.NoError(t, updateClusterConfigTemplateProfiles(c, d))
+	pid := routes.ClusterConfigTemplateRecorderProfileUID
+	oldSet := templateProfileSet(t, map[string][]clusterTemplateVariableModel{pid: {
+		templateVarModel("type", "gp3", "cluster", "cid-1"),
+	}})
+	newSet := templateProfileSet(t, map[string][]clusterTemplateVariableModel{pid: {
+		templateVarModel("type", "gp3", "cluster", "cid-1"),
+		templateVarModel("policy", "Create", "cluster", "cid-1"),
+	}})
+	require.NoError(t, updateClusterConfigTemplateProfiles(context.Background(), c, routes.ClusterConfigTemplateRecorderUID, oldSet, newSet))
 
 	calls := routes.ClusterConfigTemplateCalls()
 	require.Len(t, calls, 2)
@@ -336,10 +460,18 @@ func TestUpdateClusterConfigTemplateProfiles_NoVariableChangeSendsNothing(t *tes
 	c := castV1Client(t, unitTestMockAPIClient)
 	routes.ResetClusterConfigTemplateCalls()
 
-	raw := recorderProfileRaw(rawTemplateVariable("type", "gp3", "cluster", "cid-1"))
-	d := buildClusterConfigTemplateUpdateResourceData(t, raw, raw)
-	d.SetId(routes.ClusterConfigTemplateRecorderUID)
-	require.NoError(t, updateClusterConfigTemplateProfiles(c, d))
+	set := templateProfileSet(t, map[string][]clusterTemplateVariableModel{routes.ClusterConfigTemplateRecorderProfileUID: {
+		templateVarModel("type", "gp3", "cluster", "cid-1"),
+	}})
+	require.NoError(t, updateClusterConfigTemplateProfiles(context.Background(), c, routes.ClusterConfigTemplateRecorderUID, set, set))
 
 	assert.Empty(t, routes.ClusterConfigTemplateCalls())
+}
+
+func TestTemplateProfilesFromModelValue(t *testing.T) {
+	got, diags := templateProfilesFromSet(context.Background(), templateProfileSet(t, map[string][]clusterTemplateVariableModel{
+		"p": {{Name: types.StringValue("v"), Value: types.StringNull(), AssignStrategy: types.StringValue(""), ClusterIDs: types.SetNull(types.StringType)}},
+	}))
+	requireNoResourceDiags(t, diags)
+	assert.Equal(t, templateVariable{Name: "v", AssignStrategy: "all"}, got["p"]["v"])
 }

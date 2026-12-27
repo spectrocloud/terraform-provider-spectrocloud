@@ -119,77 +119,9 @@ func TestClusterCustomCloudImport_InvalidFormat(t *testing.T) {
 // Non-cluster resource imports — one t.Run per resource, error-branch only
 // ---------------------------------------------------------------------------
 
-func TestResourceFilterImport(t *testing.T) {
-	t.Run("empty id errors", func(t *testing.T) {
-		d := resourceFilter().TestResourceData()
-		d.SetId("")
-		_, err := resourceFilterImport(context.Background(), d, unitTestMockAPIClient)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "required")
-	})
-
-	t.Run("uid lookup succeeds", func(t *testing.T) {
-		d := resourceFilter().TestResourceData()
-		d.SetId("filter-123")
-		got, err := resourceFilterImport(context.Background(), d, unitTestMockAPIClient)
-		require.NoError(t, err)
-		require.Len(t, got, 1)
-	})
-}
-
-func TestResourcePCGDNSMapImport(t *testing.T) {
-	t.Run("empty id errors", func(t *testing.T) {
-		d := resourcePrivateCloudGatewayDNSMap().TestResourceData()
-		d.SetId("")
-		_, err := resourcePrivateCloudGatewayDNSMapImport(context.Background(), d, unitTestMockAPIClient)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "required")
-	})
-
-	t.Run("malformed id errors", func(t *testing.T) {
-		d := resourcePrivateCloudGatewayDNSMap().TestResourceData()
-		d.SetId("only-one-part") // needs pcg:dnsmap format
-		_, err := resourcePrivateCloudGatewayDNSMapImport(context.Background(), d, unitTestMockAPIClient)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "invalid import ID format")
-	})
-}
-
-func TestResourcePCGIpPoolImport(t *testing.T) {
-	t.Run("empty id errors", func(t *testing.T) {
-		d := resourcePrivateCloudGatewayIpPool().TestResourceData()
-		d.SetId("")
-		_, err := resourcePrivateCloudGatewayIpPoolImport(context.Background(), d, unitTestMockAPIClient)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "required")
-	})
-
-	t.Run("malformed id errors", func(t *testing.T) {
-		d := resourcePrivateCloudGatewayIpPool().TestResourceData()
-		d.SetId("only-one-part")
-		_, err := resourcePrivateCloudGatewayIpPoolImport(context.Background(), d, unitTestMockAPIClient)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "invalid import ID format")
-	})
-}
-
 // (Appliance import coverage lives in resource_appliance_test.go — already
 // exhaustive with a table-driven test hitting empty-ID, invalid-ID, and
 // success branches.)
-
-func TestResourceClusterGroupImport(t *testing.T) {
-	// resource_import_workflows_test.go already covers invalid-format and
-	// uid-success. Round it out with the wrong-scope branch — the current
-	// two-branch guard ("2 parts AND scope must be project/tenant")
-	// should reject "uid:staging" the same as "uid" alone.
-	t.Run("wrong scope errors", func(t *testing.T) {
-		d := resourceClusterGroup().TestResourceData()
-		d.SetId("some-cg:staging")
-		_, err := resourceClusterGroupImport(context.Background(), d, unitTestMockAPIClient)
-		require.Error(t, err)
-		assert.Contains(t, err.Error(), "invalid import ID format")
-	})
-}
 
 // ---------------------------------------------------------------------------
 // Miscellaneous — user, alert already covered; document what's not here.
@@ -199,10 +131,10 @@ func TestResourceClusterGroupImport(t *testing.T) {
 //   - resourceUserImport — covered by TestResourceUserWorkspaceRoleMapping*
 //     et al. flat schema tests + resource_user_test.go covers the happy path.
 //   - resourceAlertImport — covered in resource_import_workflows_test.go.
-//   - resourceApplicationImport — covered by TestGetCommonApplication in
+//   - The spectrocloud_application and spectrocloud_application_profile imports —
+//     covered by TestApplicationImport and TestApplicationProfileImport.
+//   - resourceClusterProfileImport — covered by the GetCommon* variants in
 //     resource_import_workflows_test.go.
-//   - resourceApplicationProfileImport / resourceBackupStorageLocationImport /
-//     resourceClusterProfileImport — same file, GetCommon* variants.
 //   - resourceRegistrationTokenImport — covered in the token CRUD tests
 //     added earlier.
 //   - resourcePasswordPolicyImport / resourceDeveloperSettingImport /

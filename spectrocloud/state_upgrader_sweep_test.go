@@ -57,9 +57,6 @@ func TestStateUpgraders(t *testing.T) {
 		{"GcpV2", resourceClusterGcpStateUpgradeV2, "machine_pool"},
 		{"GkeV1", resourceClusterGkeStateUpgradeV1, "machine_pool"},
 		{"GkeV2", resourceClusterGkeStateUpgradeV2, "machine_pool"},
-		{"ClusterGroupV2", resourceClusterGroupStateUpgradeV2, "clusters"},
-		{"FilterV2", resourceFilterStateUpgradeV2, "filter"},
-		{"WorkspaceV2", resourceWorkspaceStateUpgradeV2, "clusters"},
 	}
 	for _, c := range cases {
 		c := c

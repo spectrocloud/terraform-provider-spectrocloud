@@ -6,7 +6,6 @@ import (
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -16,27 +15,6 @@ import (
 // ---------------------------------------------------------------------------
 // resourceApplicationUpdate via HasChange (currently 9.7%)
 // ---------------------------------------------------------------------------
-
-func TestResourceApplicationUpdate_HasChangeConfig(t *testing.T) {
-	defer func() { _ = recover() }()
-
-	base := map[string]string{
-		"name":                       "test-app",
-		"application_profile_uid":    "test-application-profile-id",
-		"config.#":                   "1",
-		"config.0.cluster_uid":       "old-cluster-uid",
-		"config.0.cluster_context":   "project",
-		"config.0.cluster_group_uid": "",
-		"config.0.cluster_name":      "test",
-		"cluster_uid":                "test-cluster-id",
-	}
-	d := buildUpdateResourceData(resourceApplication(), "test-application-id", base,
-		map[string]*terraform.ResourceAttrDiff{
-			"config.0.cluster_uid": {Old: "old-cluster-uid", New: "new-cluster-uid"},
-		})
-
-	_ = resourceApplicationUpdate(context.Background(), d, unitTestMockAPIClient)
-}
 
 // (resourcePlatformSettingImport tests already exist in resource_platform_setting_test.go.)
 

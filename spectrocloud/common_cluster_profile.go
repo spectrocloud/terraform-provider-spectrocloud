@@ -389,38 +389,6 @@ func clusterProfileHasPacksInConfig(d *schema.ResourceData, profileUID string) b
 	return false
 }
 
-// buildPackRegistryNameMap creates a map indicating which packs use registry_name
-// by directly checking the resource data
-func buildPackRegistryNameMap(d *schema.ResourceData) map[string]bool {
-	registryNameMap := make(map[string]bool)
-	if packs, ok := d.GetOk("pack"); ok {
-		for _, packInterface := range packs.([]interface{}) {
-			pack := packInterface.(map[string]interface{})
-			packName := pack["name"].(string)
-			if registryName, ok := pack["registry_name"]; ok && registryName != nil && registryName.(string) != "" {
-				registryNameMap[packName] = true
-			}
-		}
-	}
-	return registryNameMap
-}
-
-// buildPackRegistryUIDMap creates a map indicating which packs use registry_uid
-// by directly checking the resource data
-func buildPackRegistryUIDMap(d *schema.ResourceData) map[string]bool {
-	registryUIDMap := make(map[string]bool)
-	if packs, ok := d.GetOk("pack"); ok {
-		for _, packInterface := range packs.([]interface{}) {
-			pack := packInterface.(map[string]interface{})
-			packName := pack["name"].(string)
-			if registryUID, ok := pack["registry_uid"]; ok && registryUID != nil && registryUID.(string) != "" {
-				registryUIDMap[packName] = true
-			}
-		}
-	}
-	return registryUIDMap
-}
-
 // resolveRegistryNameToUID resolves a registry name to its UID
 func resolveRegistryNameToUID(c *client.V1Client, registryName string, registryType string) (string, error) {
 	if registryName == "" {
@@ -493,16 +461,4 @@ func getPacksContent(packs []*models.V1PackRef, c *client.V1Client, d *schema.Re
 		}
 	}
 	return packManifests, nil, false
-}
-
-func GetDiagPacks(d *schema.ResourceData, err error) ([]*models.V1PackManifestEntity, diag.Diagnostics, bool) {
-	diagPacks := make([]*models.V1PackManifestEntity, 0)
-	for _, pack := range d.Get("pack").([]interface{}) {
-		if p, e := toClusterProfilePackCreate(pack); e != nil {
-			return nil, diag.FromErr(err), true
-		} else {
-			diagPacks = append(diagPacks, p)
-		}
-	}
-	return diagPacks, nil, false
 }
