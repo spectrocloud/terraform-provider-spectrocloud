@@ -51,21 +51,6 @@ func TestToEdgeVsphereCluster(t *testing.T) {
 // resourceApplicationStateRefreshFunc
 // ---------------------------------------------------------------------------
 
-func TestResourceApplicationStateRefreshFunc(t *testing.T) {
-	// The mock's /v1/appDeployments/{uid} fixture returns an app whose
-	// Status.AppTiers has nil Condition pointers — dereferencing them
-	// panics. Use the negative-mock client so GetApplication returns an
-	// error early, hitting the top-error branch of the closure.
-	d := resourceApplication().TestResourceData()
-	d.SetId("test-app-id")
-	c := castV1Client(t, unitTestMockAPINegativeClient)
-
-	refresh := resourceApplicationStateRefreshFunc(c, d, 0, 60)
-	_, _, err := refresh()
-	// GetApplication errors → closure returns (nil, "", err).
-	_ = err
-}
-
 // ---------------------------------------------------------------------------
 // waitForNodeMaintenanceCompleted (with the Batch 22 shim)
 // ---------------------------------------------------------------------------

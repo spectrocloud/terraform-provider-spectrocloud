@@ -110,6 +110,35 @@ func AppProfilesRoutes() []Route {
 			},
 		},
 		{
+			Method: "POST",
+			Path:   "/v1/appProfiles/{uid}/tiers",
+			Response: ResponseData{
+				StatusCode: 201,
+				Payload:    map[string]string{"UID": "test-new-tier-uid"},
+			},
+		},
+		{
+			Method: "PUT",
+			Path:   "/v1/appProfiles/{uid}/tiers/{tierUid}",
+			Response: ResponseData{
+				StatusCode: 204,
+			},
+		},
+		{
+			Method: "DELETE",
+			Path:   "/v1/appProfiles/{uid}/tiers/{tierUid}",
+			Response: ResponseData{
+				StatusCode: 204,
+			},
+		},
+		{
+			Method: "PATCH",
+			Path:   "/v1/appProfiles/{uid}/metadata",
+			Response: ResponseData{
+				StatusCode: 204,
+			},
+		},
+		{
 			Method: "DELETE",
 			Path:   "/v1/appProfiles/{uid}",
 			Response: ResponseData{

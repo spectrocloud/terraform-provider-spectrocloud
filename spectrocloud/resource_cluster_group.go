@@ -2,118 +2,162 @@ package spectrocloud
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
-	"log"
+	"strings"
 	"time"
 
-	"github.com/spectrocloud/terraform-provider-spectrocloud/spectrocloud/schemas"
-
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
-
+	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tfprotov6"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
 	"github.com/spectrocloud/palette-sdk-go/client"
 )
 
-func resourceClusterGroup() *schema.Resource {
-	return &schema.Resource{
-		CreateContext: resourceClusterGroupCreate,
-		ReadContext:   resourceClusterGroupRead,
-		UpdateContext: resourceClusterGroupUpdate,
-		DeleteContext: resourceClusterGroupDelete,
-		Importer: &schema.ResourceImporter{
-			StateContext: resourceClusterGroupImport,
-		},
+var (
+	_ resource.Resource                 = &clusterGroupResource{}
+	_ resource.ResourceWithConfigure    = &clusterGroupResource{}
+	_ resource.ResourceWithImportState  = &clusterGroupResource{}
+	_ resource.ResourceWithUpgradeState = &clusterGroupResource{}
+)
+
+const clusterGroupOperationTimeout = 60 * time.Minute
+
+// NewClusterGroupResource returns the spectrocloud_cluster_group resource.
+func NewClusterGroupResource() resource.Resource {
+	return &clusterGroupResource{}
+}
+
+type clusterGroupResource struct {
+	frameworkResource
+}
+
+type clusterGroupModel struct {
+	ID             types.String   `tfsdk:"id"`
+	Name           types.String   `tfsdk:"name"`
+	Context        types.String   `tfsdk:"context"`
+	Tags           types.Set      `tfsdk:"tags"`
+	Description    types.String   `tfsdk:"description"`
+	Config         types.List     `tfsdk:"config"`
+	ClusterProfile types.Set      `tfsdk:"cluster_profile"`
+	Clusters       types.List     `tfsdk:"clusters"`
+	Timeouts       timeouts.Value `tfsdk:"timeouts"`
+}
+
+type clusterGroupConfigModel struct {
+	HostEndpointType        types.String `tfsdk:"host_endpoint_type"`
+	CPUMillicore            types.Int64  `tfsdk:"cpu_millicore"`
+	MemoryInMB              types.Int64  `tfsdk:"memory_in_mb"`
+	StorageInGB             types.Int64  `tfsdk:"storage_in_gb"`
+	OversubscriptionPercent types.Int64  `tfsdk:"oversubscription_percent"`
+	Values                  types.String `tfsdk:"values"`
+	K8sDistribution         types.String `tfsdk:"k8s_distribution"`
+}
+
+type clusterGroupClusterModel struct {
+	ClusterUID types.String `tfsdk:"cluster_uid"`
+	HostDNS    types.String `tfsdk:"host_dns"`
+}
+
+var clusterGroupConfigAttrTypes = map[string]attr.Type{
+	"host_endpoint_type":       types.StringType,
+	"cpu_millicore":            types.Int64Type,
+	"memory_in_mb":             types.Int64Type,
+	"storage_in_gb":            types.Int64Type,
+	"oversubscription_percent": types.Int64Type,
+	"values":                   types.StringType,
+	"k8s_distribution":         types.StringType,
+}
+
+var clusterGroupClusterAttrTypes = map[string]attr.Type{
+	"cluster_uid": types.StringType,
+	"host_dns":    types.StringType,
+}
+
+func (r *clusterGroupResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_cluster_group"
+}
+
+func (r *clusterGroupResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		// The schema version is kept from SDK v2.
+		Version:     3,
 		Description: "Resource for managing host cluster groups in Spectro Cloud.",
-
-		Timeouts: &schema.ResourceTimeout{
-			Create: schema.DefaultTimeout(60 * time.Minute),
-			Update: schema.DefaultTimeout(60 * time.Minute),
-			Delete: schema.DefaultTimeout(60 * time.Minute),
-		},
-
-		SchemaVersion: 3,
-		StateUpgraders: []schema.StateUpgrader{
-			{
-				Type:    resourceClusterGroupResourceV2().CoreConfigSchema().ImpliedType(),
-				Upgrade: resourceClusterGroupStateUpgradeV2,
-				Version: 2,
-			},
-		},
-		Schema: map[string]*schema.Schema{
-			"name": {
-				Type:        schema.TypeString,
+		Attributes: map[string]schema.Attribute{
+			"id": resourceIDAttribute(),
+			"name": schema.StringAttribute{
 				Required:    true,
 				Description: "Name of the cluster group.",
 			},
-			"context": {
-				Type:         schema.TypeString,
-				Optional:     true,
-				Default:      "tenant",
-				ValidateFunc: validation.StringInSlice([]string{"", "project", "tenant"}, false),
+			"context": schema.StringAttribute{
+				Optional:   true,
+				Computed:   true,
+				Default:    stringdefault.StaticString("tenant"),
+				Validators: []validator.String{stringvalidator.OneOf("", "project", "tenant")},
 				Description: "The context of the Cluster group. Allowed values are `project` or `tenant`. " +
 					"Defaults to `tenant`. " + PROJECT_NAME_NUANCE,
 			},
-			"tags": {
-				Type:     schema.TypeSet,
-				Optional: true,
-				Set:      schema.HashString,
-				Elem: &schema.Schema{
-					Type: schema.TypeString,
-				},
+			"tags": schema.SetAttribute{
+				Optional:    true,
+				ElementType: types.StringType,
 				Description: "A list of tags to be applied to the cluster group. Tags must be in the form of `key:value`.",
 			},
-			"description": {
-				Type:        schema.TypeString,
+			"description": schema.StringAttribute{
 				Optional:    true,
-				Default:     "",
+				Computed:    true,
+				Default:     stringdefault.StaticString(""),
 				Description: "The description of the cluster. Default value is empty string.",
 			},
-			"config": {
-				Type:     schema.TypeList,
-				Required: true,
-				MaxItems: 1,
-				Elem: &schema.Resource{
-					Schema: map[string]*schema.Schema{
-						"host_endpoint_type": {
-							Type:         schema.TypeString,
-							Optional:     true,
-							Default:      "Ingress",
-							ValidateFunc: validation.StringInSlice([]string{"Ingress", "LoadBalancer"}, false),
-							Description:  "The host endpoint type. Allowed values are 'Ingress' or 'LoadBalancer'. Defaults to 'Ingress'.",
+		},
+		Blocks: map[string]schema.Block{
+			"config": schema.ListNestedBlock{
+				Validators: exactlyOne(),
+				NestedObject: schema.NestedBlockObject{
+					Attributes: map[string]schema.Attribute{
+						"host_endpoint_type": schema.StringAttribute{
+							Optional:    true,
+							Computed:    true,
+							Default:     stringdefault.StaticString("Ingress"),
+							Validators:  []validator.String{stringvalidator.OneOf("Ingress", "LoadBalancer")},
+							Description: "The host endpoint type. Allowed values are 'Ingress' or 'LoadBalancer'. Defaults to 'Ingress'.",
 						},
-						"cpu_millicore": {
-							Type:        schema.TypeInt,
+						"cpu_millicore": schema.Int64Attribute{
 							Optional:    true,
 							Description: "The CPU limit in millicores.",
 						},
-						"memory_in_mb": {
-							Type:        schema.TypeInt,
+						"memory_in_mb": schema.Int64Attribute{
 							Optional:    true,
 							Description: "The memory limit in megabytes (MB).",
 						},
-						"storage_in_gb": {
-							Type:        schema.TypeInt,
+						"storage_in_gb": schema.Int64Attribute{
 							Optional:    true,
 							Description: "The storage limit in gigabytes (GB).",
 						},
-						"oversubscription_percent": {
-							Type:        schema.TypeInt,
+						"oversubscription_percent": schema.Int64Attribute{
 							Optional:    true,
 							Description: "The allowed oversubscription percentage.",
 						},
-						"values": {
-							Type:        schema.TypeString,
+						"values": schema.StringAttribute{
 							Optional:    true,
-							Default:     "",
+							Computed:    true,
+							Default:     stringdefault.StaticString(""),
 							Description: "YAML values override string applied to the cluster group configuration.",
 						},
-						"k8s_distribution": {
-							Type:     schema.TypeString,
-							Optional: true,
-							Default:  "vcluster-generic",
-							ForceNew: true,
+						"k8s_distribution": schema.StringAttribute{
+							Optional:      true,
+							Computed:      true,
+							Default:       stringdefault.StaticString("vcluster-generic"),
+							PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 							Description: "The Kubernetes distribution, allowed values are `vcluster-generic`,`k3s` and `cncf_k8s`. " +
 								"`k3s` is deprecated and cannot be used for new cluster groups - existing `k3s` cluster groups remain " +
 								"supported and updatable, but should migrate to `vcluster-generic` or `cncf_k8s`.",
@@ -121,51 +165,87 @@ func resourceClusterGroup() *schema.Resource {
 					},
 				},
 			},
-			"cluster_profile": schemas.ClusterProfileSchemaV2(),
-			"clusters": {
-				Type:        schema.TypeList,
-				Optional:    true,
+			"cluster_profile": attachedClusterProfileBlock(),
+			"clusters": schema.ListNestedBlock{
 				Description: "A list of clusters to include in the cluster group.",
-				Elem: &schema.Resource{
-					Schema: map[string]*schema.Schema{
-						"cluster_uid": {
-							Type:        schema.TypeString,
+				NestedObject: schema.NestedBlockObject{
+					Attributes: map[string]schema.Attribute{
+						"cluster_uid": schema.StringAttribute{
 							Required:    true,
 							Description: "The UID of the host cluster.",
 						},
-						"host_dns": {
-							Type:        schema.TypeString,
+						"host_dns": schema.StringAttribute{
 							Optional:    true,
 							Description: "The host DNS wildcard for the cluster. i.e. `*.dev` or `*test.com`",
 						},
 					},
 				},
 			},
+			"timeouts": timeouts.Block(ctx, timeouts.Opts{Create: true, Update: true, Delete: true}),
 		},
 	}
 }
 
-func resourceClusterGroupStateUpgradeV2(ctx context.Context, rawState map[string]interface{}, meta interface{}) (map[string]interface{}, error) {
-	log.Printf("[DEBUG] Upgrading cluster group state from version 2 to 3")
+func (r *clusterGroupResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
+	r.configure(req, resp)
+}
 
-	// Convert cluster_profile from TypeList (v2) to TypeSet (v3).
-	//
-	// Note: We keep the data as a list in rawState and let Terraform's schema processing
-	// convert it to TypeSet during normal resource loading. This avoids JSON serialization
-	// issues with schema.Set objects that contain hash functions.
-	if clusterProfileRaw, exists := rawState["cluster_profile"]; exists {
-		if clusterProfileList, ok := clusterProfileRaw.([]interface{}); ok {
-			log.Printf("[DEBUG] Keeping cluster_profile as list during state upgrade with %d items", len(clusterProfileList))
-			rawState["cluster_profile"] = clusterProfileList
-			log.Printf("[DEBUG] Successfully prepared cluster_profile for TypeSet conversion")
-		} else {
-			log.Printf("[DEBUG] cluster_profile is not a list, skipping conversion")
-		}
-	} else {
-		log.Printf("[DEBUG] No cluster_profile found in state, skipping conversion")
+// UpgradeState upgrades the state of version 2, which had the cluster profiles in a list, where
+// version 3 has a set. The JSON is the same, but for the name of a profile, which older states lack.
+func (r *clusterGroupResource) UpgradeState(ctx context.Context) map[int64]resource.StateUpgrader {
+	return map[int64]resource.StateUpgrader{
+		2: {StateUpgrader: func(ctx context.Context, req resource.UpgradeStateRequest, resp *resource.UpgradeStateResponse) {
+			var schemaResp resource.SchemaResponse
+			r.Schema(ctx, resource.SchemaRequest{}, &schemaResp)
+			upgradeJSONState(ctx, "cluster group", schemaResp.Schema, req, resp, func(raw map[string]json.RawMessage) error {
+				return addNullName(raw, "cluster_profile")
+			})
+		}},
 	}
+}
 
-	return rawState, nil
+// upgradeJSONState reads the state of an older schema version, as JSON, with the current schema.
+func upgradeJSONState(ctx context.Context, what string, s schema.Schema, req resource.UpgradeStateRequest, resp *resource.UpgradeStateResponse, fix func(map[string]json.RawMessage) error) {
+	if req.RawState == nil || req.RawState.JSON == nil {
+		resp.Diagnostics.AddError("The state of the "+what+" cannot be upgraded", "The state is empty.")
+		return
+	}
+	raw := map[string]json.RawMessage{}
+	if err := json.Unmarshal(req.RawState.JSON, &raw); err != nil {
+		resp.Diagnostics.AddError("The state of the "+what+" cannot be upgraded", err.Error())
+		return
+	}
+	if err := fix(raw); err != nil {
+		resp.Diagnostics.AddError("The state of the "+what+" cannot be upgraded", err.Error())
+		return
+	}
+	fixed, _ := json.Marshal(raw)
+	value, err := (&tfprotov6.RawState{JSON: fixed}).Unmarshal(s.Type().TerraformType(ctx))
+	if err != nil {
+		resp.Diagnostics.AddError("The state of the "+what+" cannot be upgraded", err.Error())
+		return
+	}
+	resp.State.Raw = value
+}
+
+// addNullName gives the cluster profiles of an older state the computed name they did not have.
+func addNullName(raw map[string]json.RawMessage, key string) error {
+	profiles, ok := raw[key]
+	if !ok || string(profiles) == "null" {
+		return nil
+	}
+	var list []map[string]json.RawMessage
+	if err := json.Unmarshal(profiles, &list); err != nil {
+		return err
+	}
+	for _, profile := range list {
+		if _, ok := profile["name"]; !ok {
+			profile["name"] = json.RawMessage("null")
+		}
+	}
+	upgraded, _ := json.Marshal(list)
+	raw[key] = upgraded
+	return nil
 }
 
 // validateClusterGroupK8sDistribution rejects k8s_distribution = "k3s" for
@@ -174,13 +254,9 @@ func resourceClusterGroupStateUpgradeV2(ctx context.Context, rawState map[string
 // ForceNew, so this Create-only check does not affect updates to an
 // existing group (e.g. resizing limits) and cannot be bypassed by an update
 // path, since changing the value already forces a replace.
-func validateClusterGroupK8sDistribution(d *schema.ResourceData) error {
-	resourcesObj, ok := d.GetOk("config")
-	if !ok {
-		return nil
-	}
-	resources := resourcesObj.([]interface{})[0].(map[string]interface{})
-	if k8sDistribution, _ := resources["k8s_distribution"].(string); k8sDistribution == "k3s" {
+func validateClusterGroupK8sDistribution(ctx context.Context, plan clusterGroupModel) error {
+	config, ok, _ := firstElement[clusterGroupConfigModel](ctx, plan.Config)
+	if ok && config.K8sDistribution.ValueString() == "k3s" {
 		return fmt.Errorf("k8s_distribution = \"k3s\" is deprecated and cannot be used for new cluster groups; " +
 			"use \"vcluster-generic\" or \"cncf_k8s\" instead. Existing k3s cluster groups remain supported and " +
 			"updatable, but should migrate to one of these distributions")
@@ -188,202 +264,396 @@ func validateClusterGroupK8sDistribution(d *schema.ResourceData) error {
 	return nil
 }
 
-func resourceClusterGroupCreate(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	if err := validateClusterGroupK8sDistribution(d); err != nil {
-		return diag.FromErr(err)
+func (r *clusterGroupResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	var plan clusterGroupModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
 	}
+	if err := validateClusterGroupK8sDistribution(ctx, plan); err != nil {
+		resp.Diagnostics.AddError(err.Error(), "")
+		return
+	}
+	_, diags := plan.Timeouts.Create(ctx, clusterGroupOperationTimeout)
+	resp.Diagnostics.Append(diags...)
 
-	resourceContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, resourceContext)
-
-	// Warning or errors can be collected in a slice type
-	var diags diag.Diagnostics
-	cluster := toClusterGroup(c, d)
-
-	uid, err := c.CreateClusterGroup(cluster)
+	group, err := toClusterGroup(ctx, plan, "")
 	if err != nil {
-		return diag.FromErr(err)
+		resp.Diagnostics.AddError(err.Error(), "")
+		return
 	}
-
-	d.SetId(uid)
-
-	resourceClusterGroupRead(ctx, d, m)
-
-	return diags
+	uid, err := r.client(plan.Context.ValueString()).CreateClusterGroup(group)
+	if err != nil {
+		addAPIError(&resp.Diagnostics, err)
+		return
+	}
+	plan.ID = types.StringValue(uid)
+	r.save(ctx, &plan, &resp.Diagnostics, &resp.State, resp.Private)
 }
 
-//goland:noinspection GoUnhandledErrorResult
-func resourceClusterGroupRead(_ context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	resourceContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, resourceContext)
+// save settles what Palette assigns and the configuration does not set, and saves the state: the
+// state is the plan, as the Framework requires.
+func (r *clusterGroupResource) save(ctx context.Context, plan *clusterGroupModel, diags *diag.Diagnostics, state stateSetter, private privateStateWriter) {
+	profiles, d := settleAttachedProfiles(ctx, plan.ClusterProfile)
+	diags.Append(d...)
+	plan.ClusterProfile = profiles
+	diags.Append(saveExplicitEmpty(ctx, private, plan.refreshedOptionals(ctx))...)
+	diags.Append(state.Set(ctx, plan)...)
+}
 
-	var diags diag.Diagnostics
-	uid := d.Id()
-	clusterGroup, err := c.GetClusterGroup(uid)
+// settleAttachedProfiles turns the computed values that are still unknown after the profiles were
+// saved to Palette into null: they are never read back.
+func settleAttachedProfiles(ctx context.Context, set types.Set) (types.Set, diag.Diagnostics) {
+	profiles, diags := decodeAddonProfiles(ctx, set)
+	if diags.HasError() {
+		return set, diags
+	}
+	for i := range profiles {
+		if profiles[i].Name.IsUnknown() {
+			profiles[i].Name = types.StringNull()
+		}
+		packs, d := decodeClusterProfilePacks(ctx, profiles[i].Pack)
+		diags.Append(d...)
+		for j := range packs {
+			if packs[j].UID.IsUnknown() {
+				packs[j].UID = types.StringNull()
+			}
+			manifests, d := decodeClusterProfileManifests(ctx, packs[j].Manifest)
+			diags.Append(d...)
+			for k := range manifests {
+				if manifests[k].UID.IsUnknown() {
+					manifests[k].UID = types.StringNull()
+				}
+			}
+			packs[j].Manifest, d = listOf(ctx, clusterProfileManifestAttrTypes, manifests)
+			diags.Append(d...)
+		}
+		profiles[i].Pack, d = encodeClusterProfilePacks(ctx, packs)
+		diags.Append(d...)
+	}
+	out, d := encodeAddonProfiles(ctx, profiles)
+	diags.Append(d...)
+	return out, diags
+}
+
+func (r *clusterGroupResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var state clusterGroupModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+	group, err := r.client(state.Context.ValueString()).GetClusterGroup(state.ID.ValueString())
 	if err != nil {
-		return handleReadError(d, err, diags)
-	} else if clusterGroup == nil {
-		// Deleted - Terraform will recreate it
-		d.SetId("")
+		resourceReadFailed(ctx, resp, err)
+		return
+	}
+	if group == nil || group.Metadata == nil {
+		resp.State.RemoveResource(ctx)
+		return
+	}
+	resp.Diagnostics.Append(flattenClusterGroup(ctx, &state, group, loadExplicitEmpty(ctx, req.Private))...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+}
+
+// flattenClusterGroup refreshes the state from the cluster group. As in SDK v2, the description and
+// the cluster profiles are not read from Palette.
+func flattenClusterGroup(ctx context.Context, state *clusterGroupModel, group *models.V1ClusterGroup, explicit explicitEmpty) diag.Diagnostics {
+	var diags diag.Diagnostics
+	state.ID = types.StringValue(group.Metadata.UID)
+	state.Name = types.StringValue(group.Metadata.Name)
+	// SDK v2 left the description null when it was not set; the schema defaults it to "".
+	if state.Description.IsNull() || state.Description.IsUnknown() {
+		state.Description = types.StringValue("")
+	}
+	tags, d := tagsToSet(ctx, group.Metadata.Labels, state.Tags)
+	diags.Append(d...)
+	state.Tags = tags
+
+	if group.Spec == nil || group.Spec.ClustersConfig == nil {
 		return diags
 	}
+	clustersConfig := group.Spec.ClustersConfig
 
-	if err := dropEmptyClusterProfileEntries(d); err != nil {
-		return diag.FromErr(err)
+	if limit := clustersConfig.LimitConfig; limit != nil {
+		prior, _, d := firstElement[clusterGroupConfigModel](ctx, state.Config)
+		diags.Append(d...)
+		config := clusterGroupConfigModel{
+			HostEndpointType:        prior.HostEndpointType,
+			CPUMillicore:            explicit.refreshInt64("config.cpu_millicore", prior.CPUMillicore, int64(limit.CPUMilliCore)),
+			MemoryInMB:              explicit.refreshInt64("config.memory_in_mb", prior.MemoryInMB, int64(limit.MemoryMiB)),
+			StorageInGB:             explicit.refreshInt64("config.storage_in_gb", prior.StorageInGB, int64(limit.StorageGiB)),
+			OversubscriptionPercent: explicit.refreshInt64("config.oversubscription_percent", prior.OversubscriptionPercent, int64(limit.OverSubscription)),
+			Values:                  prior.Values,
+			K8sDistribution:         prior.K8sDistribution,
+		}
+		if clustersConfig.EndpointType != "" {
+			config.HostEndpointType = types.StringValue(clustersConfig.EndpointType)
+		}
+		if config.HostEndpointType.IsNull() || config.HostEndpointType.IsUnknown() {
+			config.HostEndpointType = types.StringValue("Ingress")
+		}
+		// SDK v2 never refreshed the values; a value that only differs in whitespace, or that
+		// Palette does not report, is the one of the configuration.
+		if v := clustersConfig.Values; v != "" && strings.TrimSpace(v) != strings.TrimSpace(prior.Values.ValueString()) {
+			config.Values = types.StringValue(v)
+		}
+		if config.Values.IsNull() || config.Values.IsUnknown() {
+			config.Values = types.StringValue("")
+		}
+		if distro := clustersConfig.KubernetesDistroType; distro != nil && *distro != "" {
+			config.K8sDistribution = types.StringValue(string(*distro))
+		}
+		if config.K8sDistribution.IsNull() || config.K8sDistribution.IsUnknown() {
+			config.K8sDistribution = types.StringValue("vcluster-generic")
+		}
+		list, d := listOf(ctx, clusterGroupConfigAttrTypes, []clusterGroupConfigModel{config})
+		diags.Append(d...)
+		state.Config = list
 	}
 
-	return flattenClusterGroup(clusterGroup, d)
-}
-
-func flattenClusterGroup(clusterGroup *models.V1ClusterGroup, d *schema.ResourceData) diag.Diagnostics {
-	if clusterGroup == nil {
-		return diag.Diagnostics{}
-	}
-
-	d.SetId(clusterGroup.Metadata.UID)
-	err := d.Set("name", clusterGroup.Metadata.Name)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	if err := d.Set("tags", flattenTags(clusterGroup.Metadata.Labels)); err != nil {
-		return diag.FromErr(err)
-	}
-
-	clusterGroupSpec := clusterGroup.Spec
-	if clusterGroupSpec != nil {
-		clusterConfig := clusterGroupSpec.ClustersConfig
-		if clusterConfig != nil {
-			limitConfig := clusterConfig.LimitConfig
-			if limitConfig != nil {
-				err := d.Set("config", []map[string]interface{}{
-					{
-						"host_endpoint_type":       clusterConfig.EndpointType,
-						"cpu_millicore":            limitConfig.CPUMilliCore,
-						"memory_in_mb":             limitConfig.MemoryMiB,
-						"storage_in_gb":            limitConfig.StorageGiB,
-						"oversubscription_percent": limitConfig.OverSubscription,
-						"k8s_distribution":         clusterConfig.KubernetesDistroType,
-					},
-				})
-				if err != nil {
-					return diag.FromErr(err)
-				}
+	if hostConfig := clustersConfig.HostClustersConfig; hostConfig != nil {
+		priorClusters, d := decodeClusterGroupClusters(ctx, state.Clusters)
+		diags.Append(d...)
+		prior := map[string]clusterGroupClusterModel{}
+		for _, c := range priorClusters {
+			prior[c.ClusterUID.ValueString()] = c
+		}
+		clusters := make([]clusterGroupClusterModel, 0, len(hostConfig))
+		for _, cluster := range hostConfig {
+			if cluster == nil {
+				continue
 			}
-		}
-	}
-
-	if clusterGroupSpec != nil {
-		clusterConfig := clusterGroupSpec.ClustersConfig
-		if clusterConfig != nil {
-			hostConfig := clusterConfig.HostClustersConfig
-			if hostConfig != nil {
-				// set cluster uid and host
-				clusters := make([]map[string]interface{}, 0)
-				for _, cluster := range hostConfig {
-					// if it's ingress config set ingress if it's loadbalancer set loadbalancer
-					var host string
-					if cluster.EndpointConfig.IngressConfig != nil {
-						host = cluster.EndpointConfig.IngressConfig.Host
-					}
-					clusters = append(clusters, map[string]interface{}{
-						"cluster_uid": cluster.ClusterUID,
-						"host_dns":    host,
-					})
-				}
-				// set clusters in the schema
-				err = d.Set("clusters", clusters)
-				if err != nil {
-					return diag.FromErr(err)
-				}
+			host := ""
+			if cluster.EndpointConfig != nil && cluster.EndpointConfig.IngressConfig != nil {
+				host = cluster.EndpointConfig.IngressConfig.Host
 			}
+			clusters = append(clusters, clusterGroupClusterModel{
+				ClusterUID: types.StringValue(cluster.ClusterUID),
+				HostDNS:    explicit.refreshString("clusters."+cluster.ClusterUID+".host_dns", prior[cluster.ClusterUID].HostDNS, host),
+			})
 		}
+		list, d := listOf(ctx, clusterGroupClusterAttrTypes, clusters)
+		diags.Append(d...)
+		state.Clusters = list
 	}
-
-	return diag.Diagnostics{}
-}
-
-func resourceClusterGroupUpdate(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	resourceContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, resourceContext)
-	// Warning or errors can be collected in a slice type
-	var diags diag.Diagnostics
-	// if there are changes in the name of  cluster group, update it using UpdateClusterGroupMeta()
-	clusterGroup := toClusterGroup(c, d)
-	err := c.UpdateClusterGroupMeta(clusterGroup)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-	if d.HasChanges("config", "clusters") {
-		clusterGroup := toClusterGroup(c, d)
-
-		err := c.UpdateClusterGroup(clusterGroup.Metadata.UID, toClusterGroupUpdate(clusterGroup))
-		if err != nil {
-			return diag.FromErr(err)
-		}
-	}
-	if d.HasChange("cluster_profile") {
-		clusterGroupContext := d.Get("context").(string)
-		profiles, _ := toProfilesCommon(c, d, "", clusterGroupContext)
-		profilesBody := &models.V1SpectroClusterProfiles{
-			Profiles: profiles,
-		}
-		err := c.UpdateClusterProfileInClusterGroup(d.Id(), profilesBody)
-		if err != nil {
-			return diag.FromErr(err)
-		}
-	}
-
-	resourceClusterGroupRead(ctx, d, m)
-
 	return diags
 }
 
-func toClusterGroup(c *client.V1Client, d *schema.ResourceData) *models.V1ClusterGroupEntity {
-	clusterRefs := make([]*models.V1ClusterGroupClusterRef, 0)
-	clusterRefObj, ok := d.GetOk("clusters")
-	clusterGroupContext := d.Get("context").(string)
-	if ok {
-		for i := range clusterRefObj.([]interface{}) {
-			resources := clusterRefObj.([]interface{})[i].(map[string]interface{})
-			mp := toClusterRef(resources)
-			clusterRefs = append(clusterRefs, mp)
+func decodeClusterGroupClusters(ctx context.Context, list types.List) ([]clusterGroupClusterModel, diag.Diagnostics) {
+	if list.IsNull() || list.IsUnknown() {
+		return nil, nil
+	}
+	var clusters []clusterGroupClusterModel
+	diags := list.ElementsAs(ctx, &clusters, false)
+	return clusters, diags
+}
+
+// refreshedOptionals lists the optional attributes that Read refreshes from Palette, to remember
+// in private state which of them the configuration set to an empty value.
+func (m clusterGroupModel) refreshedOptionals(ctx context.Context) map[string]attr.Value {
+	values := map[string]attr.Value{}
+	if config, ok, _ := firstElement[clusterGroupConfigModel](ctx, m.Config); ok {
+		values["config.cpu_millicore"] = config.CPUMillicore
+		values["config.memory_in_mb"] = config.MemoryInMB
+		values["config.storage_in_gb"] = config.StorageInGB
+		values["config.oversubscription_percent"] = config.OversubscriptionPercent
+	}
+	clusters, _ := decodeClusterGroupClusters(ctx, m.Clusters)
+	for _, c := range clusters {
+		values["clusters."+c.ClusterUID.ValueString()+".host_dns"] = c.HostDNS
+	}
+	return values
+}
+
+func (r *clusterGroupResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan, state clusterGroupModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+	_, diags := plan.Timeouts.Update(ctx, clusterGroupOperationTimeout)
+	resp.Diagnostics.Append(diags...)
+	plan.ID = state.ID
+
+	c := r.client(plan.Context.ValueString())
+	group, err := toClusterGroup(ctx, plan, state.ID.ValueString())
+	if err != nil {
+		resp.Diagnostics.AddError(err.Error(), "")
+		return
+	}
+	if err := c.UpdateClusterGroupMeta(group); err != nil {
+		addAPIError(&resp.Diagnostics, err)
+		return
+	}
+	if !plan.Config.Equal(state.Config) || !plan.Clusters.Equal(state.Clusters) {
+		if err := c.UpdateClusterGroup(group.Metadata.UID, toClusterGroupUpdate(group)); err != nil {
+			addAPIError(&resp.Diagnostics, err)
+			return
 		}
 	}
+	changed, d := attachedProfilesChanged(ctx, plan.ClusterProfile, state.ClusterProfile)
+	resp.Diagnostics.Append(d...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if changed {
+		profiles, d := decodeAddonProfiles(ctx, plan.ClusterProfile)
+		resp.Diagnostics.Append(d...)
+		entities, err := toClusterProfileEntities(ctx, nil, profiles)
+		if err != nil {
+			entities = []*models.V1SpectroClusterProfileEntity{}
+		}
+		if err := c.UpdateClusterProfileInClusterGroup(state.ID.ValueString(), &models.V1SpectroClusterProfiles{Profiles: entities}); err != nil {
+			addAPIError(&resp.Diagnostics, err)
+			return
+		}
+	}
+	r.save(ctx, &plan, &resp.Diagnostics, &resp.State, resp.Private)
+}
 
-	var clusterGroupLimitConfig *models.V1ClusterGroupLimitConfig
-	var values string
-	resourcesObj, ok := d.GetOk("config")
+// attachedProfilesChanged reports whether the profiles of the plan differ from the state: the computed name
+// and uids are left out, and values are compared without surrounding whitespace.
+func attachedProfilesChanged(ctx context.Context, plan, state types.Set) (bool, diag.Diagnostics) {
+	p, diags := decodeAddonProfiles(ctx, plan)
+	s, d := decodeAddonProfiles(ctx, state)
+	diags.Append(d...)
+	if diags.HasError() {
+		return false, diags
+	}
+	return canonicalAddonProfiles(ctx, p) != canonicalAddonProfiles(ctx, s), diags
+}
+
+func (r *clusterGroupResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var state clusterGroupModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+	_, diags := state.Timeouts.Delete(ctx, clusterGroupOperationTimeout)
+	resp.Diagnostics.Append(diags...)
+
+	if err := r.client(state.Context.ValueString()).DeleteClusterGroup(state.ID.ValueString()); err != nil {
+		addAPIError(&resp.Diagnostics, err)
+	}
+}
+
+// ImportState accepts `uid_or_name:context`, the context being `project` or `tenant`.
+func (r *clusterGroupResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if !r.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+	parts := strings.Split(req.ID, ":")
+	if len(parts) != 2 || (strings.TrimSpace(parts[1]) != "project" && strings.TrimSpace(parts[1]) != "tenant") {
+		resp.Diagnostics.AddError(fmt.Sprintf("invalid import ID format: expected NAME_or_UID:CONTEXT (context must be project or tenant), got %q", req.ID), "")
+		return
+	}
+	idOrName := strings.TrimSpace(parts[0])
+	resourceContext := strings.TrimSpace(parts[1])
+	group, err := r.resolveClusterGroup(r.client(resourceContext), idOrName, resourceContext)
+	if err != nil {
+		resp.Diagnostics.AddError(err.Error(), "")
+		return
+	}
+
+	// Terraform reads the cluster group after this, to fill in the rest of the state.
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), group.Metadata.UID)...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("name"), group.Metadata.Name)...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("context"), group.Metadata.Annotations["scope"])...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("description"), "")...)
+}
+
+// resolveClusterGroup finds the cluster group by its UID, and then by its name.
+func (r *clusterGroupResource) resolveClusterGroup(c *client.V1Client, idOrName, resourceContext string) (*models.V1ClusterGroup, error) {
+	if group, err := c.GetClusterGroup(idOrName); err == nil && group != nil && group.Metadata != nil {
+		return group, nil
+	}
+	summary, err := c.GetClusterGroupSummaryByName(idOrName)
+	if err != nil {
+		return nil, fmt.Errorf("unable to look up cluster group by name %q: %w", idOrName, err)
+	}
+	if summary == nil {
+		return nil, fmt.Errorf("cluster group %q not found in context %q", idOrName, resourceContext)
+	}
+	// The full object has the annotation `scope`, which the summary lacks.
+	group, err := c.GetClusterGroupWithoutStatus(summary.Metadata.UID)
+	if err != nil {
+		return nil, fmt.Errorf("unable to retrieve cluster group data for %q: %w", idOrName, err)
+	}
+	if group == nil || group.Metadata == nil {
+		return nil, fmt.Errorf("cluster group %q resolved by name but could not be retrieved", idOrName)
+	}
+	return group, nil
+}
+
+// toClusterGroup builds the request that creates or updates the cluster group.
+func toClusterGroup(ctx context.Context, plan clusterGroupModel, uid string) (*models.V1ClusterGroupEntity, error) {
+	labels, diags := tagsFromSet(ctx, plan.Tags)
+	if diags.HasError() {
+		return nil, fmt.Errorf("cannot read the tags")
+	}
+	clusters, diags := decodeClusterGroupClusters(ctx, plan.Clusters)
+	if diags.HasError() {
+		return nil, fmt.Errorf("cannot read the clusters")
+	}
+
+	clusterRefs := make([]*models.V1ClusterGroupClusterRef, 0, len(clusters))
+	var hostClusterConfigs []*models.V1ClusterGroupHostClusterConfig
+	for _, c := range clusters {
+		clusterRefs = append(clusterRefs, &models.V1ClusterGroupClusterRef{ClusterUID: c.ClusterUID.ValueString()})
+		hostClusterConfigs = append(hostClusterConfigs, &models.V1ClusterGroupHostClusterConfig{
+			ClusterUID: c.ClusterUID.ValueString(),
+			EndpointConfig: &models.V1HostClusterEndpointConfig{
+				IngressConfig: &models.V1IngressConfig{Host: c.HostDNS.ValueString()},
+			},
+		})
+	}
+
+	var limitConfig *models.V1ClusterGroupLimitConfig
+	var values, k8sDistro string
 	endpointType := "Ingress" // default endpoint type is ingress
-	var k8Distro string
-	if ok {
-		resources := resourcesObj.([]interface{})[0].(map[string]interface{})
-		clusterGroupLimitConfig = toClusterGroupLimitConfig(resources)
-		if resources["values"] != nil {
-			values = resources["values"].(string)
+	if config, ok, d := firstElement[clusterGroupConfigModel](ctx, plan.Config); ok {
+		limitConfig = &models.V1ClusterGroupLimitConfig{
+			CPUMilliCore:     SafeInt32(int(config.CPUMillicore.ValueInt64())),
+			MemoryMiB:        SafeInt32(int(config.MemoryInMB.ValueInt64())),
+			StorageGiB:       SafeInt32(int(config.StorageInGB.ValueInt64())),
+			OverSubscription: SafeInt32(int(config.OversubscriptionPercent.ValueInt64())),
 		}
-		if resources["host_endpoint_type"] != nil {
-			endpointType = resources["host_endpoint_type"].(string)
+		values = config.Values.ValueString()
+		if config.HostEndpointType.ValueString() != "" {
+			endpointType = config.HostEndpointType.ValueString()
 		}
-		if resources["k8s_distribution"] != nil {
-			k8Distro = resources["k8s_distribution"].(string)
-		}
+		k8sDistro = config.K8sDistribution.ValueString()
+	} else if d.HasError() {
+		return nil, fmt.Errorf("cannot read the config")
 	}
-	hostClusterConfig := toHostClusterConfigs(clusterRefObj.([]interface{}))
 
-	ret := &models.V1ClusterGroupEntity{
-		Metadata: getClusterMetadata(d),
+	group := &models.V1ClusterGroupEntity{
+		Metadata: &models.V1ObjectMeta{
+			Name:        plan.Name.ValueString(),
+			UID:         uid,
+			Labels:      labels,
+			Annotations: map[string]string{"description": plan.Description.ValueString()},
+		},
 		Spec: &models.V1ClusterGroupSpecEntity{
 			Type:           "hostCluster",
 			ClusterRefs:    clusterRefs,
-			ClustersConfig: GetClusterGroupConfig(clusterGroupLimitConfig, hostClusterConfig, endpointType, values, k8Distro),
+			ClustersConfig: GetClusterGroupConfig(limitConfig, hostClusterConfigs, endpointType, values, k8sDistro),
 		},
 	}
-	profiles, _ := toProfilesCommon(c, d, "", clusterGroupContext)
-	if len(profiles) > 0 {
-		ret.Spec.Profiles = profiles
-	}
 
-	return ret
+	profiles, diags := decodeAddonProfiles(ctx, plan.ClusterProfile)
+	if diags.HasError() {
+		return nil, fmt.Errorf("cannot read the cluster profiles")
+	}
+	// As in SDK v2, profiles that cannot be converted are left out.
+	if entities, err := toClusterProfileEntities(ctx, nil, profiles); err == nil && len(entities) > 0 {
+		group.Spec.Profiles = entities
+	}
+	return group, nil
 }
 
 func GetClusterGroupConfig(clusterGroupLimitConfig *models.V1ClusterGroupLimitConfig, hostClusterConfig []*models.V1ClusterGroupHostClusterConfig, endpointType, values, k8Distro string) *models.V1ClusterGroupClustersConfig {
@@ -395,78 +665,18 @@ func GetClusterGroupConfig(clusterGroupLimitConfig *models.V1ClusterGroupLimitCo
 			Values:               values,
 			KubernetesDistroType: models.V1ClusterKubernetesDistroType(k8Distro).Pointer(),
 		}
-	} else {
-		return &models.V1ClusterGroupClustersConfig{
-			EndpointType:         endpointType,
-			LimitConfig:          clusterGroupLimitConfig,
-			HostClustersConfig:   hostClusterConfig,
-			KubernetesDistroType: models.V1ClusterKubernetesDistroType(k8Distro).Pointer(),
-		}
 	}
-}
-
-func toHostClusterConfigs(clusterConfig []interface{}) []*models.V1ClusterGroupHostClusterConfig {
-	var hostClusterConfigs []*models.V1ClusterGroupHostClusterConfig
-	for _, obj := range clusterConfig {
-		resources := obj.(map[string]interface{})
-		hostCluster := &models.V1ClusterGroupHostClusterConfig{
-			ClusterUID: resources["cluster_uid"].(string),
-			EndpointConfig: &models.V1HostClusterEndpointConfig{
-				IngressConfig: &models.V1IngressConfig{
-					Host: resources["host_dns"].(string),
-				},
-			},
-		}
-		hostClusterConfigs = append(hostClusterConfigs, hostCluster)
+	return &models.V1ClusterGroupClustersConfig{
+		EndpointType:         endpointType,
+		LimitConfig:          clusterGroupLimitConfig,
+		HostClustersConfig:   hostClusterConfig,
+		KubernetesDistroType: models.V1ClusterKubernetesDistroType(k8Distro).Pointer(),
 	}
-	return hostClusterConfigs
 }
 
 func toClusterGroupUpdate(clusterGroupEntity *models.V1ClusterGroupEntity) *models.V1ClusterGroupHostClusterEntity {
-	ret := &models.V1ClusterGroupHostClusterEntity{
+	return &models.V1ClusterGroupHostClusterEntity{
 		ClusterRefs:    clusterGroupEntity.Spec.ClusterRefs,
 		ClustersConfig: clusterGroupEntity.Spec.ClustersConfig,
 	}
-
-	return ret
-}
-
-func toClusterRef(resources map[string]interface{}) *models.V1ClusterGroupClusterRef {
-	cluster_uid := resources["cluster_uid"].(string)
-
-	ret := &models.V1ClusterGroupClusterRef{
-		ClusterUID: cluster_uid,
-	}
-
-	return ret
-}
-
-func toClusterGroupLimitConfig(resources map[string]interface{}) *models.V1ClusterGroupLimitConfig {
-	cpu_milli := resources["cpu_millicore"].(int)
-	mem_in_mb := resources["memory_in_mb"].(int)
-	storage_in_gb := resources["storage_in_gb"].(int)
-	oversubscription := resources["oversubscription_percent"].(int)
-
-	ret := &models.V1ClusterGroupLimitConfig{
-
-		CPUMilliCore:     SafeInt32(cpu_milli),
-		MemoryMiB:        SafeInt32(mem_in_mb),
-		StorageGiB:       SafeInt32(storage_in_gb),
-		OverSubscription: SafeInt32(oversubscription),
-	}
-
-	return ret
-}
-
-func resourceClusterGroupDelete(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	resourceContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, resourceContext)
-
-	var diags diag.Diagnostics
-	err := c.DeleteClusterGroup(d.Id())
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	return diags
 }

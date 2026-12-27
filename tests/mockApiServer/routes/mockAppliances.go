@@ -155,6 +155,30 @@ func getEdgeHostPayload() models.V1EdgeHostDevice {
 func AppliancesRoutes() []Route {
 	return []Route{
 		{
+			Method: "POST",
+			Path:   "/v1/edgehosts",
+			Response: ResponseData{
+				StatusCode: http.StatusCreated,
+				Payload:    map[string]string{"UID": "test-edge-host-id"},
+			},
+		},
+		{
+			Method: "PUT",
+			Path:   "/v1/edgehosts/{uid}/meta",
+			Response: ResponseData{
+				StatusCode: http.StatusNoContent,
+				Payload:    nil,
+			},
+		},
+		{
+			Method: "PATCH",
+			Path:   "/v1/edgehosts/{uid}/tunnelConfig",
+			Response: ResponseData{
+				StatusCode: http.StatusNoContent,
+				Payload:    nil,
+			},
+		},
+		{
 			Method: "DELETE",
 			Path:   "/v1/edgehosts/{uid}",
 			Response: ResponseData{

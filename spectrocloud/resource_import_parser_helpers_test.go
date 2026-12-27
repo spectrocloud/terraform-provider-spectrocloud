@@ -4,7 +4,6 @@ import (
 	"errors"
 	"testing"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -104,9 +103,7 @@ func TestParseBackupStorageLocationImportID(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			d := schema.TestResourceDataRaw(t, map[string]*schema.Schema{}, map[string]interface{}{})
-			d.SetId(tt.importID)
-			scope, id, err := parseBackupStorageLocationImportID(d)
+			scope, id, err := parseBackupStorageLocationImportID(tt.importID)
 
 			if tt.expectError {
 				require.Error(t, err)

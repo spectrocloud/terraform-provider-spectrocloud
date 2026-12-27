@@ -5,670 +5,522 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/terraform"
-	"github.com/spectrocloud/palette-sdk-go/api/models"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/spectrocloud/palette-sdk-go/client"
-	"github.com/spectrocloud/terraform-provider-spectrocloud/spectrocloud/schemas"
-	"github.com/spectrocloud/terraform-provider-spectrocloud/types"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/spectrocloud/terraform-provider-spectrocloud/spectrocloud/schemas"
 )
 
-func TestToClusterProfileVariables(t *testing.T) {
-	mockResourceData := resourceClusterProfile().TestResourceData()
-	var proVar []interface{}
-	variables := map[string]interface{}{
-		"variable": []interface{}{
-			map[string]interface{}{
-				"default_value": "default_value_1",
-				"description":   "description_1",
-				"display_name":  "display_name_1",
-				"format":        "string",
-				"hidden":        false,
-				"immutable":     true,
-				"name":          "variable_name_1",
-				"regex":         "regex_1",
-				"required":      true,
-				"is_sensitive":  false,
-			},
-			map[string]interface{}{
-				"default_value": "default_value_2",
-				"description":   "description_2",
-				"display_name":  "display_name_2",
-				"format":        "integer",
-				"hidden":        true,
-				"immutable":     false,
-				"name":          "variable_name_2",
-				"regex":         "regex_2",
-				"required":      false,
-				"is_sensitive":  true,
-			},
-		},
+func newClusterProfileHarness(t *testing.T, meta any) *resourceHarness {
+	return newResourceHarness(t, NewClusterProfileResource(), meta)
+}
+
+func cpPackType(h *resourceHarness) tftypes.Object {
+	return h.objType.AttributeTypes["pack"].(tftypes.List).ElementType.(tftypes.Object)
+}
+
+func cpManifests(h *resourceHarness, manifests ...map[string]tftypes.Value) tftypes.Value {
+	return objectCollection(cpPackType(h).AttributeTypes["manifest"], manifests...)
+}
+
+// cpPack is a pack with the defaults of the schema applied: the harness plans only the top level
+// attributes.
+func cpPack(h *resourceHarness, name string, attrs map[string]tftypes.Value) map[string]tftypes.Value {
+	pack := map[string]tftypes.Value{
+		"name":     strVal(name),
+		"type":     strVal("spectro"),
+		"manifest": cpManifests(h),
+		"uid":      unknownString(),
 	}
-	proVar = append(proVar, variables)
-	_ = mockResourceData.Set("cloud", "edge-native")
-	_ = mockResourceData.Set("type", "add-on")
-	_ = mockResourceData.Set("profile_variables", proVar)
-	result, err := toClusterProfileVariables(mockResourceData)
+	for k, v := range attrs {
+		pack[k] = v
+	}
+	return pack
+}
 
-	// Assertions for valid profile variables
-	assert.NoError(t, err)
-	assert.Len(t, result, 2)
+func cpPacks(h *resourceHarness, packs ...map[string]tftypes.Value) tftypes.Value {
+	return objectCollection(h.objType.AttributeTypes["pack"], packs...)
+}
 
-	// Test case 2: Empty profile variables
-	mockResourceDataEmpty := resourceClusterProfile().TestResourceData()
-	_ = mockResourceDataEmpty.Set("cloud", "edge-native")
-	_ = mockResourceDataEmpty.Set("type", "add-on")
-	_ = mockResourceDataEmpty.Set("profile_variables", []interface{}{map[string]interface{}{}})
-	resultEmpty, errEmpty := toClusterProfileVariables(mockResourceDataEmpty)
+func cpOptions(h *resourceHarness, options ...map[string]tftypes.Value) tftypes.Value {
+	pv := h.objType.AttributeTypes["profile_variables"].(tftypes.List).ElementType.(tftypes.Object)
+	variable := pv.AttributeTypes["variable"].(tftypes.List).ElementType.(tftypes.Object)
+	return objectCollection(variable.AttributeTypes["options"], options...)
+}
 
-	// Assertions for empty profile variables
-	assert.NoError(t, errEmpty)
-	assert.Len(t, resultEmpty, 0)
+// cpVariable is a variable with the defaults of the schema applied.
+func cpVariable(h *resourceHarness, name string, attrs map[string]tftypes.Value) map[string]tftypes.Value {
+	v := map[string]tftypes.Value{
+		"name":         strVal(name),
+		"display_name": strVal(name),
+		"format":       strVal("string"),
+		"input_type":   strVal("text"),
+		"options":      cpOptions(h),
+	}
+	for k, a := range attrs {
+		v[k] = a
+	}
+	return v
+}
 
-	// Test case 3: Invalid profile variables format
-	mockResourceDataInvalid := resourceClusterProfile().TestResourceData()
-	_ = mockResourceDataInvalid.Set("cloud", "edge-native")
-	_ = mockResourceDataInvalid.Set("profile_variables", []interface{}{
-		map[string]interface{}{
-			"variable": []interface{}{}, // Invalid format, should be a list
-		},
+func cpVariables(h *resourceHarness, vars ...map[string]tftypes.Value) tftypes.Value {
+	pvType := h.objType.AttributeTypes["profile_variables"]
+	if len(vars) == 0 {
+		return objectCollection(pvType)
+	}
+	varType := pvType.(tftypes.List).ElementType.(tftypes.Object).AttributeTypes["variable"]
+	return objectCollection(pvType, map[string]tftypes.Value{"variable": objectCollection(varType, vars...)})
+}
+
+// clusterProfileConfig mirrors the profile served by tests/mockApiServer/routes/mockClusterProfile.go.
+func clusterProfileConfig(h *resourceHarness) map[string]tftypes.Value {
+	return map[string]tftypes.Value{
+		"name":              strVal("test-cluster-profile-1"),
+		"version":           strVal("1.0.0"),
+		"context":           strVal("project"),
+		"cloud":             strVal("aws"),
+		"type":              strVal("cluster"),
+		"skip_destroy":      boolVal(false),
+		"description":       strVal("a profile"),
+		"tags":              setOfStrings("env:test"),
+		"profile_variables": cpVariables(h),
+		"pack": cpPacks(h, cpPack(h, "k8", map[string]tftypes.Value{
+			"type":   strVal("manifest"),
+			"tag":    strVal("1.0.0"),
+			"values": strVal("{test-json:test}\n"),
+		})),
+	}
+}
+
+func clusterProfileState(h *resourceHarness, cfg map[string]tftypes.Value) tftypes.Value {
+	attrs := map[string]tftypes.Value{}
+	for k, v := range cfg {
+		attrs[k] = v
+	}
+	attrs["id"] = strVal("cluster-profile-1")
+	return h.value(attrs)
+}
+
+// settledClusterProfileConfig is the configuration with the uids filled in, as a state has them.
+func settledClusterProfileConfig(h *resourceHarness) map[string]tftypes.Value {
+	cfg := clusterProfileConfig(h)
+	cfg["pack"] = cpPacks(h, cpPack(h, "k8", map[string]tftypes.Value{
+		"uid":    strVal("k8-uid"),
+		"type":   strVal("manifest"),
+		"tag":    strVal("1.0.0"),
+		"values": strVal("{test-json:test}\n"),
+	}))
+	return cfg
+}
+
+func decodeClusterProfile(t *testing.T, h *resourceHarness, raw tftypes.Value) (clusterProfileModel, []clusterProfilePackModel, []clusterProfileVariableModel) {
+	t.Helper()
+	var m clusterProfileModel
+	requireNoResourceDiags(t, h.tfState(raw).Get(context.Background(), &m))
+	packs, diags := decodeClusterProfilePacks(context.Background(), m.Pack)
+	requireNoResourceDiags(t, diags)
+	vars, diags := decodeClusterProfileVariables(context.Background(), m.ProfileVariables)
+	requireNoResourceDiags(t, diags)
+	return m, packs, vars
+}
+
+func withImmutableFlag(t *testing.T) {
+	t.Helper()
+	orig := ProviderFeaturePreview
+	t.Cleanup(func() { ProviderFeaturePreview = orig })
+	ProviderFeaturePreview = map[string]bool{immutableClusterProfilesFlag: true}
+}
+
+func TestClusterProfileSchema(t *testing.T) {
+	var meta resource.MetadataResponse
+	NewClusterProfileResource().Metadata(context.Background(), resource.MetadataRequest{ProviderTypeName: "spectrocloud"}, &meta)
+	assert.Equal(t, "spectrocloud_cluster_profile", meta.TypeName)
+
+	h := newClusterProfileHarness(t, nil)
+	assert.Equal(t, int64(0), h.schema.Schema.Version)
+	assert.Contains(t, h.schema.Schema.Blocks, "pack")
+	assert.Contains(t, h.schema.Schema.Blocks, "profile_variables")
+	for value, ok := range map[string]bool{"": true, "project": true, "tenant": true, "system": true, "cluster": false} {
+		assert.Equal(t, ok, stringAttributeValid(t, h, "context", value), value)
+	}
+	for value, ok := range map[string]bool{"add-on": true, "cluster": true, "infra": true, "system": true, "other": false} {
+		assert.Equal(t, ok, stringAttributeValid(t, h, "type", value), value)
+	}
+}
+
+func TestClusterProfileCreate(t *testing.T) {
+	h := newClusterProfileHarness(t, unitTestMockAPIClient)
+
+	t.Run("resolves the uids Palette assigns", func(t *testing.T) {
+		resp := h.create(clusterProfileConfig(h))
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.Equal(t, "cluster-profile-1", attrString(t, resp.State, "id"))
+		_, packs, _ := decodeClusterProfile(t, h, resp.State.Raw)
+		require.Len(t, packs, 1)
+		assert.False(t, packs[0].UID.IsNull() || packs[0].UID.IsUnknown())
+		// The configured values are kept, trailing newline included.
+		assert.Equal(t, "{test-json:test}\n", packs[0].Values.ValueString())
 	})
-	resultInvalid, _ := toClusterProfileVariables(mockResourceDataInvalid)
-
-	// Assertions for invalid profile variables format
-	assert.Len(t, resultInvalid, 0) // No variables should be extracted on error
+	t.Run("a pack Palette does not return gets no uid", func(t *testing.T) {
+		cfg := clusterProfileConfig(h)
+		cfg["pack"] = cpPacks(h, cpPack(h, "other", map[string]tftypes.Value{"type": strVal("manifest"), "uid": unknownString(), "tag": strVal("1.0")}))
+		resp := h.create(cfg)
+		requireNoResourceDiags(t, resp.Diagnostics)
+		_, packs, _ := decodeClusterProfile(t, h, resp.State.Raw)
+		assert.True(t, packs[0].UID.IsNull())
+	})
+	t.Run("resolves the default flag of the options", func(t *testing.T) {
+		cfg := clusterProfileConfig(h)
+		cfg["profile_variables"] = cpVariables(h, cpVariable(h, "size", map[string]tftypes.Value{
+			"input_type": strVal("dropdown"),
+			"options": cpOptions(h, map[string]tftypes.Value{
+				"label": strVal("Small"), "value": strVal("s"), "default": unknownBool(),
+			}),
+		}))
+		resp := h.create(cfg)
+		requireNoResourceDiags(t, resp.Diagnostics)
+		_, _, vars := decodeClusterProfile(t, h, resp.State.Raw)
+		require.Len(t, vars, 1)
+		options, _ := decodeClusterProfileOptions(context.Background(), vars[0].Options)
+		require.Len(t, options, 1)
+		assert.False(t, options[0].Default.IsUnknown())
+	})
+	t.Run("both registry_uid and registry_name", func(t *testing.T) {
+		cfg := clusterProfileConfig(h)
+		cfg["pack"] = cpPacks(h, cpPack(h, "k8", map[string]tftypes.Value{
+			"registry_uid": strVal("a"), "registry_name": strVal("b"), "tag": strVal("1"),
+		}))
+		resp := h.create(cfg)
+		require.True(t, resp.Diagnostics.HasError())
+		assert.Contains(t, resp.Diagnostics.Errors()[0].Summary(), "only one of 'registry_uid' or 'registry_name'")
+	})
+	t.Run("a pack without uid, tag or registry", func(t *testing.T) {
+		cfg := clusterProfileConfig(h)
+		cfg["pack"] = cpPacks(h, cpPack(h, "k8", nil))
+		resp := h.create(cfg)
+		require.True(t, resp.Diagnostics.HasError())
+		assert.Contains(t, resp.Diagnostics.Errors()[0].Summary(), "Missing")
+	})
+	t.Run("api error", func(t *testing.T) {
+		resp := newClusterProfileHarness(t, unitTestMockAPINegativeClient).create(clusterProfileConfig(h))
+		assert.True(t, resp.Diagnostics.HasError())
+		assert.True(t, attrIsNull(t, resp.State, "id"))
+	})
 }
 
-func TestFlattenProfileVariables(t *testing.T) {
-	// Test case 1: Valid profile variables and pv
-	mockResourceData := resourceClusterProfile().TestResourceData()
-	var proVar []interface{}
-	variables := map[string]interface{}{
-		"variable": []interface{}{
-			map[string]interface{}{
-				"name":          "variable_name_1",
-				"display_name":  "display_name_1",
-				"description":   "description_1",
-				"format":        "string",
-				"default_value": "default_value_1",
-				"regex":         "regex_1",
-				"required":      true,
-				"immutable":     false,
-				"hidden":        false,
-			},
-			map[string]interface{}{
-				"name":          "variable_name_2",
-				"display_name":  "display_name_2",
-				"description":   "description_2",
-				"format":        "integer",
-				"default_value": "default_value_2",
-				"regex":         "regex_2",
-				"required":      false,
-				"immutable":     true,
-				"hidden":        true,
-			},
-		},
-	}
-	proVar = append(proVar, variables)
-	_ = mockResourceData.Set("cloud", "edge-native")
-	_ = mockResourceData.Set("profile_variables", proVar)
+func unknownBool() tftypes.Value { return tftypes.NewValue(tftypes.Bool, tftypes.UnknownValue) }
 
-	pv := []*models.V1Variable{
-		{Name: StringPtr("variable_name_1"), DisplayName: "display_name_1", Description: "description_1", Format: models.NewV1VariableFormat("string"), DefaultValue: "default_value_1", Regex: "regex_1", Required: true, Immutable: false, Hidden: false},
-		{Name: StringPtr("variable_name_2"), DisplayName: "display_name_2", Description: "description_2", Format: models.NewV1VariableFormat("integer"), DefaultValue: "default_value_2", Regex: "regex_2", Required: false, Immutable: true, Hidden: true},
-	}
+func TestClusterProfileCreateImmutable(t *testing.T) {
+	withImmutableFlag(t)
+	h := newClusterProfileHarness(t, unitTestMockAPIClient)
 
-	result, err := flattenProfileVariables(mockResourceData, pv)
-
-	// Assertions for valid profile variables and pv
-	assert.NoError(t, err)
-	assert.Len(t, result, 1)
-	assert.Equal(t, []interface{}{
-		map[string]interface{}{
-			"variable": []interface{}{
-				map[string]interface{}{
-					"name":          StringPtr("variable_name_1"),
-					"display_name":  "display_name_1",
-					"description":   "description_1",
-					"format":        models.NewV1VariableFormat("string"),
-					"default_value": "default_value_1",
-					"regex":         "regex_1",
-					"required":      true,
-					"immutable":     false,
-					"hidden":        false,
-					"is_sensitive":  false,
-					"input_type":    "text",
-					"options":       []interface{}(nil),
-				},
-				map[string]interface{}{
-					"name":          StringPtr("variable_name_2"),
-					"display_name":  "display_name_2",
-					"description":   "description_2",
-					"format":        models.NewV1VariableFormat("integer"),
-					"default_value": "default_value_2",
-					"regex":         "regex_2",
-					"required":      false,
-					"immutable":     true,
-					"hidden":        true,
-					"is_sensitive":  false,
-					"input_type":    "text",
-					"options":       []interface{}(nil),
-				},
-			},
-		},
-	}, result)
-
-	// Test case 2: Empty profile variables and pv
-	//mockResourceDataEmpty := schema.TestResourceDataRaw(t, resourceClusterProfileVariables().Schema, map[string]interface{}{})
-	mockResourceDataEmpty := resourceClusterProfile().TestResourceData()
-	_ = mockResourceDataEmpty.Set("cloud", "edge-native")
-	_ = mockResourceDataEmpty.Set("profile_variables", []interface{}{map[string]interface{}{}})
-	resultEmpty, errEmpty := flattenProfileVariables(mockResourceDataEmpty, nil)
-
-	// Assertions for empty profile variables and pv
-	assert.NoError(t, errEmpty)
-	assert.Len(t, resultEmpty, 0)
-	assert.Equal(t, []interface{}{}, resultEmpty)
+	t.Run("adopts the version that exists", func(t *testing.T) {
+		resp := h.create(clusterProfileConfig(h))
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.Equal(t, "cluster-profile-import-1", attrString(t, resp.State, "id"))
+		// The state is the plan, with what Palette assigns filled in.
+		_, packs, _ := decodeClusterProfile(t, h, resp.State.Raw)
+		assert.Equal(t, "{test-json:test}\n", packs[0].Values.ValueString())
+	})
+	t.Run("clones another version of the profile for a new version", func(t *testing.T) {
+		cfg := clusterProfileConfig(h)
+		cfg["version"] = strVal("2.0.0")
+		cfg["profile_variables"] = cpVariables(h, cpVariable(h, "v", nil))
+		resp := h.create(cfg)
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.Equal(t, "cloned-profile-uid", attrString(t, resp.State, "id"))
+	})
+	t.Run("a new profile is created", func(t *testing.T) {
+		cfg := clusterProfileConfig(h)
+		cfg["name"] = strVal("brand-new-profile")
+		resp := h.create(cfg)
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.Equal(t, "cluster-profile-1", attrString(t, resp.State, "id"))
+	})
+	t.Run("adopts the profile a conflicting create found", func(t *testing.T) {
+		resp := newClusterProfileHarness(t, unitTestMockAPINegativeClient).create(clusterProfileConfig(h))
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.Equal(t, "cluster-profile-import-1", attrString(t, resp.State, "id"))
+	})
+	t.Run("without the flag the conflict is an error", func(t *testing.T) {
+		ProviderFeaturePreview = map[string]bool{}
+		resp := newClusterProfileHarness(t, unitTestMockAPINegativeClient).create(clusterProfileConfig(h))
+		assert.True(t, resp.Diagnostics.HasError())
+	})
 }
 
-func TestFlattenProfileVariables_SensitiveMaskedDefaultValuePreservesPrior(t *testing.T) {
-	mockResourceData := resourceClusterProfile().TestResourceData()
-	_ = mockResourceData.Set("cloud", "edge-native")
-	_ = mockResourceData.Set("profile_variables", []interface{}{
-		map[string]interface{}{
-			"variable": []interface{}{
-				map[string]interface{}{
-					"name":          "tag",
-					"display_name":  "tag",
-					"format":        "version",
-					"default_value": "1.38.0",
-					"required":      true,
-				},
-				map[string]interface{}{
-					"name":          "health",
-					"display_name":  "health",
-					"format":        "string",
-					"default_value": "health",
-					"required":      true,
-					"immutable":     true,
-					"hidden":        true,
-					"is_sensitive":  true,
-				},
-			},
-		},
+func TestClusterProfileRead(t *testing.T) {
+	h := newClusterProfileHarness(t, unitTestMockAPIClient)
+
+	t.Run("refreshes the profile from Palette", func(t *testing.T) {
+		cfg := settledClusterProfileConfig(h)
+		cfg["cloud"] = strVal("all")
+		cfg["description"] = strVal("kept")
+		resp := h.read(clusterProfileState(h, cfg))
+		requireNoResourceDiags(t, resp.Diagnostics)
+		m, packs, _ := decodeClusterProfile(t, h, resp.State.Raw)
+		assert.Equal(t, "aws", m.Cloud.ValueString())
+		assert.Equal(t, "cluster", m.Type.ValueString())
+		assert.Equal(t, "1.0.0", m.Version.ValueString())
+		assert.Equal(t, "kept", m.Description.ValueString(), "the description is not returned by Palette")
+		require.Len(t, packs, 1)
+		assert.Equal(t, "k8", packs[0].Name.ValueString())
+		assert.NotEqual(t, "k8-uid", packs[0].UID.ValueString())
+		// Palette's value, trimmed, is the configured one when they only differ in whitespace.
+		assert.Equal(t, "{test-json:test}", strings.TrimSpace(packs[0].Values.ValueString()))
+		assert.True(t, packs[0].RegistryUID.IsNull(), "the configuration used neither registry")
+		assert.Equal(t, "manifest", packs[0].Type.ValueString())
+	})
+	t.Run("keeps the whitespace of the configured values", func(t *testing.T) {
+		resp := h.read(clusterProfileState(h, settledClusterProfileConfig(h)))
+		_, packs, _ := decodeClusterProfile(t, h, resp.State.Raw)
+		assert.Equal(t, "{test-json:test}\n", packs[0].Values.ValueString())
+	})
+	t.Run("does not refresh packs SDK v2 did not refresh", func(t *testing.T) {
+		cfg := settledClusterProfileConfig(h)
+		cfg["pack"] = cpPacks(h, cpPack(h, "k8", map[string]tftypes.Value{
+			"uid": strVal(""), "tag": strVal("9.9.9"), "values": strVal(""), "registry_uid": strVal(""),
+		}))
+		resp := h.read(clusterProfileState(h, cfg))
+		requireNoResourceDiags(t, resp.Diagnostics)
+		_, packs, _ := decodeClusterProfile(t, h, resp.State.Raw)
+		assert.Equal(t, "9.9.9", packs[0].Tag.ValueString(), "the pack stays as it is")
+		assert.True(t, packs[0].Values.IsNull(), "an empty string becomes null")
+		assert.True(t, packs[0].RegistryUID.IsNull())
+	})
+	t.Run("api error", func(t *testing.T) {
+		resp := newClusterProfileHarness(t, unitTestMockAPINegativeClient).read(clusterProfileState(h, settledClusterProfileConfig(h)))
+		assert.True(t, resp.Diagnostics.HasError())
+	})
+}
+
+func TestClusterProfileUpdate(t *testing.T) {
+	h := newClusterProfileHarness(t, unitTestMockAPIClient)
+	state := clusterProfileState(h, settledClusterProfileConfig(h))
+
+	t.Run("description change", func(t *testing.T) {
+		cfg := settledClusterProfileConfig(h)
+		cfg["description"] = strVal("new")
+		resp := h.update(cfg, state)
+		requireNoResourceDiags(t, resp.Diagnostics)
+		m, _, _ := decodeClusterProfile(t, h, resp.State.Raw)
+		assert.Equal(t, "new", m.Description.ValueString())
+		assert.Equal(t, "cluster-profile-1", m.ID.ValueString())
+	})
+	t.Run("pack change keeps the uid of a pack that did not change", func(t *testing.T) {
+		cfg := settledClusterProfileConfig(h)
+		cfg["name"] = strVal("renamed")
+		cfg["pack"] = cpPacks(h, cpPack(h, "k8", map[string]tftypes.Value{
+			"uid": strVal("k8-uid"), "type": strVal("manifest"), "tag": strVal("1.0.0"), "values": strVal("changed"),
+		}))
+		resp := h.update(cfg, state)
+		requireNoResourceDiags(t, resp.Diagnostics)
+		_, packs, _ := decodeClusterProfile(t, h, resp.State.Raw)
+		assert.Equal(t, "changed", packs[0].Values.ValueString())
+	})
+	t.Run("variables change", func(t *testing.T) {
+		cfg := settledClusterProfileConfig(h)
+		cfg["profile_variables"] = cpVariables(h, cpVariable(h, "v", map[string]tftypes.Value{"default_value": strVal("x")}))
+		resp := h.update(cfg, state)
+		requireNoResourceDiags(t, resp.Diagnostics)
+		_, _, vars := decodeClusterProfile(t, h, resp.State.Raw)
+		require.Len(t, vars, 1)
+		assert.Equal(t, "x", vars[0].DefaultValue.ValueString())
+	})
+	t.Run("a change that is only saved in the state", func(t *testing.T) {
+		cfg := settledClusterProfileConfig(h)
+		cfg["skip_destroy"] = boolVal(true)
+		// The negative mock would fail any call to Palette.
+		resp := newClusterProfileHarness(t, unitTestMockAPINegativeClient).update(cfg, state)
+		requireNoResourceDiags(t, resp.Diagnostics)
+		m, _, _ := decodeClusterProfile(t, h, resp.State.Raw)
+		assert.True(t, m.SkipDestroy.ValueBool())
+	})
+	t.Run("api error", func(t *testing.T) {
+		cfg := settledClusterProfileConfig(h)
+		cfg["description"] = strVal("new")
+		resp := newClusterProfileHarness(t, unitTestMockAPINegativeClient).update(cfg, state)
+		assert.True(t, resp.Diagnostics.HasError())
+	})
+}
+
+func TestClusterProfileDelete(t *testing.T) {
+	h := newClusterProfileHarness(t, unitTestMockAPIClient)
+	state := clusterProfileState(h, settledClusterProfileConfig(h))
+
+	requireNoResourceDiags(t, h.delete(state).Diagnostics)
+
+	t.Run("skip_destroy does not call Palette", func(t *testing.T) {
+		cfg := settledClusterProfileConfig(h)
+		cfg["skip_destroy"] = boolVal(true)
+		resp := newClusterProfileHarness(t, unitTestMockAPINegativeClient).delete(clusterProfileState(h, cfg))
+		requireNoResourceDiags(t, resp.Diagnostics)
+	})
+}
+
+// modifyPlan runs ModifyPlan with the config as the plan and the given state.
+func modifyClusterProfilePlan(t *testing.T, h *resourceHarness, cfg map[string]tftypes.Value, state tftypes.Value) *resource.ModifyPlanResponse {
+	t.Helper()
+	plan := h.plan(cfg)
+	req := resource.ModifyPlanRequest{
+		Config: tfsdk.Config{Schema: h.schema.Schema, Raw: h.value(cfg)},
+		Plan:   tfsdk.Plan{Schema: h.schema.Schema, Raw: plan},
+		State:  h.tfState(state),
+	}
+	resp := &resource.ModifyPlanResponse{Plan: req.Plan}
+	h.r.(resource.ResourceWithModifyPlan).ModifyPlan(context.Background(), req, resp)
+	return resp
+}
+
+func TestClusterProfileModifyPlan(t *testing.T) {
+	h := newClusterProfileHarness(t, nil)
+	settled := settledClusterProfileConfig(h)
+	state := clusterProfileState(h, settled)
+	bumped := func(skip bool) map[string]tftypes.Value {
+		cfg := settledClusterProfileConfig(h)
+		cfg["version"] = strVal("1.0.1")
+		cfg["skip_destroy"] = boolVal(skip)
+		return cfg
+	}
+
+	t.Run("without the flag nothing is checked", func(t *testing.T) {
+		resp := modifyClusterProfilePlan(t, h, bumped(false), state)
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.Empty(t, resp.RequiresReplace)
 	})
 
-	// API masks default_value for sensitive variables (e.g. "********"), regardless
-	// of what was actually configured -- matches the real Palette response shape.
-	pv := []*models.V1Variable{
-		{Name: StringPtr("tag"), DisplayName: "tag", Format: models.NewV1VariableFormat("version"), DefaultValue: "1.38.0", Required: true},
-		{Name: StringPtr("health"), DisplayName: "health", Format: models.NewV1VariableFormat("string"), DefaultValue: "********", Required: true, Immutable: true, Hidden: true, IsSensitive: true},
-	}
+	withImmutableFlag(t)
 
-	result, err := flattenProfileVariables(mockResourceData, pv)
-	assert.NoError(t, err)
-	assert.Len(t, result, 1)
-
-	vars := result[0].(map[string]interface{})["variable"].([]interface{})
-	assert.Len(t, vars, 2)
-
-	byName := make(map[string]map[string]interface{})
-	for _, v := range vars {
-		m := v.(map[string]interface{})
-		byName[String(m["name"].(*string))] = m
-	}
-
-	assert.Equal(t, "1.38.0", byName["tag"]["default_value"], "non-sensitive variable should reflect the API value as-is")
-	assert.Equal(t, "health", byName["health"]["default_value"], "sensitive variable's masked API value must not overwrite the prior real value")
-}
-
-func TestToClusterProfileVariablesInputTypeAndOptions(t *testing.T) {
-	// Test input_type and options (dropdown with options list)
-	mockResourceData := resourceClusterProfile().TestResourceData()
-	proVar := []interface{}{
-		map[string]interface{}{
-			"variable": []interface{}{
-				map[string]interface{}{
-					"name":          "env_var",
-					"display_name":  "Environment",
-					"format":        "string",
-					"description":   "Select environment",
-					"default_value": "dev",
-					"required":      true,
-					"immutable":     false,
-					"hidden":        false,
-					"is_sensitive":  false,
-					"input_type":    "dropdown",
-					"options": []interface{}{
-						map[string]interface{}{
-							"label":       "Development",
-							"value":       "dev",
-							"description": "Dev environment",
-							"default":     true,
-						},
-						map[string]interface{}{
-							"label":       "Production",
-							"value":       "prod",
-							"description": "Prod environment",
-							"default":     false,
-						},
-					},
-				},
-				map[string]interface{}{
-					"name":          "notes",
-					"display_name":  "Notes",
-					"format":        "string",
-					"description":   "Multiline notes",
-					"default_value": "",
-					"required":      false,
-					"immutable":     false,
-					"hidden":        false,
-					"is_sensitive":  false,
-					"input_type":    "multiline",
-				},
-			},
-		},
-	}
-	_ = mockResourceData.Set("cloud", "all")
-	_ = mockResourceData.Set("type", "add-on")
-	_ = mockResourceData.Set("profile_variables", proVar)
-
-	result, err := toClusterProfileVariables(mockResourceData)
-	assert.NoError(t, err)
-	assert.Len(t, result, 2)
-
-	// First variable: dropdown with options
-	assert.Equal(t, "env_var", *result[0].Name)
-	assert.NotNil(t, result[0].InputType)
-	assert.Equal(t, models.V1VariableInputTypeDropdown, *result[0].InputType)
-	assert.Len(t, result[0].Options, 2)
-	assert.Equal(t, "dev", *result[0].Options[0].Value)
-	assert.Equal(t, "Development", result[0].Options[0].Label)
-	assert.Equal(t, "Dev environment", result[0].Options[0].Description)
-	assert.True(t, result[0].Options[0].Default)
-	assert.Equal(t, "prod", *result[0].Options[1].Value)
-	assert.Equal(t, "Production", result[0].Options[1].Label)
-	assert.False(t, result[0].Options[1].Default)
-
-	// Second variable: multiline, no options
-	assert.Equal(t, "notes", *result[1].Name)
-	assert.NotNil(t, result[1].InputType)
-	assert.Equal(t, models.V1VariableInputTypeMultiline, *result[1].InputType)
-	assert.Nil(t, result[1].Options)
-}
-
-func TestFlattenProfileVariablesInputTypeAndOptions(t *testing.T) {
-	// Test flatten with input_type and options from API
-	mockResourceData := resourceClusterProfile().TestResourceData()
-	proVar := []interface{}{
-		map[string]interface{}{
-			"variable": []interface{}{
-				map[string]interface{}{
-					"name":         "env_var",
-					"display_name": "Environment",
-				},
-			},
-		},
-	}
-	_ = mockResourceData.Set("profile_variables", proVar)
-
-	pv := []*models.V1Variable{
-		{
-			Name:         StringPtr("env_var"),
-			DisplayName:  "Environment",
-			Description:  "Select env",
-			Format:       models.NewV1VariableFormat("string"),
-			DefaultValue: "dev",
-			InputType:    models.V1VariableInputTypeDropdown.Pointer(),
-			Options: []*models.V1VariableOption{
-				{Value: types.Ptr("dev"), Label: "Development", Description: "Dev", Default: true},
-				{Value: types.Ptr("prod"), Label: "Production", Description: "Prod", Default: false},
-			},
-		},
-	}
-
-	result, err := flattenProfileVariables(mockResourceData, pv)
-	assert.NoError(t, err)
-	assert.Len(t, result, 1)
-	outer := result[0].(map[string]interface{})
-	variables := outer["variable"].([]interface{})
-	assert.Len(t, variables, 1)
-	flat := variables[0].(map[string]interface{})
-	assert.Equal(t, "dropdown", flat["input_type"])
-	opts := flat["options"].([]interface{})
-	assert.Len(t, opts, 2)
-	opt0 := opts[0].(map[string]interface{})
-	assert.Equal(t, "dev", opt0["value"])
-	assert.Equal(t, "Development", opt0["label"])
-	assert.Equal(t, "Dev", opt0["description"])
-	assert.True(t, opt0["default"].(bool))
-	opt1 := opts[1].(map[string]interface{})
-	assert.Equal(t, "prod", opt1["value"])
-	assert.Equal(t, "Production", opt1["label"])
-	assert.False(t, opt1["default"].(bool))
-}
-
-func TestToClusterProfileVariablesRestrictionError(t *testing.T) {
-	mockResourceData := resourceClusterProfile().TestResourceData()
-	var proVar []interface{}
-	variables := map[string]interface{}{
-		"variable": []interface{}{
-			map[string]interface{}{
-				"default_value": "default_value_1",
-				"description":   "description_1",
-				"display_name":  "display_name_1",
-				"format":        "string",
-				"hidden":        false,
-				"immutable":     true,
-				"name":          "variable_name_1",
-				"regex":         "regex_1",
-				"required":      true,
-				"is_sensitive":  false,
-			},
-			map[string]interface{}{
-				"default_value": "default_value_2",
-				"description":   "description_2",
-				"display_name":  "display_name_2",
-				"format":        "integer",
-				"hidden":        true,
-				"immutable":     false,
-				"name":          "variable_name_2",
-				"regex":         "regex_2",
-				"required":      false,
-				"is_sensitive":  true,
-			},
-		},
-	}
-	proVar = append(proVar, variables)
-	_ = mockResourceData.Set("cloud", "all")
-	_ = mockResourceData.Set("type", "infra")
-	_ = mockResourceData.Set("profile_variables", proVar)
-	result, err := toClusterProfileVariables(mockResourceData)
-
-	// Assertions for valid profile variables
-	assert.NoError(t, err)
-	assert.Len(t, result, 2)
-
-	_ = mockResourceData.Set("cloud", "edge-native")
-	_ = mockResourceData.Set("type", "infra")
-	result, err = toClusterProfileVariables(mockResourceData)
-	assert.NoError(t, err)
-	assert.Len(t, result, 2)
-
-	_ = mockResourceData.Set("cloud", "aws")
-	_ = mockResourceData.Set("type", "add-on")
-	result, err = toClusterProfileVariables(mockResourceData)
-	assert.NoError(t, err)
-	assert.Len(t, result, 2)
-
-	_ = mockResourceData.Set("cloud", "all")
-	_ = mockResourceData.Set("type", "add-on")
-	result, err = toClusterProfileVariables(mockResourceData)
-	assert.NoError(t, err)
-	assert.Len(t, result, 2)
-
-	_ = mockResourceData.Set("cloud", "aws")
-	_ = mockResourceData.Set("type", "infra")
-	result, err = toClusterProfileVariables(mockResourceData)
-	assert.NoError(t, err)
-	assert.Len(t, result, 2)
-
-	_ = mockResourceData.Set("cloud", "edge-native")
-	_ = mockResourceData.Set("type", "add-on")
-	result, err = toClusterProfileVariables(mockResourceData)
-	assert.NoError(t, err)
-	assert.Len(t, result, 2)
-}
-
-func TestToClusterProfilePackCreate(t *testing.T) {
-	tests := []struct {
-		name          string
-		input         map[string]interface{}
-		expectedError string
-		expectedPack  *models.V1PackManifestEntity
-	}{
-		{
-			name: "Valid Spectro Pack",
-			input: map[string]interface{}{
-				"name":         "test-pack",
-				"type":         "spectro",
-				"tag":          "v1.0",
-				"uid":          "test-uid",
-				"registry_uid": "test-registry-uid",
-				"values":       "test-values",
-				"manifest":     []interface{}{},
-			},
-			expectedError: "",
-			expectedPack: &models.V1PackManifestEntity{
-				Name:        types.Ptr("test-pack"),
-				Tag:         "v1.0",
-				RegistryUID: "test-registry-uid",
-				UID:         "test-uid",
-				Type:        models.V1PackTypeSpectro.Pointer(),
-				Values:      "test-values",
-				Manifests:   []*models.V1ManifestInputEntity{},
-			},
-		},
-		{
-			name: "Spectro Pack Missing UID and registry_uid",
-			input: map[string]interface{}{
-				"name":     "test-pack",
-				"type":     "spectro",
-				"tag":      "v1.0",
-				"uid":      "",
-				"values":   "test-values",
-				"manifest": []interface{}{},
-			},
-			expectedError: "pack test-pack: either 'uid' must be provided, or all of the following fields must be specified for pack resolution: name, tag, registry_uid (or registry_name). Missing: registry_uid or registry_name",
-			expectedPack:  nil,
-		},
-		{
-			name: "Valid Manifest Pack with Default UID",
-			input: map[string]interface{}{
-				"name":   "test-manifest-pack",
-				"type":   "manifest",
-				"tag":    "",
-				"uid":    "",
-				"values": "test-values",
-				"manifest": []interface{}{
-					map[string]interface{}{
-						"content": "manifest-content",
-						"name":    "manifest-name",
-					},
-				},
-			},
-			expectedError: "",
-			expectedPack: &models.V1PackManifestEntity{
-				Name:        types.Ptr("test-manifest-pack"),
-				Tag:         "",
-				RegistryUID: "",
-				UID:         "spectro-manifest-pack",
-				Type:        models.V1PackTypeManifest.Pointer(),
-				Values:      "test-values",
-				Manifests: []*models.V1ManifestInputEntity{
-					{
-						Content: "manifest-content",
-						Name:    "manifest-name",
-					},
-				},
-			},
-		},
-		{
-			name: "Valid Manifest Pack with Provided UID",
-			input: map[string]interface{}{
-				"name":   "test-manifest-pack",
-				"type":   "manifest",
-				"tag":    "",
-				"uid":    "custom-uid",
-				"values": "test-values",
-				"manifest": []interface{}{
-					map[string]interface{}{
-						"content": "manifest-content",
-						"name":    "manifest-name",
-					},
-				},
-			},
-			expectedError: "",
-			expectedPack: &models.V1PackManifestEntity{
-				Name:        types.Ptr("test-manifest-pack"),
-				Tag:         "",
-				RegistryUID: "",
-				UID:         "custom-uid",
-				Type:        models.V1PackTypeManifest.Pointer(),
-				Values:      "test-values",
-				Manifests: []*models.V1ManifestInputEntity{
-					{
-						Content: "manifest-content",
-						Name:    "manifest-name",
-					},
-				},
-			},
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			// Call the function under test
-			actualPack, err := toClusterProfilePackCreate(tt.input)
-
-			// Check for errors
-			if tt.expectedError != "" {
-				assert.EqualError(t, err, tt.expectedError)
-			} else {
-				assert.NoError(t, err)
-				assert.Equal(t, tt.expectedPack, actualPack)
-			}
-		})
-	}
-}
-
-func prepareBaseClusterProfileTestData() *schema.ResourceData {
-	d := resourceClusterProfile().TestResourceData()
-	_ = d.Set("context", "project")
-	_ = d.Set("name", "test-cluster-profile")
-	_ = d.Set("version", "1.0.0")
-	_ = d.Set("description", "test unit-test")
-	_ = d.Set("cloud", "all")
-	_ = d.Set("type", "cluster")
-	var variables []interface{}
-	variables = append(variables,
-		map[string]interface{}{
-			"variable": []interface{}{map[string]interface{}{
-				"name":          "test_variable",
-				"display_name":  "Test Vat",
-				"format":        "string",
-				"description":   "test var description",
-				"default_value": "test",
-				"regex":         "*",
-				"required":      false,
-				"immutable":     false,
-				"is_sensitive":  false,
-				"hidden":        false,
-			},
-			},
-		},
-	)
-	_ = d.Set("profile_variables", variables)
-	_ = d.Set("pack", []interface{}{
-		map[string]interface{}{
-			"uid":          "test-pack-uid-1",
-			"type":         "spectro",
-			"name":         "k8",
-			"registry_uid": "test-pub-reg-uid",
-			"tag":          "test:test",
-			"values":       "test values",
-			"manifest": []interface{}{map[string]interface{}{
-				"uid":     "test-manifest-uid",
-				"name":    "test-manifest",
-				"content": "value content",
-			},
-			},
-		},
-		map[string]interface{}{
-			"uid":          "test-pack-uid-2",
-			"type":         "spectro",
-			"name":         "csi",
-			"registry_uid": "test-pub-reg-uid",
-			"tag":          "test:test",
-			"values":       "test values",
-			"manifest": []interface{}{map[string]interface{}{
-				"uid":     "test-manifest-uid",
-				"name":    "test-manifest",
-				"content": "value content",
-			},
-			},
-		},
-		map[string]interface{}{
-			"uid":          "test-pack-uid-3",
-			"type":         "spectro",
-			"name":         "cni",
-			"registry_uid": "test-pub-reg-uid",
-			"tag":          "test:test",
-			"values":       "test values",
-			"manifest": []interface{}{map[string]interface{}{
-				"uid":     "test-manifest-uid",
-				"name":    "test-manifest",
-				"content": "value content",
-			},
-			},
-		},
-		map[string]interface{}{
-			"uid":          "test-pack-uid-4",
-			"type":         "spectro",
-			"name":         "os",
-			"registry_uid": "test-pub-reg-uid",
-			"tag":          "test:test",
-			"values":       "test values",
-			"manifest": []interface{}{map[string]interface{}{
-				"uid":     "test-manifest-uid",
-				"name":    "test-manifest",
-				"content": "value content",
-			},
-			},
-		},
+	t.Run("a new version replaces the resource", func(t *testing.T) {
+		resp := modifyClusterProfilePlan(t, h, bumped(true), state)
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.Equal(t, path.Paths{path.Root("version")}, resp.RequiresReplace)
 	})
-	d.SetId("cluster-profile-1")
-	return d
+	t.Run("a new version needs skip_destroy", func(t *testing.T) {
+		resp := modifyClusterProfilePlan(t, h, bumped(false), state)
+		require.True(t, resp.Diagnostics.HasError())
+		assert.Contains(t, resp.Diagnostics.Errors()[0].Summary(), "require skip_destroy = true")
+	})
+	t.Run("a content change without a new version", func(t *testing.T) {
+		cfg := settledClusterProfileConfig(h)
+		cfg["description"] = strVal("changed")
+		resp := modifyClusterProfilePlan(t, h, cfg, state)
+		require.True(t, resp.Diagnostics.HasError())
+		summary := resp.Diagnostics.Errors()[0].Summary()
+		assert.Contains(t, summary, "cluster profile versions are immutable")
+		assert.Contains(t, summary, "[description]")
+		assert.Contains(t, summary, `"1.0.1"`)
+	})
+	t.Run("a change to the packs or the variables", func(t *testing.T) {
+		cfg := settledClusterProfileConfig(h)
+		cfg["pack"] = cpPacks(h, cpPack(h, "k8", map[string]tftypes.Value{
+			"uid": strVal("k8-uid"), "type": strVal("manifest"), "tag": strVal("1.0.0"), "values": strVal("other"),
+		}))
+		cfg["profile_variables"] = cpVariables(h, cpVariable(h, "v", nil))
+		cfg["name"] = strVal("other-name")
+		cfg["tags"] = setOfStrings("a:b")
+		resp := modifyClusterProfilePlan(t, h, cfg, state)
+		require.True(t, resp.Diagnostics.HasError())
+		summary := resp.Diagnostics.Errors()[0].Summary()
+		for _, field := range []string{"name", "tags", "pack", "profile_variables"} {
+			assert.Contains(t, summary, field)
+		}
+	})
+	t.Run("surrounding whitespace and defaults are not a change", func(t *testing.T) {
+		cfg := settledClusterProfileConfig(h)
+		cfg["pack"] = cpPacks(h, cpPack(h, "k8", map[string]tftypes.Value{
+			"uid": unknownString(), "type": strVal("manifest"), "tag": strVal("1.0.0"), "values": strVal("  {test-json:test}\n"),
+		}))
+		resp := modifyClusterProfilePlan(t, h, cfg, state)
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.Empty(t, resp.RequiresReplace)
+	})
+	t.Run("a new resource", func(t *testing.T) {
+		resp := modifyClusterProfilePlan(t, h, bumped(false), tftypes.NewValue(h.objType, nil))
+		requireNoResourceDiags(t, resp.Diagnostics)
+	})
+	t.Run("version hint", func(t *testing.T) {
+		assert.Equal(t, "1.2.4", bumpPatchHint("1.2.3"))
+		assert.Equal(t, "<next-version>", bumpPatchHint("1.2.beta"))
+		assert.Equal(t, "2", bumpPatchHint("1"))
+	})
 }
 
-func TestResourceClusterProfileCreate(t *testing.T) {
-	d := prepareBaseClusterProfileTestData()
-	var ctx context.Context
-	_ = d.Set("type", "add-on")
-	diags := resourceClusterProfileCreate(ctx, d, unitTestMockAPIClient)
-	assert.Empty(t, diags)
-	assert.Equal(t, "cluster-profile-1", d.Id())
-}
+func TestClusterProfilePlanModifiers(t *testing.T) {
+	h := newClusterProfileHarness(t, nil)
+	ctx := context.Background()
+	state := clusterProfileState(h, settledClusterProfileConfig(h))
 
-func TestResourceClusterProfileCreateError(t *testing.T) {
-	d := prepareBaseClusterProfileTestData()
-	var ctx context.Context
-	diags := resourceClusterProfileCreate(ctx, d, unitTestMockAPINegativeClient)
-	assert.NotEmpty(t, diags)
-}
+	uid := func(cfg map[string]tftypes.Value, configValue types.String) types.String {
+		req := planmodifier.StringRequest{
+			Path:        path.Root("pack").AtListIndex(0).AtName("uid"),
+			Plan:        tfsdk.Plan{Schema: h.schema.Schema, Raw: h.plan(cfg)},
+			State:       h.tfState(state),
+			ConfigValue: configValue,
+			StateValue:  types.StringValue("k8-uid"), PlanValue: types.StringUnknown(),
+		}
+		resp := &planmodifier.StringResponse{PlanValue: req.PlanValue}
+		keepPackUIDOfSamePack{}.PlanModifyString(ctx, req, resp)
+		return resp.PlanValue
+	}
 
-func TestResourceClusterProfileRead(t *testing.T) {
-	d := prepareBaseClusterProfileTestData()
-	var ctx context.Context
-	diags := resourceClusterProfileRead(ctx, d, unitTestMockAPIClient)
-	assert.Empty(t, diags)
-	assert.Equal(t, "cluster-profile-1", d.Id())
-}
+	unchanged := settledClusterProfileConfig(h)
+	assert.Equal(t, "k8-uid", uid(unchanged, types.StringNull()).ValueString())
+	assert.True(t, uid(unchanged, types.StringValue("set")).IsUnknown(), "a uid the configuration sets is not touched")
 
-func TestResourceClusterProfileUpdate(t *testing.T) {
-	d := prepareBaseClusterProfileTestData()
-	var ctx context.Context
-	diags := resourceClusterProfileUpdate(ctx, d, unitTestMockAPIClient)
-	assert.Empty(t, diags)
-	assert.Equal(t, "cluster-profile-1", d.Id())
-}
+	for field, value := range map[string]string{"tag": "2.0.0", "registry_uid": "other", "type": "helm", "name": "other"} {
+		changed := settledClusterProfileConfig(h)
+		changed["pack"] = cpPacks(h, cpPack(h, "k8", map[string]tftypes.Value{
+			"uid": unknownString(), "type": strVal("manifest"), "tag": strVal("1.0.0"), "values": strVal("v"),
+		}))
+		pack := cpPack(h, "k8", map[string]tftypes.Value{"uid": unknownString(), "type": strVal("manifest"), "tag": strVal("1.0.0")})
+		pack[field] = strVal(value)
+		changed["pack"] = cpPacks(h, pack)
+		assert.True(t, uid(changed, types.StringNull()).IsUnknown(), field)
+	}
 
-func TestResourceClusterProfileDelete(t *testing.T) {
-	d := prepareBaseClusterProfileTestData()
-	var ctx context.Context
-	diags := resourceClusterProfileDelete(ctx, d, unitTestMockAPIClient)
-	assert.Empty(t, diags)
+	// The default flag of an option.
+	cfg := settledClusterProfileConfig(h)
+	option := func(value string) map[string]tftypes.Value {
+		return map[string]tftypes.Value{"label": strVal("L"), "value": strVal(value), "default": unknownBool()}
+	}
+	cfg["profile_variables"] = cpVariables(h, cpVariable(h, "size", map[string]tftypes.Value{"options": cpOptions(h, option("s"))}))
+	stateCfg := settledClusterProfileConfig(h)
+	stateCfg["profile_variables"] = cpVariables(h, cpVariable(h, "size", map[string]tftypes.Value{
+		"options": cpOptions(h, map[string]tftypes.Value{"label": strVal("L"), "value": strVal("s"), "default": boolVal(true)}),
+	}))
+	optionState := clusterProfileState(h, stateCfg)
+	def := func(cfg map[string]tftypes.Value) types.Bool {
+		req := planmodifier.BoolRequest{
+			Path:       path.Root("profile_variables").AtListIndex(0).AtName("variable").AtListIndex(0).AtName("options").AtListIndex(0).AtName("default"),
+			Plan:       tfsdk.Plan{Schema: h.schema.Schema, Raw: h.plan(cfg)},
+			State:      h.tfState(optionState),
+			StateValue: types.BoolValue(true), PlanValue: types.BoolUnknown(),
+		}
+		resp := &planmodifier.BoolResponse{PlanValue: req.PlanValue}
+		keepOptionDefaultOfSameOption{}.PlanModifyBool(ctx, req, resp)
+		return resp.PlanValue
+	}
+	assert.True(t, def(cfg).ValueBool())
+	cfg["profile_variables"] = cpVariables(h, cpVariable(h, "size", map[string]tftypes.Value{"options": cpOptions(h, option("m"))}))
+	assert.True(t, def(cfg).IsUnknown())
+	cfg["profile_variables"] = cpVariables(h, cpVariable(h, "other", map[string]tftypes.Value{"options": cpOptions(h, option("s"))}))
+	assert.True(t, def(cfg).IsUnknown())
+
+	for _, d := range []interface {
+		Description(context.Context) string
+		MarkdownDescription(context.Context) string
+	}{keepPackUIDOfSamePack{}, keepOptionDefaultOfSameOption{}} {
+		assert.NotEmpty(t, d.Description(ctx))
+		assert.NotEmpty(t, d.MarkdownDescription(ctx))
+	}
 }
 
 func TestValidatePackUIDOrResolutionFields(t *testing.T) {
@@ -831,632 +683,3 @@ func TestResolvePackUID(t *testing.T) {
 // prepareClusterProfileWithVersionChange creates ResourceData with a state+diff
 // so that HasChange("version") returns true. Additional field changes can be
 // injected via the extraDiffAttrs map.
-func prepareClusterProfileWithVersionChange(oldVersion, newVersion, profileName string, extraDiffAttrs map[string]*terraform.ResourceAttrDiff) *schema.ResourceData {
-	state := &terraform.InstanceState{
-		ID: "cluster-profile-1",
-		Attributes: map[string]string{
-			"name":                profileName,
-			"version":             oldVersion,
-			"context":             "project",
-			"description":         "old description",
-			"cloud":               "all",
-			"type":                "add-on",
-			"tags.#":              "0",
-			"pack.#":              "0",
-			"profile_variables.#": "0",
-		},
-	}
-
-	diffAttrs := map[string]*terraform.ResourceAttrDiff{
-		"version": {
-			Old: oldVersion,
-			New: newVersion,
-		},
-	}
-	for k, v := range extraDiffAttrs {
-		diffAttrs[k] = v
-	}
-
-	diff := &terraform.InstanceDiff{
-		Attributes: diffAttrs,
-	}
-
-	d, _ := schema.InternalMap(resourceClusterProfile().Schema).Data(state, diff)
-	return d
-}
-
-// TestResourceClusterProfileUpdateVersionNoFlag tests that without the
-// immutable-clusterprofiles feature flag, version changes fall through to the
-// legacy in-place update path (UpdateClusterProfile / PUT) instead of triggering
-// a Create-path clone. The Terraform id stays stable because no replacement is
-// planned.
-//
-// Note: this is the backward-compat path. When the flag IS enabled, version
-// changes never reach Update at all -- CustomizeDiff marks them as ForceNew, so
-// Terraform plans a replacement and the new version is produced by the Create
-// function (see TestResourceClusterProfileCreate_ImmutableClusterprofiles_*).
-func TestResourceClusterProfileUpdateVersionNoFlag(t *testing.T) {
-	orig := ProviderFeaturePreview
-	defer func() { ProviderFeaturePreview = orig }()
-	ProviderFeaturePreview = map[string]bool{}
-
-	d := prepareClusterProfileWithVersionChange("1.0.0", "2.0.0", "nonexistent-profile", nil)
-	var ctx context.Context
-
-	diags := resourceClusterProfileUpdate(ctx, d, unitTestMockAPIClient)
-	assert.Empty(t, diags)
-	// Without the flag, version change should NOT clone -- it falls through
-	// to the legacy update-in-place path and the Terraform id stays stable.
-	assert.Equal(t, "cluster-profile-1", d.Id())
-}
-
-// TestResourceClusterProfileCreateAdoptExisting verifies the SDK v2
-// adopt-on-create pattern: when Create fails because the profile already
-// exists in Palette (e.g. another root module created it, or it was created
-// via the UI) AND the immutable-clusterprofiles flag is enabled, the function
-// adopts the existing UID into Terraform state instead of returning an error.
-func TestResourceClusterProfileCreateAdoptExisting(t *testing.T) {
-	orig := ProviderFeaturePreview
-	defer func() { ProviderFeaturePreview = orig }()
-	ProviderFeaturePreview = map[string]bool{"immutable-clusterprofiles": true}
-
-	d := prepareBaseClusterProfileTestData()
-	// Use name+version matching mock metadata → adopt path
-	_ = d.Set("name", "test-cluster-profile-1")
-	_ = d.Set("version", "1.0.0")
-	_ = d.Set("type", "add-on")
-	var ctx context.Context
-	diags := resourceClusterProfileCreate(ctx, d, unitTestMockAPIClient)
-	assert.Empty(t, diags)
-	// Should have adopted the existing UID from the mock metadata.
-	assert.Equal(t, "cluster-profile-import-1", d.Id())
-}
-
-// TestResourceClusterProfileCreateNoAdoptWithoutFlag verifies that when the
-// immutable-clusterprofiles feature flag is OFF, a Create failure returns the
-// error instead of trying to adopt an existing profile. This preserves the
-// legacy "create is not idempotent" behavior for users who haven't opted into
-// the new flag.
-func TestResourceClusterProfileCreateNoAdoptWithoutFlag(t *testing.T) {
-	orig := ProviderFeaturePreview
-	defer func() { ProviderFeaturePreview = orig }()
-	ProviderFeaturePreview = map[string]bool{}
-
-	d := prepareBaseClusterProfileTestData()
-	_ = d.Set("name", "test-cluster-profile-1")
-	_ = d.Set("version", "1.0.0")
-	_ = d.Set("type", "add-on")
-	var ctx context.Context
-	// On the negative client, create fails. Without the flag, it should
-	// return the error instead of trying to adopt.
-	diags := resourceClusterProfileCreate(ctx, d, unitTestMockAPINegativeClient)
-	assert.NotEmpty(t, diags)
-}
-
-// TestResourceClusterProfileSchema_HasSkipDestroy verifies that the new
-// skip_destroy schema field is present with the expected type and default.
-// This field is part of the standard Terraform Plugin SDK v2 immutable-versioned
-// resource pattern -- it gates whether Delete actually calls the API or just
-// removes the resource from Terraform state.
-func TestResourceClusterProfileSchema_HasSkipDestroy(t *testing.T) {
-	r := resourceClusterProfile()
-	field, ok := r.Schema["skip_destroy"]
-	assert.True(t, ok, "skip_destroy field must be present on the cluster_profile schema")
-	assert.NotNil(t, field)
-	assert.Equal(t, schema.TypeBool, field.Type)
-	assert.True(t, field.Optional)
-	assert.Equal(t, false, field.Default, "skip_destroy must default to false for backward compatibility")
-}
-
-// TestResourceClusterProfileSchema_NoCurrentUid verifies that the current_uid
-// field was removed as part of the consolidation. It was only useful as a
-// workaround for the stale-output bug on the clone-on-version-change path,
-// which no longer exists.
-func TestResourceClusterProfileSchema_NoCurrentUid(t *testing.T) {
-	r := resourceClusterProfile()
-	_, ok := r.Schema["current_uid"]
-	assert.False(t, ok, "current_uid field must not be present; it was removed when clone-on-version-change was consolidated into immutable-clusterprofiles")
-}
-
-// TestResourceClusterProfileSchema_CustomizeDiffRegistered verifies that the
-// CustomizeDiff hook is wired up on the resource. CustomizeDiff is what marks
-// the version field as ForceNew when the immutable-clusterprofiles feature
-// flag is enabled.
-func TestResourceClusterProfileSchema_CustomizeDiffRegistered(t *testing.T) {
-	r := resourceClusterProfile()
-	assert.NotNil(t, r.CustomizeDiff, "CustomizeDiff must be registered to gate ForceNew on version under immutable-clusterprofiles")
-}
-
-// customizeDiffFixture drives Resource.Diff (which runs the registered
-// CustomizeDiff function internally) with a version bump on an existing
-// resource. skipDestroyInConfig controls whether the user's HCL sets
-// skip_destroy = true, which is what the CustomizeDiff plan-time validation
-// checks for.
-func customizeDiffFixture(oldVersion, newVersion string, skipDestroyInConfig bool) (*terraform.InstanceDiff, error) {
-	r := resourceClusterProfile()
-	state := &terraform.InstanceState{
-		ID: "cluster-profile-1",
-		Attributes: map[string]string{
-			"name":                "example-addon",
-			"version":             oldVersion,
-			"context":             "project",
-			"description":         "",
-			"cloud":               "all",
-			"type":                "add-on",
-			"skip_destroy":        "false",
-			"tags.#":              "0",
-			"pack.#":              "0",
-			"profile_variables.#": "0",
-		},
-	}
-	cfg := map[string]interface{}{
-		"name":         "example-addon",
-		"version":      newVersion,
-		"context":      "project",
-		"cloud":        "all",
-		"type":         "add-on",
-		"skip_destroy": skipDestroyInConfig,
-	}
-	return r.Diff(context.Background(), state, terraform.NewResourceConfigRaw(cfg), unitTestMockAPIClient)
-}
-
-// TestResourceClusterProfileCustomizeDiff_VersionBump_MissingSkipDestroy
-// verifies that when the immutable-clusterprofiles flag is enabled and the
-// user bumps the version without setting skip_destroy = true, plan fails with
-// a clear error that tells the user which knobs to add. This is the guardrail
-// against the common mistake of enabling the flag but forgetting the companion
-// SDK v2 pattern attributes.
-func TestResourceClusterProfileCustomizeDiff_VersionBump_MissingSkipDestroy(t *testing.T) {
-	orig := ProviderFeaturePreview
-	defer func() { ProviderFeaturePreview = orig }()
-	ProviderFeaturePreview = map[string]bool{"immutable-clusterprofiles": true}
-
-	_, err := customizeDiffFixture("1.0.0", "1.1.0", false)
-	assert.Error(t, err, "plan must error when version changes under the flag without skip_destroy = true")
-	assert.Contains(t, err.Error(), "skip_destroy = true")
-	assert.Contains(t, err.Error(), "create_before_destroy = true")
-	assert.Contains(t, err.Error(), "aws_lambda_layer_version")
-}
-
-// TestResourceClusterProfileCustomizeDiff_VersionBump_WithSkipDestroy
-// verifies that when skip_destroy is set, plan succeeds and the version change
-// is marked as a replacement (ForceNew). This is the intended happy path under
-// the immutable-clusterprofiles flag.
-func TestResourceClusterProfileCustomizeDiff_VersionBump_WithSkipDestroy(t *testing.T) {
-	orig := ProviderFeaturePreview
-	defer func() { ProviderFeaturePreview = orig }()
-	ProviderFeaturePreview = map[string]bool{"immutable-clusterprofiles": true}
-
-	diff, err := customizeDiffFixture("1.0.0", "1.1.0", true)
-	assert.NoError(t, err)
-	assert.NotNil(t, diff)
-	versionAttr, ok := diff.Attributes["version"]
-	assert.True(t, ok, "version attribute should be in diff")
-	assert.True(t, versionAttr.RequiresNew, "version change must be marked ForceNew under the flag")
-}
-
-// TestResourceClusterProfileCustomizeDiff_VersionBump_FlagOff verifies that
-// without the immutable-clusterprofiles flag, the CustomizeDiff validation is
-// bypassed entirely and version changes behave like any other in-place update
-// -- no ForceNew, no skip_destroy requirement. This is the backward-compat path.
-func TestResourceClusterProfileCustomizeDiff_VersionBump_FlagOff(t *testing.T) {
-	orig := ProviderFeaturePreview
-	defer func() { ProviderFeaturePreview = orig }()
-	ProviderFeaturePreview = map[string]bool{}
-
-	diff, err := customizeDiffFixture("1.0.0", "1.1.0", false)
-	assert.NoError(t, err, "without the flag, version changes must not require skip_destroy")
-	assert.NotNil(t, diff)
-	if versionAttr, ok := diff.Attributes["version"]; ok {
-		assert.False(t, versionAttr.RequiresNew, "without the flag, version must not be ForceNew")
-	}
-}
-
-// customizeDiffContentChangeFixture drives Resource.Diff with a content change
-// (description field) on an existing resource while keeping the version field
-// the same. Used by the content-change-without-version-bump CustomizeDiff tests.
-func customizeDiffContentChangeFixture(oldDescription, newDescription string) (*terraform.InstanceDiff, error) {
-	r := resourceClusterProfile()
-	state := &terraform.InstanceState{
-		ID: "cluster-profile-1",
-		Attributes: map[string]string{
-			"name":                "example-addon",
-			"version":             "1.0.0",
-			"context":             "project",
-			"description":         oldDescription,
-			"cloud":               "all",
-			"type":                "add-on",
-			"skip_destroy":        "true",
-			"tags.#":              "0",
-			"pack.#":              "0",
-			"profile_variables.#": "0",
-		},
-	}
-	cfg := map[string]interface{}{
-		"name":         "example-addon",
-		"version":      "1.0.0",
-		"context":      "project",
-		"description":  newDescription,
-		"cloud":        "all",
-		"type":         "add-on",
-		"skip_destroy": true,
-	}
-	return r.Diff(context.Background(), state, terraform.NewResourceConfigRaw(cfg), unitTestMockAPIClient)
-}
-
-// TestResourceClusterProfileCustomizeDiff_ContentChange_WithoutVersionBump_UnderFlag
-// verifies that when immutable-clusterprofiles is enabled and the user mutates
-// any content field (description, pack, tags, etc.) WITHOUT bumping the version,
-// plan fails at CustomizeDiff time with a clear error telling them to bump the
-// version field.
-//
-// This is the guardrail against the "silent mutation" class of bug: without
-// this check, the legacy Update path would happily send a PUT to Palette and
-// the supposedly-immutable v1.0.0 would have its content mutated in place,
-// defeating the whole point of the feature flag. Caught empirically during
-// end-to-end demo walkthrough on 2026-04-08.
-func TestResourceClusterProfileCustomizeDiff_ContentChange_WithoutVersionBump_UnderFlag(t *testing.T) {
-	orig := ProviderFeaturePreview
-	defer func() { ProviderFeaturePreview = orig }()
-	ProviderFeaturePreview = map[string]bool{"immutable-clusterprofiles": true}
-
-	_, err := customizeDiffContentChangeFixture("original description", "mutated description")
-	assert.Error(t, err, "plan must error when content fields change under the flag without a version bump")
-	assert.Contains(t, err.Error(), "immutable-clusterprofiles")
-	assert.Contains(t, err.Error(), "description")
-	assert.Contains(t, err.Error(), "version bump")
-	assert.Contains(t, err.Error(), "1.0.0")
-}
-
-// TestResourceClusterProfileCustomizeDiff_ContentChange_WithoutVersionBump_FlagOff
-// verifies that without the flag, content changes without a version bump are
-// allowed through the legacy in-place update path. This is the backward-compat
-// behavior -- users who haven't opted into immutability can still patch their
-// cluster profiles in place (the destructive PUT path the provider always had).
-func TestResourceClusterProfileCustomizeDiff_ContentChange_WithoutVersionBump_FlagOff(t *testing.T) {
-	orig := ProviderFeaturePreview
-	defer func() { ProviderFeaturePreview = orig }()
-	ProviderFeaturePreview = map[string]bool{}
-
-	diff, err := customizeDiffContentChangeFixture("original description", "mutated description")
-	assert.NoError(t, err, "without the flag, content changes must not be blocked at plan time")
-	assert.NotNil(t, diff)
-	// Description should be in the diff as a normal update, not a replacement.
-	if descAttr, ok := diff.Attributes["description"]; ok {
-		assert.False(t, descAttr.RequiresNew, "without the flag, description changes must not force replacement")
-	}
-}
-
-// TestResourceClusterProfileCustomizeDiff_NoChanges_UnderFlag verifies the
-// baseline: when the flag is on and nothing has changed (re-apply of the same
-// config), CustomizeDiff returns nil without error. Guards against accidentally
-// erroring on no-op applies.
-func TestResourceClusterProfileCustomizeDiff_NoChanges_UnderFlag(t *testing.T) {
-	orig := ProviderFeaturePreview
-	defer func() { ProviderFeaturePreview = orig }()
-	ProviderFeaturePreview = map[string]bool{"immutable-clusterprofiles": true}
-
-	// Same description on both sides -- no change.
-	_, err := customizeDiffContentChangeFixture("same description", "same description")
-	assert.NoError(t, err, "no-op applies under the flag must not error")
-}
-
-// customizeDiffPackFixture drives Resource.Diff with a single-element pack
-// list on both sides. It models the exact false-positive scenario reported
-// in the pack-drift bug: state carries API-normalized values (a trailing
-// newline on `values`, a Computed `uid`) while the user's HCL didn't touch
-// the resource at all.
-//
-// stateValues/newValues let a test simulate the drift shape (trailing
-// whitespace, defaulted type, etc.) or a real user edit (semantically
-// different `values` content). packCountInConfig controls how many pack
-// elements the config declares -- setting it to 0 or 2 while state has 1
-// simulates a real pack add/remove.
-func customizeDiffPackFixture(stateValues, newValues string, packCountInConfig int) (*terraform.InstanceDiff, error) {
-	r := resourceClusterProfile()
-	state := &terraform.InstanceState{
-		ID: "cluster-profile-1",
-		Attributes: map[string]string{
-			"name":                 "example-addon",
-			"version":              "1.0.0",
-			"context":              "project",
-			"description":          "",
-			"cloud":                "all",
-			"type":                 "add-on",
-			"skip_destroy":         "true",
-			"tags.#":               "0",
-			"profile_variables.#":  "0",
-			"pack.#":               "1",
-			"pack.0.uid":           "abc123",
-			"pack.0.name":          "argo-cd",
-			"pack.0.tag":           "9.6.0",
-			"pack.0.type":          "oci",
-			"pack.0.values":        stateValues,
-			"pack.0.registry_uid":  "",
-			"pack.0.registry_name": "",
-			"pack.0.manifest.#":    "0",
-		},
-	}
-	cfg := map[string]interface{}{
-		"name":         "example-addon",
-		"version":      "1.0.0",
-		"context":      "project",
-		"cloud":        "all",
-		"type":         "add-on",
-		"skip_destroy": true,
-	}
-	packs := make([]interface{}, 0, packCountInConfig)
-	for i := 0; i < packCountInConfig; i++ {
-		packs = append(packs, map[string]interface{}{
-			// uid deliberately omitted -- user config never sets the Computed uid.
-			"name":   "argo-cd",
-			"tag":    "9.6.0",
-			"type":   "oci",
-			"values": newValues,
-		})
-	}
-	if len(packs) > 0 {
-		cfg["pack"] = packs
-	}
-	return r.Diff(context.Background(), state, terraform.NewResourceConfigRaw(cfg), unitTestMockAPIClient)
-}
-
-// TestResourceClusterProfileCustomizeDiff_NoOpRefresh_WithPack_UnderFlag
-// reproduces the pack-drift false-positive: state has a Computed `uid` and
-// a trailing newline on `values` (both API-side, not user-authored), config
-// has neither. A plain `terraform plan` right after a successful `apply`
-// must return no error -- the flag's guardrail should only fire on real
-// content edits.
-func TestResourceClusterProfileCustomizeDiff_NoOpRefresh_WithPack_UnderFlag(t *testing.T) {
-	orig := ProviderFeaturePreview
-	defer func() { ProviderFeaturePreview = orig }()
-	ProviderFeaturePreview = map[string]bool{"immutable-clusterprofiles": true}
-
-	// State value has trailing newline (API-normalized form). Config value
-	// doesn't (user HCL form). The existing DiffSuppressFunc on pack.values
-	// trims whitespace so this is a semantic no-op -- CustomizeDiff must
-	// agree.
-	_, err := customizeDiffPackFixture(
-		"argocd:\n  version: 9.6.0\n",
-		"argocd:\n  version: 9.6.0",
-		1,
-	)
-	assert.NoError(t, err, "no-op refresh with API-normalized pack drift must not trip the immutability guardrail")
-}
-
-// TestResourceClusterProfileCustomizeDiff_RealPackValuesEdit_UnderFlag
-// guards against over-suppressing: if the user genuinely edits pack.values,
-// the guardrail must still fire and mention `pack` in the diagnostic.
-func TestResourceClusterProfileCustomizeDiff_RealPackValuesEdit_UnderFlag(t *testing.T) {
-	orig := ProviderFeaturePreview
-	defer func() { ProviderFeaturePreview = orig }()
-	ProviderFeaturePreview = map[string]bool{"immutable-clusterprofiles": true}
-
-	// Not just whitespace -- the payload semantics change.
-	_, err := customizeDiffPackFixture(
-		"argocd:\n  version: 9.6.0",
-		"argocd:\n  version: 9.7.0",
-		1,
-	)
-	assert.Error(t, err, "a real pack.values edit must still trip the immutability guardrail")
-	assert.Contains(t, err.Error(), "immutable-clusterprofiles")
-	assert.Contains(t, err.Error(), "pack")
-	assert.Contains(t, err.Error(), "1.0.0")
-}
-
-// TestResourceClusterProfileCustomizeDiff_PackAdded_UnderFlag guards the
-// length arm of the semantic compare: adding a pack element without a
-// version bump is a real content change and must still error.
-func TestResourceClusterProfileCustomizeDiff_PackAdded_UnderFlag(t *testing.T) {
-	orig := ProviderFeaturePreview
-	defer func() { ProviderFeaturePreview = orig }()
-	ProviderFeaturePreview = map[string]bool{"immutable-clusterprofiles": true}
-
-	// State has 1 pack (from fixture), config has 2.
-	_, err := customizeDiffPackFixture(
-		"argocd:\n  version: 9.6.0",
-		"argocd:\n  version: 9.6.0",
-		2,
-	)
-	assert.Error(t, err, "adding a pack element under the flag must trip the immutability guardrail")
-	assert.Contains(t, err.Error(), "pack")
-}
-
-// TestResourceClusterProfileCustomizeDiff_PackRemoved_UnderFlag covers the
-// symmetric case: removing a pack element without a version bump must also
-// error.
-func TestResourceClusterProfileCustomizeDiff_PackRemoved_UnderFlag(t *testing.T) {
-	orig := ProviderFeaturePreview
-	defer func() { ProviderFeaturePreview = orig }()
-	ProviderFeaturePreview = map[string]bool{"immutable-clusterprofiles": true}
-
-	_, err := customizeDiffPackFixture(
-		"argocd:\n  version: 9.6.0",
-		"argocd:\n  version: 9.6.0",
-		0,
-	)
-	assert.Error(t, err, "removing a pack element under the flag must trip the immutability guardrail")
-	assert.Contains(t, err.Error(), "pack")
-}
-
-// TestResourceClusterProfileDelete_SkipDestroy verifies that when
-// skip_destroy=true, the Delete function returns successfully without calling
-// the Palette delete API. This is the SDK v2 preservation pattern for
-// immutable-versioned resources: replacement lifecycles remove the old
-// resource from Terraform state via Delete, and skip_destroy makes that a
-// no-op so the underlying versioned object stays in the upstream system.
-func TestResourceClusterProfileDelete_SkipDestroy(t *testing.T) {
-	d := prepareBaseClusterProfileTestData()
-	d.SetId("some-uid-that-does-not-exist-in-mock")
-	_ = d.Set("skip_destroy", true)
-	_ = d.Set("context", "project")
-	var ctx context.Context
-
-	// Delete against the negative (failing) client -- if skip_destroy is
-	// honored, we never call the API, so the negative client's failure
-	// path doesn't trigger.
-	diags := resourceClusterProfileDelete(ctx, d, unitTestMockAPINegativeClient)
-	assert.Empty(t, diags, "skip_destroy=true should bypass the API call entirely, so negative-client failures should not surface")
-}
-
-// TestResourceClusterProfileDelete_NormalDestroy verifies that when
-// skip_destroy is false (the default), Delete calls the Palette delete API.
-// This preserves the legacy behavior for users who don't opt into the new
-// immutable lifecycle.
-func TestResourceClusterProfileDelete_NormalDestroy(t *testing.T) {
-	d := prepareBaseClusterProfileTestData()
-	d.SetId("test-cluster-profile-1")
-	_ = d.Set("skip_destroy", false)
-	_ = d.Set("context", "project")
-	var ctx context.Context
-
-	// The mock client's delete endpoint returns success for known UIDs.
-	diags := resourceClusterProfileDelete(ctx, d, unitTestMockAPIClient)
-	assert.Empty(t, diags)
-}
-
-// TestResourceClusterProfileCreate_ImmutableCloneUpdatesVariables verifies that
-// the immutable version-bump Create path (clone + overwrite) syncs
-// profile_variables from HCL via PATCH/PUT before pack update.
-func TestResourceClusterProfileCreate_ImmutableCloneUpdatesVariables(t *testing.T) {
-	orig := ProviderFeaturePreview
-	defer func() { ProviderFeaturePreview = orig }()
-	ProviderFeaturePreview = map[string]bool{"immutable-clusterprofiles": true}
-
-	d := prepareBaseClusterProfileTestData()
-	_ = d.Set("name", "test-cluster-profile-1")
-	_ = d.Set("version", "2.0.0")
-	_ = d.Set("type", "add-on")
-
-	var ctx context.Context
-	diags := resourceClusterProfileCreate(ctx, d, unitTestMockAPIClient)
-	assert.Empty(t, diags)
-	assert.Equal(t, "cloned-profile-uid", d.Id())
-}
-
-func TestAddNewProfileVariablesFromConfigNewVariable(t *testing.T) {
-	t.Parallel()
-
-	d := prepareBaseClusterProfileTestData()
-	c := getV1ClientWithResourceContext(unitTestMockAPIClient, "project")
-
-	// Mock GET /variables returns empty; new variables from HCL are registered via PATCH.
-	assert.NoError(t, addNewProfileVariablesFromConfig(d, c, "cloned-profile-uid"))
-}
-
-func TestPruneProfileVariablesToConfig(t *testing.T) {
-	t.Parallel()
-
-	d := prepareBaseClusterProfileTestData()
-	c := getV1ClientWithResourceContext(unitTestMockAPIClient, "project")
-
-	// Mock GET /variables returns empty; the desired set from HCL is applied via PUT.
-	assert.NoError(t, pruneProfileVariablesToConfig(d, c, "cloned-profile-uid"))
-}
-
-// TestFindAnyExistingProfileVersionUID_Found verifies that the helper finds
-// an existing profile by name via the SDK's GetClusterProfiles listing endpoint.
-// This helper is used by the immutable-clusterprofiles Create path to discover
-// a clone source for a new version of an existing lineage.
-func TestFindAnyExistingProfileVersionUID_Found(t *testing.T) {
-	c := getV1ClientWithResourceContext(unitTestMockAPIClient, "project")
-	// The mock metadata includes "test-cluster-profile-1" with a known stable UID.
-	uid, err := findAnyExistingProfileVersionUID(c, "test-cluster-profile-1")
-	assert.NoError(t, err)
-	assert.NotEmpty(t, uid, "expected to find an existing UID for test-cluster-profile-1 in the mock metadata")
-}
-
-// TestFindAnyExistingProfileVersionUID_NotFound verifies that the helper
-// returns an empty string (not an error) when no profile with the given name
-// exists. The empty-string-no-error return is what the Create path uses to
-// decide between "clone from existing lineage" and "create the very first
-// version from scratch".
-func TestFindAnyExistingProfileVersionUID_NotFound(t *testing.T) {
-	c := getV1ClientWithResourceContext(unitTestMockAPIClient, "project")
-	uid, err := findAnyExistingProfileVersionUID(c, "this-profile-definitely-does-not-exist-in-the-mock")
-	assert.NoError(t, err, "not-found should return an empty string without an error")
-	assert.Empty(t, uid)
-}
-
-// TestCanonicalizeProfileVariable covers the default-fallback branches
-// (empty format -> "string", empty input_type -> "text") plus a fully
-// populated input passing through canonicalString/canonicalBool/
-// canonicalizeVariableOptions unchanged.
-func TestCanonicalizeProfileVariable(t *testing.T) {
-	t.Run("empty format and input_type fall back to defaults", func(t *testing.T) {
-		got := canonicalizeProfileVariable(map[string]interface{}{
-			"name": "var1",
-		})
-		assert.Equal(t, "string", got["format"])
-		assert.Equal(t, "text", got["input_type"])
-		assert.Equal(t, "var1", got["name"])
-		assert.Equal(t, false, got["required"])
-		assert.Nil(t, got["options"])
-	})
-
-	t.Run("explicit format and input_type are preserved", func(t *testing.T) {
-		got := canonicalizeProfileVariable(map[string]interface{}{
-			"name":          "var2",
-			"display_name":  "Var 2",
-			"description":   "desc",
-			"format":        "number",
-			"default_value": "5",
-			"regex":         "^[0-9]+$",
-			"required":      true,
-			"immutable":     true,
-			"hidden":        true,
-			"is_sensitive":  true,
-			"input_type":    "dropdown",
-			"options": []interface{}{
-				map[string]interface{}{"label": "L1", "value": "V1", "description": "D1"},
-			},
-		})
-		assert.Equal(t, "number", got["format"])
-		assert.Equal(t, "dropdown", got["input_type"])
-		assert.Equal(t, true, got["required"])
-		assert.Equal(t, true, got["immutable"])
-		assert.Equal(t, true, got["hidden"])
-		assert.Equal(t, true, got["is_sensitive"])
-		assert.Equal(t, []map[string]interface{}{
-			{"label": "L1", "value": "V1", "description": "D1"},
-		}, got["options"])
-	})
-}
-
-// TestCanonicalizeVariableOptions covers the type-assertion guard (non-
-// []interface{} input returns nil) and the happy path where valid items
-// pass through with only description/label/value (the Computed "default"
-// field is deliberately excluded).
-func TestCanonicalizeVariableOptions(t *testing.T) {
-	t.Run("non-slice input returns nil", func(t *testing.T) {
-		assert.Nil(t, canonicalizeVariableOptions("not-a-slice"))
-		assert.Nil(t, canonicalizeVariableOptions(nil))
-		assert.Nil(t, canonicalizeVariableOptions(42))
-	})
-
-	t.Run("valid items pass through, non-map items are skipped", func(t *testing.T) {
-		got := canonicalizeVariableOptions([]interface{}{
-			map[string]interface{}{"label": "L1", "value": "V1", "description": "D1", "default": true},
-			"not-a-map",
-		})
-		assert.Equal(t, []map[string]interface{}{
-			{"label": "L1", "value": "V1", "description": "D1"},
-		}, got)
-	})
-
-	t.Run("empty slice returns empty (non-nil) slice", func(t *testing.T) {
-		got := canonicalizeVariableOptions([]interface{}{})
-		assert.NotNil(t, got)
-		assert.Empty(t, got)
-	})
-}
-
-// TestCanonicalBool covers the type-assertion guard (non-bool input returns
-// the zero value, false) alongside the straightforward true/false pass-through.
-func TestCanonicalBool(t *testing.T) {
-	assert.False(t, canonicalBool("not-a-bool"))
-	assert.False(t, canonicalBool(nil))
-	assert.False(t, canonicalBool(0))
-	assert.True(t, canonicalBool(true))
-	assert.False(t, canonicalBool(false))
-}

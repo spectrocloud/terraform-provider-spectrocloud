@@ -42,21 +42,26 @@ var virtualClusterLifecycleStates = []string{
 func waitForClusterReady(ctx context.Context, d *schema.ResourceData, uid string, diags diag.Diagnostics, c *client.V1Client) (diag.Diagnostics, bool) {
 	d.SetId(uid)
 
+	if err := waitUntilClusterReady(ctx, c, uid, d.Timeout(schema.TimeoutCreate)-1*time.Minute); err != nil {
+		return diag.FromErr(err), true
+	}
+	return nil, false
+}
+
+// waitUntilClusterReady waits until Palette has a status for the cluster.
+func waitUntilClusterReady(ctx context.Context, c *client.V1Client, uid string, timeout time.Duration) error {
 	stateConf := &retry.StateChangeConf{
 		Pending:    resourceClusterReadyPendingStates,
 		Target:     []string{"Ready"},
-		Refresh:    resourceClusterReadyRefreshFunc(c, d.Id()),
-		Timeout:    d.Timeout(schema.TimeoutCreate) - 1*time.Minute,
+		Refresh:    resourceClusterReadyRefreshFunc(c, uid),
+		Timeout:    timeout,
 		MinTimeout: 10 * time.Second,
 		Delay:      resolveWaitDelay(30 * time.Second),
 	}
 
 	// Wait, catching any errors
 	_, err := stateConf.WaitForStateContext(ctx)
-	if err != nil {
-		return diag.FromErr(err), true
-	}
-	return nil, false
+	return err
 }
 
 func waitForVirtualClusterLifecyclePause(ctx context.Context, d *schema.ResourceData, uid string, diags diag.Diagnostics, c *client.V1Client) (diag.Diagnostics, bool) {
@@ -125,81 +130,100 @@ func waitForClusterCreation(ctx context.Context, d *schema.ResourceData, uid str
 		}
 	}
 
-	diagnostics, isError := waitForClusterReady(ctx, d, uid, diags, c)
-	if isError {
-		return diagnostics, true
+	warning, err := waitUntilClusterRunning(ctx, c, uid, d.Timeout(schema.TimeoutCreate)-1*time.Minute)
+	if err != nil {
+		return diag.FromErr(err), true
+	}
+	if warning != nil {
+		return append(diags, diag.Diagnostic{
+			Severity: diag.Warning,
+			Summary:  warning.Summary,
+			Detail:   warning.Detail,
+		}), false
+	}
+	return nil, false
+}
+
+// clusterWaitWarning is a problem of the wait for a cluster that is not an error: the wait ends
+// without the cluster being Running-Healthy, and the resource is kept.
+type clusterWaitWarning struct {
+	Summary, Detail string
+}
+
+// waitUntilClusterRunning waits until the cluster is ready, and then Running-Healthy. A timeout, and
+// a pack in error, end the wait with a warning, any other problem is an error.
+func waitUntilClusterRunning(ctx context.Context, c *client.V1Client, uid string, timeout time.Duration) (*clusterWaitWarning, error) {
+	if err := waitUntilClusterReady(ctx, c, uid, timeout); err != nil {
+		return nil, err
 	}
 
 	stateConf := &retry.StateChangeConf{
 		Pending:    resourceClusterCreatePendingStates,
 		Target:     []string{"Running-Healthy"},
-		Refresh:    resourceClusterStateRefreshFunc(c, d.Id(), true),
-		Timeout:    d.Timeout(schema.TimeoutCreate) - 1*time.Minute,
+		Refresh:    resourceClusterStateRefreshFunc(c, uid, true),
+		Timeout:    timeout,
 		MinTimeout: 10 * time.Second,
 		Delay:      resolveWaitDelay(30 * time.Second),
 	}
 
 	// Wait, catching any errors
 	_, err := stateConf.WaitForStateContext(ctx)
-	if err != nil {
-		// A pack in Error is terminal: the cluster will not reach Running-Healthy
-		// without operator action, so surface it now instead of polling until the
-		// create timeout expires (PLT-2341). Kept at the same Warning severity /
-		// non-error return as the timeout branch below - this is not a breaking
-		// change, it just arrives sooner and names the failing pack.
-		var packErr *resourceClusterPackError
-		if errors.As(err, &packErr) {
-			log.Printf("waitForClusterCreation (Running-Healthy phase): pack %q failed while cluster in state %q, returning warning instead of waiting for timeout", packErr.packName, packErr.clusterState)
+	if err == nil {
+		return nil, nil
+	}
 
-			diags = append(diags, diag.Diagnostic{
-				Severity: diag.Warning,
-				Summary:  "Cluster creation: addon pack failed",
-				Detail: fmt.Sprintf(
-					"Pack %q failed while the cluster was in state '%s': %s. The cluster will not become 'Running-Healthy' until this pack is fixed. "+
-						"Correct the pack in your configuration and re-apply - the state lock is released now, so the fix can be applied immediately. "+
-						"If the profile has other addon packs, their install outcome is not yet known at this point; re-check after applying this fix.",
-					packErr.packName, packErr.clusterState, packErr.message),
-			})
-			return diags, false
+	// A pack in Error is terminal: the cluster will not reach Running-Healthy
+	// without operator action, so surface it now instead of polling until the
+	// create timeout expires (PLT-2341). Kept at the same Warning severity /
+	// non-error return as the timeout branch below - this is not a breaking
+	// change, it just arrives sooner and names the failing pack.
+	var packErr *resourceClusterPackError
+	if errors.As(err, &packErr) {
+		log.Printf("waitForClusterCreation (Running-Healthy phase): pack %q failed while cluster in state %q, returning warning instead of waiting for timeout", packErr.packName, packErr.clusterState)
+
+		return &clusterWaitWarning{
+			Summary: "Cluster creation: addon pack failed",
+			Detail: fmt.Sprintf(
+				"Pack %q failed while the cluster was in state '%s': %s. The cluster will not become 'Running-Healthy' until this pack is fixed. "+
+					"Correct the pack in your configuration and re-apply - the state lock is released now, so the fix can be applied immediately. "+
+					"If the profile has other addon packs, their install outcome is not yet known at this point; re-check after applying this fix.",
+				packErr.packName, packErr.clusterState, packErr.message),
+		}, nil
+	}
+
+	// Always handle timeout errors gracefully (default behavior)
+	var timeoutErr *retry.TimeoutError
+	if errors.As(err, &timeoutErr) {
+		log.Printf("waitForClusterCreation (Running-Healthy phase): timeout occurred, returning warning instead of error")
+
+		// Get current cluster state for warning message
+		cluster, stateErr := c.GetCluster(uid)
+		currentState := timeoutErr.LastState
+		if currentState == "" {
+			currentState = "Unknown"
 		}
-
-		// Always handle timeout errors gracefully (default behavior)
-		var timeoutErr *retry.TimeoutError
-		if errors.As(err, &timeoutErr) {
-			log.Printf("waitForClusterCreation (Running-Healthy phase): timeout occurred, returning warning instead of error")
-
-			// Get current cluster state for warning message
-			cluster, stateErr := c.GetCluster(d.Id())
-			currentState := timeoutErr.LastState
-			if currentState == "" {
-				currentState = "Unknown"
-			}
-			if stateErr == nil && cluster != nil && cluster.Status != nil {
-				currentState = cluster.Status.State
-				if cluster.Status.State == "Running" {
-					if clusterSummary, _ := c.GetClusterOverview(d.Id()); clusterSummary != nil && clusterSummary.Status.Health != nil {
-						if clusterSummary.Status.Health.State != "" && clusterSummary.Status.Health.State != "Healthy" {
-							currentState += "-" + clusterSummary.Status.Health.State
-						}
+		if stateErr == nil && cluster != nil && cluster.Status != nil {
+			currentState = cluster.Status.State
+			if cluster.Status.State == "Running" {
+				if clusterSummary, _ := c.GetClusterOverview(uid); clusterSummary != nil && clusterSummary.Status.Health != nil {
+					if clusterSummary.Status.Health.State != "" && clusterSummary.Status.Health.State != "Healthy" {
+						currentState += "-" + clusterSummary.Status.Health.State
 					}
 				}
 			}
-
-			// Always return warning instead of error for timeout
-			diags = append(diags, diag.Diagnostic{
-				Severity: diag.Warning,
-				Summary:  "Cluster creation timeout",
-				Detail: fmt.Sprintf(
-					"Cluster creation timed out after waiting for %v. Current cluster state is '%s'. "+
-						"The cluster may still be provisioning in the background and could eventually reach the 'Running-Healthy' state.",
-					d.Timeout(schema.TimeoutCreate)-1*time.Minute, currentState),
-			})
-			return diags, false
 		}
-		// For non-timeout errors, still return the error
-		return diag.FromErr(err), true
+
+		// Always return warning instead of error for timeout
+		return &clusterWaitWarning{
+			Summary: "Cluster creation timeout",
+			Detail: fmt.Sprintf(
+				"Cluster creation timed out after waiting for %v. Current cluster state is '%s'. "+
+					"The cluster may still be provisioning in the background and could eventually reach the 'Running-Healthy' state.",
+				timeout, currentState),
+		}, nil
 	}
-	return nil, false
+	// For non-timeout errors, still return the error
+	return nil, err
 }
 
 //	var resourceClusterUpdatePendingStates = []string{

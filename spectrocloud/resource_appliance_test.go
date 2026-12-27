@@ -4,185 +4,250 @@ import (
 	"context"
 	"testing"
 
-	"github.com/go-openapi/strfmt"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
-func TestToApplianceEntity(t *testing.T) {
-	d := resourceAppliance().TestResourceData()
-	d.Set("uid", "testID")
-	d.Set("tags", map[string]interface{}{"tag1": "value1", "tag2": "value2"})
-	d.Set("pairing_key", "testKey")
+func newApplianceHarness(t *testing.T, meta any) *resourceHarness {
+	return newResourceHarness(t, NewApplianceResource(), meta)
+}
 
-	expectedEntity := &models.V1EdgeHostDeviceEntity{
-		// Define expected output values based on input values
-		Metadata: &models.V1ObjectTagsEntity{
-			UID:    "testID",
-			Name:   "testID",
-			Labels: map[string]string{"tag1": "value1", "tag2": "value2"},
-		},
-		Spec: &models.V1EdgeHostDeviceSpecEntity{
-			HostPairingKey: strfmt.Password("testKey"),
-			ArchType:       models.V1ArchTypeAmd64.Pointer(),
-		},
+// applianceConfig is a configuration with every defaulted attribute resolved, like a plan.
+func applianceConfig(override map[string]tftypes.Value) map[string]tftypes.Value {
+	cfg := map[string]tftypes.Value{
+		"uid":                         strVal("test-edge-host-id"),
+		"arch_type":                   strVal("amd64"),
+		"remote_shell":                strVal("enabled"),
+		"temporary_shell_credentials": strVal("enabled"),
+		"tags":                        mapOfStringsVal(map[string]string{"type": "test"}),
 	}
-
-	result := toApplianceEntity(d)
-	assert.Equal(t, expectedEntity, result)
+	for k, v := range override {
+		cfg[k] = v
+	}
+	return cfg
 }
 
-func TestToApplianceEntityPairingKeyUnset(t *testing.T) {
-	d := resourceAppliance().TestResourceData()
-	d.Set("uid", "testID")
-
-	result := toApplianceEntity(d)
-	assert.Equal(t, strfmt.Password(""), result.Spec.HostPairingKey)
+func applianceState(h *resourceHarness, override map[string]tftypes.Value) tftypes.Value {
+	attrs := applianceConfig(nil)
+	attrs["id"] = strVal("test-edge-host-id")
+	for k, v := range override {
+		attrs[k] = v
+	}
+	return h.value(attrs)
 }
 
-func TestAppliancePairingKeyDeprecated(t *testing.T) {
-	s := resourceAppliance().Schema["pairing_key"]
-	assert.NotEmpty(t, s.Deprecated)
-	assert.True(t, s.Optional)
-	assert.Contains(t, s.Description, "4.11.a")
+func TestApplianceSchema(t *testing.T) {
+	var meta resource.MetadataResponse
+	NewApplianceResource().Metadata(context.Background(), resource.MetadataRequest{ProviderTypeName: "spectrocloud"}, &meta)
+	assert.Equal(t, "spectrocloud_appliance", meta.TypeName)
+
+	h := newApplianceHarness(t, nil)
+	assert.Equal(t, int64(2), h.schema.Schema.Version)
+	assert.Contains(t, h.schema.Schema.Blocks, "timeouts")
+	assert.True(t, h.schema.Schema.Attributes["pairing_key"].GetDeprecationMessage() != "")
+	for _, name := range []string{"remote_shell", "temporary_shell_credentials"} {
+		assert.True(t, h.schema.Schema.Attributes[name].IsComputed(), name)
+		for value, ok := range map[string]bool{"enabled": true, "disabled": true, "on": false, "": false} {
+			assert.Equal(t, ok, stringAttributeValid(t, h, name, value), name+"="+value)
+		}
+	}
+	for value, ok := range map[string]bool{"amd64": true, "arm64": true, "x86": false} {
+		assert.Equal(t, ok, stringAttributeValid(t, h, "arch_type", value), value)
+	}
 }
 
-func TestToApplianceEntityArchType(t *testing.T) {
-	d := resourceAppliance().TestResourceData()
-	d.Set("uid", "testID")
-	d.Set("arch_type", "arm64")
+func TestApplianceModifyPlan(t *testing.T) {
+	h := newApplianceHarness(t, nil)
+	modify := func(remote, temp tftypes.Value) *resource.ModifyPlanResponse {
+		plan := tfsdk.Plan{Schema: h.schema.Schema, Raw: h.value(applianceConfig(map[string]tftypes.Value{"remote_shell": remote, "temporary_shell_credentials": temp}))}
+		resp := &resource.ModifyPlanResponse{Plan: plan}
+		h.r.(resource.ResourceWithModifyPlan).ModifyPlan(context.Background(), resource.ModifyPlanRequest{Plan: plan}, resp)
+		return resp
+	}
+	assert.False(t, modify(strVal("enabled"), strVal("enabled")).Diagnostics.HasError())
+	assert.False(t, modify(strVal("disabled"), strVal("disabled")).Diagnostics.HasError())
+	assert.False(t, modify(strVal("enabled"), strVal("disabled")).Diagnostics.HasError())
+	resp := modify(strVal("disabled"), strVal("enabled"))
+	require.True(t, resp.Diagnostics.HasError())
+	assert.Contains(t, resp.Diagnostics[0].Summary(), "temporary_shell_credentials can only be set to 'enabled' when remote_shell is also enabled")
 
-	result := toApplianceEntity(d)
-	assert.NotNil(t, result.Spec.ArchType)
-	assert.Equal(t, models.V1ArchTypeArm64, *result.Spec.ArchType)
+	t.Run("unknown values are not checked", func(t *testing.T) {
+		unknown := tftypes.NewValue(tftypes.String, tftypes.UnknownValue)
+		assert.False(t, modify(unknown, strVal("enabled")).Diagnostics.HasError())
+	})
+	t.Run("destroy", func(t *testing.T) {
+		resp := &resource.ModifyPlanResponse{}
+		h.r.(resource.ResourceWithModifyPlan).ModifyPlan(context.Background(), resource.ModifyPlanRequest{
+			Plan: tfsdk.Plan{Schema: h.schema.Schema, Raw: tftypes.NewValue(h.objType, nil)},
+		}, resp)
+		assert.False(t, resp.Diagnostics.HasError())
+	})
 }
 
-func TestFlattenApplianceArchType(t *testing.T) {
-	assert.Equal(t, "amd64", flattenApplianceArchType(nil))
-	assert.Equal(t, "amd64", flattenApplianceArchType(&models.V1EdgeHostDevice{}))
+func TestReplaceWhenWaitChanges(t *testing.T) {
+	h := newApplianceHarness(t, nil)
+	run := func(hasState bool, state, plan types.Bool) bool {
+		stateRaw := tftypes.NewValue(h.objType, nil)
+		if hasState {
+			stateRaw = h.value(nil)
+		}
+		req := planmodifier.BoolRequest{
+			State:      tfsdk.State{Schema: h.schema.Schema, Raw: stateRaw},
+			Plan:       tfsdk.Plan{Schema: h.schema.Schema, Raw: h.value(nil)},
+			StateValue: state,
+			PlanValue:  plan,
+		}
+		resp := &planmodifier.BoolResponse{PlanValue: plan}
+		replaceWhenWaitChanges{}.PlanModifyBool(context.Background(), req, resp)
+		return resp.RequiresReplace
+	}
+	assert.False(t, run(true, types.BoolNull(), types.BoolNull()))
+	assert.False(t, run(true, types.BoolValue(false), types.BoolNull()), "an unset wait is false")
+	assert.False(t, run(true, types.BoolNull(), types.BoolValue(false)))
+	assert.True(t, run(true, types.BoolValue(false), types.BoolValue(true)))
+	assert.True(t, run(true, types.BoolValue(true), types.BoolNull()))
+	assert.False(t, run(false, types.BoolNull(), types.BoolValue(true)), "create")
+	assert.False(t, run(true, types.BoolValue(false), types.BoolUnknown()), "unknown")
+	assert.NotEmpty(t, replaceWhenWaitChanges{}.Description(context.Background()))
+	assert.NotEmpty(t, replaceWhenWaitChanges{}.MarkdownDescription(context.Background()))
+}
 
-	archType := "arm64"
-	assert.Equal(t, "arm64", flattenApplianceArchType(&models.V1EdgeHostDevice{
-		Spec: &models.V1EdgeHostDeviceSpec{
-			Device: &models.V1DeviceSpec{ArchType: &archType},
-		},
+func TestApplianceCreate(t *testing.T) {
+	h := newApplianceHarness(t, unitTestMockAPIClient)
+	resp := h.create(applianceConfig(nil))
+	requireNoResourceDiags(t, resp.Diagnostics)
+	assert.Equal(t, "test-edge-host-id", attrString(t, resp.State, "id"))
+	assert.Equal(t, "enabled", attrString(t, resp.State, "remote_shell"))
+
+	t.Run("without tags", func(t *testing.T) {
+		cfg := applianceConfig(nil)
+		delete(cfg, "tags")
+		resp := h.create(cfg)
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.Equal(t, "test-edge-host-id", attrString(t, resp.State, "id"))
+	})
+	t.Run("API error", func(t *testing.T) {
+		hn := newApplianceHarness(t, unitTestMockAPINegativeClient)
+		resp := hn.create(applianceConfig(nil))
+		require.True(t, resp.Diagnostics.HasError())
+		assert.Contains(t, resp.Diagnostics[0].Summary(), "Operation not allowed")
+	})
+}
+
+func TestApplianceRead(t *testing.T) {
+	h := newApplianceHarness(t, unitTestMockAPIClient)
+	resp := h.read(applianceState(h, map[string]tftypes.Value{
+		"remote_shell": strVal("enabled"),
+		"tags":         tftypes.NewValue(tftypes.Map{ElementType: tftypes.String}, nil),
 	}))
+	requireNoResourceDiags(t, resp.Diagnostics)
+	assert.NotEmpty(t, attrString(t, resp.State, "id"))
+	assert.Equal(t, attrString(t, resp.State, "id"), attrString(t, resp.State, "uid"))
+	assert.Equal(t, "disabled", attrString(t, resp.State, "remote_shell"))
+	assert.Equal(t, "disabled", attrString(t, resp.State, "temporary_shell_credentials"))
+	assert.Equal(t, "amd64", attrString(t, resp.State, "arch_type"))
+	var tags map[string]string
+	require.False(t, resp.State.GetAttribute(context.Background(), path.Root("tags"), &tags).HasError())
+	assert.Equal(t, map[string]string{"type": "test"}, tags)
+
+	t.Run("API error", func(t *testing.T) {
+		hn := newApplianceHarness(t, unitTestMockAPINegativeClient)
+		resp := hn.read(applianceState(hn, nil))
+		require.True(t, resp.Diagnostics.HasError())
+		assert.Contains(t, resp.Diagnostics[0].Summary(), "No edge host found")
+	})
+	t.Run("nothing to read without an ID", func(t *testing.T) {
+		resp := h.read(h.value(applianceConfig(map[string]tftypes.Value{"uid": strVal("")})))
+		requireNoResourceDiags(t, resp.Diagnostics)
+	})
 }
 
-func TestToApplianceMeta_WithTags(t *testing.T) {
-	d := resourceAppliance().TestResourceData()
-	d.Set("uid", "testID")
-	d.SetId("testID")
-	d.Set("tags", map[string]interface{}{"tag1": "value1", "tag2": "value2"})
-
-	expectedEntityWithTags := &models.V1EdgeHostDeviceMetaUpdateEntity{
-		Metadata: &models.V1ObjectTagsEntity{
-			Labels: map[string]string{"tag1": "value1", "tag2": "value2"},
-			Name:   "testID",
-			UID:    "testID",
-		},
-	}
-
-	resultWithTags := toApplianceMeta(d)
-	assert.Equal(t, expectedEntityWithTags, resultWithTags)
+func TestFlattenApplianceTags(t *testing.T) {
+	ctx := context.Background()
+	empty, _ := stringMapValue(ctx, map[string]string{})
+	got, diags := flattenApplianceTags(ctx, types.MapNull(types.StringType), nil)
+	requireNoResourceDiags(t, diags)
+	assert.True(t, got.IsNull())
+	got, _ = flattenApplianceTags(ctx, empty, map[string]string{})
+	assert.False(t, got.IsNull(), "an empty map in the configuration is kept")
+	assert.Empty(t, got.Elements())
+	got, _ = flattenApplianceTags(ctx, empty, map[string]string{"a": "b"})
+	assert.Len(t, got.Elements(), 1)
 }
 
-func TestToApplianceMeta_WithoutTags(t *testing.T) {
-	d := resourceAppliance().TestResourceData()
-	d.Set("uid", "testID")
-	d.SetId("testID")
+func TestApplianceUpdate(t *testing.T) {
+	h := newApplianceHarness(t, unitTestMockAPIClient)
+	prior := applianceState(h, map[string]tftypes.Value{
+		"remote_shell":                strVal("disabled"),
+		"temporary_shell_credentials": strVal("disabled"),
+		"tags":                        mapOfStringsVal(map[string]string{"old": "tag"}),
+	})
+	resp := h.update(applianceConfig(nil), prior)
+	requireNoResourceDiags(t, resp.Diagnostics)
+	assert.Equal(t, "enabled", attrString(t, resp.State, "remote_shell"))
+	assert.Equal(t, "test-edge-host-id", attrString(t, resp.State, "id"))
 
-	expectedEntityWithoutTags := &models.V1EdgeHostDeviceMetaUpdateEntity{}
-
-	resultWithoutTags := toApplianceMeta(d)
-	assert.Equal(t, expectedEntityWithoutTags, resultWithoutTags)
+	t.Run("nothing changed", func(t *testing.T) {
+		resp := h.update(applianceConfig(nil), applianceState(h, nil))
+		requireNoResourceDiags(t, resp.Diagnostics)
+	})
+	t.Run("tags removed", func(t *testing.T) {
+		cfg := applianceConfig(nil)
+		delete(cfg, "tags")
+		resp := h.update(cfg, applianceState(h, nil))
+		requireNoResourceDiags(t, resp.Diagnostics)
+	})
 }
 
-func TestToAppliance(t *testing.T) {
-	d := resourceAppliance().TestResourceData()
-	d.Set("uid", "testID")
-	d.SetId("testID")
-	d.Set("tags", map[string]interface{}{"tag1": "value1", "tag2": "value2"})
-
-	expectedApplianceWithTags := setFields(d, d.Get("tags").(map[string]interface{}))
-
-	resultWithTags := toAppliance(d)
-	assert.Equal(t, &expectedApplianceWithTags, resultWithTags)
+func TestApplianceDelete(t *testing.T) {
+	h := newApplianceHarness(t, unitTestMockAPIClient)
+	requireNoResourceDiags(t, h.delete(applianceState(h, nil)).Diagnostics)
+	hn := newApplianceHarness(t, unitTestMockAPINegativeClient)
+	resp := hn.delete(applianceState(hn, nil))
+	require.True(t, resp.Diagnostics.HasError())
+	assert.Contains(t, resp.Diagnostics[0].Summary(), "No edge host found")
 }
 
-func TestSetFields_WithNameTag(t *testing.T) {
-	d := resourceAppliance().TestResourceData()
-	d.Set("uid", "testID")
-	d.SetId("testID")
-	d.Set("tags", map[string]interface{}{"name": "TestName", "tag2": "value2"})
-
-	mockTags := map[string]interface{}{"name": "TestName", "tag2": "value2"}
-
-	expectedApplianceWithNameTag := models.V1EdgeHostDevice{
-		Metadata: &models.V1ObjectMeta{
-			UID:    "testID",
-			Name:   "TestName",
-			Labels: expandApplianceTagsMap(mockTags),
-		},
-	}
-
-	resultWithNameTag := setFields(d, mockTags)
-	assert.Equal(t, expectedApplianceWithNameTag, resultWithNameTag)
+func TestApplianceImport(t *testing.T) {
+	h := newApplianceHarness(t, unitTestMockAPIClient)
+	t.Run("empty ID", func(t *testing.T) {
+		resp := h.importState("")
+		require.True(t, resp.Diagnostics.HasError())
+		assert.Contains(t, resp.Diagnostics[0].Summary(), "appliance import ID or name is required")
+	})
+	t.Run("by UID", func(t *testing.T) {
+		resp := h.importState("test-appliance-id")
+		requireNoResourceDiags(t, resp.Diagnostics)
+		assert.NotEmpty(t, attrString(t, resp.State, "id"))
+		assert.Equal(t, attrString(t, resp.State, "id"), attrString(t, resp.State, "uid"))
+		assert.True(t, attrIsNull(t, resp.State, "wait"), "wait is left unset")
+	})
+	t.Run("API error", func(t *testing.T) {
+		hn := newApplianceHarness(t, unitTestMockAPINegativeClient)
+		hn2 := hn.importState("test-appliance-id")
+		// The negative mock answers 404 for the UID, so the name lookup follows and fails too.
+		require.True(t, hn2.Diagnostics.HasError())
+	})
 }
 
-func TestSetFields_WithoutNameTag(t *testing.T) {
-	d := resourceAppliance().TestResourceData()
-	d.Set("uid", "testID")
-	d.SetId("testID")
-	d.Set("tags", map[string]interface{}{"test": "TestName", "tag2": "value2"})
+func TestApplianceStateRefreshFunc(t *testing.T) {
+	c := getV1ClientWithResourceContext(unitTestMockAPIClient, "project")
+	obj, state, err := applianceStateRefreshFunc(c, "test")()
+	require.NoError(t, err)
+	assert.NotNil(t, obj)
+	assert.Equal(t, "ready_healthy", state)
 
-	mockTagsWithoutName := map[string]interface{}{"test": "TestName", "tag2": "value2"}
-
-	expectedApplianceWithoutNameTag := models.V1EdgeHostDevice{
-		Metadata: &models.V1ObjectMeta{
-			UID:    "testID",
-			Labels: expandApplianceTagsMap(mockTagsWithoutName),
-		},
-	}
-
-	resultWithoutNameTag := setFields(d, mockTagsWithoutName)
-	assert.Equal(t, expectedApplianceWithoutNameTag, resultWithoutNameTag)
-}
-
-func prepareApplianceBaseData() *schema.ResourceData {
-	d := resourceAppliance().TestResourceData()
-	_ = d.Set("uid", "test-edge-host-id")
-	_ = d.Set("wait", false)
-	_ = d.Set("remote_shell", "enabled")
-	_ = d.Set("temporary_shell_credentials", "enabled")
-	d.SetId("test-idz")
-	return d
-}
-
-func TestResourceApplianceCreateInvalid(t *testing.T) {
-	d := prepareApplianceBaseData()
-
-	diags := resourceApplianceCreate(context.Background(), d, unitTestMockAPINegativeClient)
-
-	assert.NotEmpty(t, diags)
-	assertFirstDiagMessage(t, diags, "Operation not allowed")
-}
-
-func TestResourceApplianceRead(t *testing.T) {
-	d := prepareApplianceBaseData()
-
-	diags := resourceApplianceRead(context.Background(), d, unitTestMockAPIClient)
-
-	assert.Empty(t, diags)
-	tags, ok := d.GetOk("tags")
-	assert.True(t, ok)
-	assert.Equal(t, map[string]interface{}{"type": "test"}, tags)
-	assert.Equal(t, "disabled", d.Get("remote_shell"))
-	assert.Equal(t, "disabled", d.Get("temporary_shell_credentials"))
-	assert.Equal(t, "amd64", d.Get("arch_type"))
-	assert.Equal(t, d.Id(), d.Get("uid"))
+	cn := getV1ClientWithResourceContext(unitTestMockAPINegativeClient, "project")
+	obj, _, err = applianceStateRefreshFunc(cn, "test")()
+	require.Error(t, err)
+	assert.Nil(t, obj)
 }
 
 func TestFlattenApplianceTunnelConfig(t *testing.T) {
@@ -202,127 +267,48 @@ func TestFlattenApplianceTunnelConfig(t *testing.T) {
 	assert.Equal(t, "enabled", tempCreds)
 }
 
-func TestResourceApplianceUpdate(t *testing.T) {
-	d := prepareApplianceBaseData()
-
-	diags := resourceApplianceUpdate(context.Background(), d, unitTestMockAPIClient)
-
-	assert.Empty(t, diags)
+func TestFlattenApplianceArchType(t *testing.T) {
+	assert.Equal(t, "amd64", flattenApplianceArchType(nil))
+	arm := "arm64"
+	assert.Equal(t, "arm64", flattenApplianceArchType(&models.V1EdgeHostDevice{
+		Spec: &models.V1EdgeHostDeviceSpec{Device: &models.V1DeviceSpec{ArchType: &arm}},
+	}))
 }
 
-func TestResourceApplianceDelete(t *testing.T) {
-	d := prepareApplianceBaseData()
-
-	diags := resourceApplianceDelete(context.Background(), d, unitTestMockAPIClient)
-
-	assert.Empty(t, diags)
-}
-
-func TestResourceApplianceDeleteInvalid(t *testing.T) {
-	d := prepareApplianceBaseData()
-
-	diags := resourceApplianceDelete(context.Background(), d, unitTestMockAPINegativeClient)
-
-	assert.NotEmpty(t, diags)
-	assertFirstDiagMessage(t, diags, "No edge host found")
-}
-
-func TestResourceApplianceGetState(t *testing.T) {
-	diags := resourceApplianceStateRefreshFunc(getV1ClientWithResourceContext(unitTestMockAPIClient, "project"), "test")
-
-	assert.NotEmpty(t, diags)
-}
-
-func TestResourceApplianceImport(t *testing.T) {
+func TestApplianceTags(t *testing.T) {
 	ctx := context.Background()
+	got, diags := applianceTags(ctx, types.MapNull(types.StringType))
+	requireNoResourceDiags(t, diags)
+	assert.Empty(t, got)
 
-	tests := []struct {
-		name        string
-		setup       func() *schema.ResourceData
-		client      interface{}
-		expectError bool
-		errorMsg    string
-		description string
-		verify      func(t *testing.T, importedData []*schema.ResourceData, err error)
-	}{
-		{
-			name: "Successful import with appliance ID",
-			setup: func() *schema.ResourceData {
-				d := resourceAppliance().TestResourceData()
-				d.SetId("test-appliance-id")
-				return d
-			},
-			client:      unitTestMockAPIClient,
-			expectError: false,
-			description: "Should successfully import appliance with valid ID",
-			verify: func(t *testing.T, importedData []*schema.ResourceData, err error) {
-				if err == nil {
-					assert.NotNil(t, importedData, "Imported data should not be nil on success")
-					if len(importedData) > 0 {
-						assert.Len(t, importedData, 1, "Should return exactly one ResourceData")
-						assert.NotEmpty(t, importedData[0].Id(), "Appliance ID should be set")
-					}
-				}
-			},
-		},
-		{
-			name: "Error when import ID is empty",
-			setup: func() *schema.ResourceData {
-				d := resourceAppliance().TestResourceData()
-				d.SetId("")
-				return d
-			},
-			client:      unitTestMockAPIClient,
-			expectError: true,
-			errorMsg:    "appliance import ID or name is required",
-			description: "Should return error when import ID is empty",
-			verify: func(t *testing.T, importedData []*schema.ResourceData, err error) {
-				assert.Error(t, err)
-				assert.Nil(t, importedData)
-				assert.Contains(t, err.Error(), "appliance import ID or name is required")
-			},
-		},
-		{
-			name: "Successful import sets required fields",
-			setup: func() *schema.ResourceData {
-				d := resourceAppliance().TestResourceData()
-				d.SetId("test-appliance-id")
-				return d
-			},
-			client:      unitTestMockAPIClient,
-			expectError: false,
-			description: "Should set uid and other fields during import",
-			verify: func(t *testing.T, importedData []*schema.ResourceData, err error) {
-				if err == nil && len(importedData) > 0 {
-					d := importedData[0]
-					// Verify that uid is set (GetCommonAppliance sets this)
-					// Note: Actual values depend on mock API response
-					assert.NotEmpty(t, d.Id(), "ID should be set")
-				}
-			},
-		},
-	}
+	m, _ := stringMapValue(ctx, map[string]string{"a": "b", "empty": "", "keep": "spectro__tag"})
+	got, diags = applianceTags(ctx, m)
+	requireNoResourceDiags(t, diags)
+	assert.Equal(t, map[string]string{"a": "b", "empty": "spectro__tag", "keep": "spectro__tag"}, got)
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			d := tt.setup()
-			importedData, err := resourceApplianceImport(ctx, d, tt.client)
+	assert.True(t, equalStringMaps(map[string]string{"a": "b"}, map[string]string{"a": "b"}))
+	assert.False(t, equalStringMaps(map[string]string{"a": "b"}, map[string]string{"a": "c"}))
+	assert.False(t, equalStringMaps(map[string]string{"a": "b"}, map[string]string{"c": "b"}))
+	assert.False(t, equalStringMaps(map[string]string{"a": "b"}, nil))
+}
 
-			if tt.expectError {
-				assert.Error(t, err)
-				if tt.errorMsg != "" {
-					assert.Contains(t, err.Error(), tt.errorMsg)
-				}
-			} else {
-				// Some tests may succeed or fail depending on mock setup
-				if err != nil {
-					t.Logf("Unexpected error: %v", err)
-				}
-			}
+func TestToApplianceEntityAndMeta(t *testing.T) {
+	entity := toApplianceEntity(applianceModel{
+		UID:        types.StringValue("host-1"),
+		ArchType:   types.StringValue("arm64"),
+		PairingKey: types.StringValue("key"),
+	}, map[string]string{"a": "b"})
+	assert.Equal(t, "host-1", entity.Metadata.UID)
+	assert.Equal(t, "host-1", entity.Metadata.Name)
+	assert.Equal(t, map[string]string{"a": "b"}, entity.Metadata.Labels)
+	assert.Equal(t, models.V1ArchType("arm64"), *entity.Spec.ArchType)
+	assert.Equal(t, "key", entity.Spec.HostPairingKey.String())
 
-			if tt.verify != nil {
-				tt.verify(t, importedData, err)
-			}
-		})
-	}
+	entity = toApplianceEntity(applianceModel{UID: types.StringValue("host-2")}, nil)
+	assert.Equal(t, models.V1ArchType("amd64"), *entity.Spec.ArchType, "amd64 is the default")
+
+	meta := toApplianceMeta("host-1", map[string]string{"a": "b"})
+	assert.Equal(t, "host-1", meta.Metadata.UID)
+	assert.Equal(t, map[string]string{"a": "b"}, meta.Metadata.Labels)
+	assert.Nil(t, toApplianceMeta("host-1", nil).Metadata)
 }

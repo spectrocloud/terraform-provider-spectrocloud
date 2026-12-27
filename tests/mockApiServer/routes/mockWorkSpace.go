@@ -178,6 +178,38 @@ func WorkspaceRoutes() []Route {
 			},
 		},
 		{
+			Method: "PUT",
+			Path:   "/v1/workspaces/{uid}/meta",
+			Response: ResponseData{
+				StatusCode: http.StatusNoContent,
+				Payload:    nil,
+			},
+		},
+		{
+			Method: "POST",
+			Path:   "/v1/workspaces/{uid}/clusterRbacs",
+			Response: ResponseData{
+				StatusCode: http.StatusCreated,
+				Payload:    map[string]interface{}{"UID": "test-ws-rbac-uid"},
+			},
+		},
+		{
+			Method: "PUT",
+			Path:   "/v1/workspaces/{uid}/clusterRbacs/{clusterRbacUid}",
+			Response: ResponseData{
+				StatusCode: http.StatusNoContent,
+				Payload:    nil,
+			},
+		},
+		{
+			Method: "DELETE",
+			Path:   "/v1/workspaces/{uid}/clusterRbacs/{clusterRbacUid}",
+			Response: ResponseData{
+				StatusCode: http.StatusNoContent,
+				Payload:    nil,
+			},
+		},
+		{
 			Method: "DELETE",
 			Path:   "/v1/workspaces/{uid}",
 			Response: ResponseData{

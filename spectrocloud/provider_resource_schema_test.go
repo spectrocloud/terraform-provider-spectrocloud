@@ -7,24 +7,6 @@ import (
 	"github.com/stretchr/testify/assert"
 )
 
-func prepareApplicationProfileTestData(id string) *schema.ResourceData {
-	d := resourceApplicationProfile().TestResourceData()
-	d.SetId(id)
-	return d
-}
-
-func prepareClusterProfileTestData(id string) *schema.ResourceData {
-	d := resourceClusterProfile().TestResourceData()
-	d.SetId(id)
-	return d
-}
-
-func prepareClusterProfileImportTestData(id string) *schema.ResourceData {
-	d := resourceClusterProfileImportFeature().TestResourceData()
-	d.SetId(id)
-	return d
-}
-
 func prepareClusterAwsTestData(id string) *schema.ResourceData {
 	d := resourceClusterAws().TestResourceData()
 	d.SetId(id)
@@ -79,69 +61,6 @@ func prepareClusterVirtualTestData(id string) *schema.ResourceData {
 	return d
 }
 
-func prepareAddonDeploymentTestData(id string) *schema.ResourceData {
-	d := resourceAddonDeployment().TestResourceData()
-	d.SetId(id)
-
-	// Set the cluster_uid, cluster_context, and apply_setting fields
-	err := d.Set("cluster_uid", "cluster-123")
-	if err != nil {
-		return nil
-	}
-	err = d.Set("context", "tenant")
-	if err != nil {
-		return nil
-	}
-	err = d.Set("apply_setting", "test-setting")
-	if err != nil {
-		return nil
-	}
-
-	// Set up the cluster_profile field
-	profiles := []interface{}{
-		map[string]interface{}{
-			"id": "profile-1",
-			"pack": []interface{}{
-				map[string]interface{}{
-					"name":   "pack-1",
-					"values": "value-1",
-					"tag":    "tag-1",
-					"type":   "type-1",
-					"manifest": []interface{}{
-						map[string]interface{}{
-							"name":    "manifest-1",
-							"content": "content-1",
-						},
-					},
-				},
-			},
-		},
-		map[string]interface{}{
-			"id": "profile-2",
-			"pack": []interface{}{
-				map[string]interface{}{
-					"name":   "pack-2",
-					"values": "value-2",
-					"tag":    "tag-2",
-					"type":   "type-2",
-					"manifest": []interface{}{
-						map[string]interface{}{
-							"name":    "manifest-2",
-							"content": "content-2",
-						},
-					},
-				},
-			},
-		},
-	}
-	err = d.Set("cluster_profile", profiles)
-	if err != nil {
-		return nil
-	}
-
-	return d
-}
-
 func prepareKubevirtVirtualMachineTestData(id string) *schema.ResourceData {
 	d := resourceKubevirtVirtualMachine().TestResourceData()
 	d.SetId(id)
@@ -152,46 +71,6 @@ func prepareKubevirtDataVolumeTestData(id string) *schema.ResourceData {
 	d := resourceKubevirtDataVolume().TestResourceData()
 	d.SetId(id)
 	return d
-}
-
-func preparePrivateCloudGatewayIpPoolTestData(id string) *schema.ResourceData {
-	d := resourcePrivateCloudGatewayIpPool().TestResourceData()
-	d.SetId(id)
-	return d
-}
-
-func prepareBackupStorageLocationTestData(id string) *schema.ResourceData {
-	d := resourceBackupStorageLocation().TestResourceData()
-	d.SetId(id)
-	return d
-}
-
-func prepareApplianceTestData(id string) *schema.ResourceData {
-	d := resourceAppliance().TestResourceData()
-	d.SetId(id)
-	return d
-}
-
-func prepareWorkspaceTestData(id string) *schema.ResourceData {
-	d := resourceWorkspace().TestResourceData()
-	d.SetId(id)
-	return d
-}
-
-// ///////////////////////////////////////////////////////////////////////////////////////////////////
-func TestResourceApplicationProfile(t *testing.T) {
-	testData := prepareApplicationProfileTestData("test-id")
-	assert.Equal(t, "test-id", testData.Id())
-}
-
-func TestResourceClusterProfile(t *testing.T) {
-	testData := prepareClusterProfileTestData("test-id")
-	assert.Equal(t, "test-id", testData.Id())
-}
-
-func TestResourceClusterProfileImport(t *testing.T) {
-	testData := prepareClusterProfileImportTestData("test-id")
-	assert.Equal(t, "test-id", testData.Id())
 }
 
 func TestResourceClusterAws(t *testing.T) {
@@ -239,11 +118,6 @@ func TestResourceClusterVirtual(t *testing.T) {
 	assert.Equal(t, "test-id", testData.Id())
 }
 
-func TestResourceAddonDeployment(t *testing.T) {
-	testData := prepareAddonDeploymentTestData("test-id")
-	assert.Equal(t, "test-id", testData.Id())
-}
-
 func TestResourceKubevirtVirtualMachine(t *testing.T) {
 	testData := prepareKubevirtVirtualMachineTestData("test-id")
 	assert.Equal(t, "test-id", testData.Id())
@@ -251,25 +125,5 @@ func TestResourceKubevirtVirtualMachine(t *testing.T) {
 
 func TestResourceKubevirtDataVolume(t *testing.T) {
 	testData := prepareKubevirtDataVolumeTestData("test-id")
-	assert.Equal(t, "test-id", testData.Id())
-}
-
-func TestResourcePrivateCloudGatewayIpPool(t *testing.T) {
-	testData := preparePrivateCloudGatewayIpPoolTestData("test-id")
-	assert.Equal(t, "test-id", testData.Id())
-}
-
-func TestResourceBackupStorageLocation(t *testing.T) {
-	testData := prepareBackupStorageLocationTestData("test-id")
-	assert.Equal(t, "test-id", testData.Id())
-}
-
-func TestResourceAppliance(t *testing.T) {
-	testData := prepareApplianceTestData("test-id")
-	assert.Equal(t, "test-id", testData.Id())
-}
-
-func TestResourceWorkspace(t *testing.T) {
-	testData := prepareWorkspaceTestData("test-id")
 	assert.Equal(t, "test-id", testData.Id())
 }

@@ -4,173 +4,125 @@ import (
 	"context"
 	"fmt"
 	"sort"
-	"strings"
 	"time"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/validation"
+	"github.com/hashicorp/terraform-plugin-framework-timeouts/resource/timeouts"
+	"github.com/hashicorp/terraform-plugin-framework-validators/stringvalidator"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/path"
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringplanmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
+	"github.com/spectrocloud/palette-sdk-go/client"
 	"github.com/spectrocloud/palette-sdk-go/client/herr"
 )
 
-func resourceClusterConfigTemplate() *schema.Resource {
-	return &schema.Resource{
-		CreateContext: resourceClusterConfigTemplateCreate,
-		ReadContext:   resourceClusterConfigTemplateRead,
-		UpdateContext: resourceClusterConfigTemplateUpdate,
-		DeleteContext: resourceClusterConfigTemplateDelete,
-		Importer: &schema.ResourceImporter{
-			StateContext: resourceClusterConfigTemplateImport,
-		},
+var (
+	_ resource.Resource                = &clusterConfigTemplateResource{}
+	_ resource.ResourceWithConfigure   = &clusterConfigTemplateResource{}
+	_ resource.ResourceWithImportState = &clusterConfigTemplateResource{}
+)
+
+const clusterConfigTemplateOperationTimeout = 10 * time.Minute
+
+// NewClusterConfigTemplateResource returns the spectrocloud_cluster_config_template resource.
+func NewClusterConfigTemplateResource() resource.Resource {
+	return &clusterConfigTemplateResource{}
+}
+
+type clusterConfigTemplateResource struct {
+	frameworkResource
+}
+
+type clusterConfigTemplateModel struct {
+	ID              types.String   `tfsdk:"id"`
+	Name            types.String   `tfsdk:"name"`
+	Context         types.String   `tfsdk:"context"`
+	Description     types.String   `tfsdk:"description"`
+	Tags            types.Set      `tfsdk:"tags"`
+	CloudType       types.String   `tfsdk:"cloud_type"`
+	ClusterProfile  types.Set      `tfsdk:"cluster_profile"`
+	Policy          types.List     `tfsdk:"policy"`
+	AttachedCluster types.List     `tfsdk:"attached_cluster"`
+	ExecutionState  types.String   `tfsdk:"execution_state"`
+	UpgradeNow      types.String   `tfsdk:"upgrade_now"`
+	Timeouts        timeouts.Value `tfsdk:"timeouts"`
+}
+
+type clusterConfigTemplatePolicyModel struct {
+	ID   types.String `tfsdk:"id"`
+	Kind types.String `tfsdk:"kind"`
+}
+
+type clusterConfigTemplateAttachedModel struct {
+	ClusterUID types.String `tfsdk:"cluster_uid"`
+	Name       types.String `tfsdk:"name"`
+}
+
+var (
+	clusterConfigTemplatePolicyAttrTypes = map[string]attr.Type{
+		"id": types.StringType, "kind": types.StringType,
+	}
+	clusterConfigTemplateAttachedAttrTypes = map[string]attr.Type{
+		"cluster_uid": types.StringType, "name": types.StringType,
+	}
+)
+
+func (r *clusterConfigTemplateResource) Metadata(_ context.Context, req resource.MetadataRequest, resp *resource.MetadataResponse) {
+	resp.TypeName = req.ProviderTypeName + "_cluster_config_template"
+}
+
+func (r *clusterConfigTemplateResource) Schema(ctx context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
+	resp.Schema = schema.Schema{
+		// The schema version is kept from SDK v2.
+		Version:     1,
 		Description: "A resource for creating and managing cluster config templates.",
-
-		Timeouts: &schema.ResourceTimeout{
-			Create: schema.DefaultTimeout(10 * time.Minute),
-			Update: schema.DefaultTimeout(10 * time.Minute),
-			Delete: schema.DefaultTimeout(10 * time.Minute),
-		},
-
-		CustomizeDiff: keepStoredClusterTemplateVariables,
-
-		SchemaVersion: 1,
-		Schema: map[string]*schema.Schema{
-			"name": {
-				Type:        schema.TypeString,
+		Attributes: map[string]schema.Attribute{
+			"id": resourceIDAttribute(),
+			"name": schema.StringAttribute{
 				Required:    true,
 				Description: "The name of the cluster config template.",
 			},
-			"context": {
-				Type:         schema.TypeString,
-				Optional:     true,
-				Default:      "project",
-				ValidateFunc: validation.StringInSlice([]string{"project", "tenant"}, false),
+			"context": schema.StringAttribute{
+				Optional:   true,
+				Computed:   true,
+				Default:    stringdefault.StaticString("project"),
+				Validators: []validator.String{stringvalidator.OneOf("project", "tenant")},
 				Description: "The context of the cluster config template. Allowed values are `project` or `tenant`. " +
 					"Default value is `project`. " + PROJECT_NAME_NUANCE,
 			},
-			"description": {
-				Type:        schema.TypeString,
+			"description": schema.StringAttribute{
 				Optional:    true,
 				Description: "The description of the cluster config template.",
 			},
-			"tags": {
-				Type:     schema.TypeSet,
-				Optional: true,
-				Set:      schema.HashString,
-				Elem: &schema.Schema{
-					Type: schema.TypeString,
-				},
+			"tags": schema.SetAttribute{
+				Optional:    true,
+				ElementType: types.StringType,
 				Description: "Assign tags to the cluster config template. Tags can be in the format `key:value` or just `key`.",
 			},
-			"cloud_type": {
-				Type:        schema.TypeString,
-				Required:    true,
-				ForceNew:    true,
-				Description: "The cloud type for the cluster template. Examples: 'aws', 'azure', 'gcp', 'vsphere', etc.",
+			"cloud_type": schema.StringAttribute{
+				Required:      true,
+				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
+				Description:   "The cloud type for the cluster template. Examples: 'aws', 'azure', 'gcp', 'vsphere', etc.",
 			},
-			"cluster_profile": {
-				Type:        schema.TypeSet,
-				Optional:    true,
-				Computed:    true,
-				Description: "Set of cluster profile references.",
-				Set:         resourceClusterConfigTemplateProfileHash,
-				Elem: &schema.Resource{
-					Schema: map[string]*schema.Schema{
-						"id": {
-							Type:        schema.TypeString,
-							Required:    true,
-							Description: "ID of the cluster profile.",
-						},
-						"variables": {
-							Type:     schema.TypeSet,
-							Optional: true,
-							Computed: true,
-							Description: "Set of profile variable values and assignment strategies stored on the template. " +
-								"When omitted, the variables already stored on the template are kept. " +
-								"Only the variables listed here are managed; other variables on the template (for example, ones added by Palette or the UI) are left untouched. " +
-								"Values are applied to attached clusters on the next cluster profile version upgrade; " +
-								"a variable whose definition is unchanged keeps the value already running on each cluster.",
-							Set: resourceClusterConfigTemplateVariableHash,
-							Elem: &schema.Resource{
-								Schema: map[string]*schema.Schema{
-									"name": {
-										Type:        schema.TypeString,
-										Required:    true,
-										Description: "Name of the variable.",
-									},
-									"value": {
-										Type:        schema.TypeString,
-										Optional:    true,
-										Description: "Value of the variable. Applied to every attached cluster when `assign_strategy` is `all`, or to each cluster in `cluster_ids` when `assign_strategy` is `cluster`.",
-									},
-									"assign_strategy": {
-										Type:         schema.TypeString,
-										Optional:     true,
-										Default:      "all",
-										ValidateFunc: validation.StringInSlice([]string{"all", "cluster"}, false),
-										Description:  "Assignment strategy for the variable. Allowed values are `all` or `cluster`. Default is `all`.",
-									},
-									"cluster_ids": {
-										Type:        schema.TypeSet,
-										Optional:    true,
-										Set:         schema.HashString,
-										Elem:        &schema.Schema{Type: schema.TypeString},
-										Description: "UIDs of the specific clusters `value` applies to when `assign_strategy` is `cluster`. Ignored when `assign_strategy` is `all` (the value applies to every cluster attached to the template).",
-									},
-								},
-							},
-						},
-					},
-				},
-			},
-			"policy": {
-				Type:        schema.TypeList,
-				Optional:    true,
-				MaxItems:    1, // Only one policy is supported for now
-				Description: "List of policy references.",
-				Elem: &schema.Resource{
-					Schema: map[string]*schema.Schema{
-						"id": {
-							Type:        schema.TypeString,
-							Required:    true,
-							Description: "ID of the policy.",
-						},
-						"kind": {
-							Type:        schema.TypeString,
-							Optional:    true,
-							Description: "Kind of the policy.",
-						},
-					},
-				},
-			},
-			"attached_cluster": {
-				Type:        schema.TypeList,
+			"attached_cluster": schema.ListAttribute{
 				Computed:    true,
 				Description: "List of clusters attached to this template.",
-				Elem: &schema.Resource{
-					Schema: map[string]*schema.Schema{
-						"cluster_uid": {
-							Type:        schema.TypeString,
-							Computed:    true,
-							Description: "UID of the attached cluster.",
-						},
-						"name": {
-							Type:        schema.TypeString,
-							Computed:    true,
-							Description: "Name of the attached cluster.",
-						},
-					},
-				},
+				ElementType: types.ObjectType{AttrTypes: clusterConfigTemplateAttachedAttrTypes},
 			},
-			"execution_state": {
-				Type:        schema.TypeString,
+			"execution_state": schema.StringAttribute{
 				Computed:    true,
 				Description: "Current execution state of the cluster template. Possible values: `Pending`, `Applied`, `Failed`, `PartiallyApplied`.",
 			},
-			"upgrade_now": {
-				Type:         schema.TypeString,
-				Optional:     true,
-				ValidateFunc: validation.IsRFC3339Time,
+			"upgrade_now": schema.StringAttribute{
+				Optional:   true,
+				Validators: []validator.String{rfc3339Validator{}},
 				Description: "Timestamp to trigger an immediate upgrade for all clusters launched from this template. " +
 					"NOTE: The upgrade executes immediately when this value changes - the timestamp does NOT schedule a future upgrade. " +
 					"Set this to the current timestamp each time you want to trigger an upgrade. " +
@@ -179,500 +131,433 @@ func resourceClusterConfigTemplate() *schema.Resource {
 					"Example: To trigger an upgrade now, set to current time like '2024-11-12T15:30:00Z'.",
 			},
 		},
-	}
-}
-
-func resourceClusterConfigTemplateCreate(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	c := getV1ClientWithResourceContext(m, d.Get("context").(string))
-
-	metadata := &models.V1ObjectMetaInputEntity{
-		Name:   d.Get("name").(string),
-		Labels: toTags(d),
-	}
-
-	// Add description to annotations if provided
-	if description, ok := d.GetOk("description"); ok {
-		metadata.Annotations = map[string]string{
-			"description": description.(string),
-		}
-	}
-
-	template := &models.V1ClusterTemplateEntity{
-		Metadata: metadata,
-		Spec: &models.V1ClusterTemplateEntitySpec{
-			CloudType: d.Get("cloud_type").(string),
-			Profiles:  expandClusterTemplateProfiles(d.Get("cluster_profile").(*schema.Set).List()),
-			Policies:  expandClusterTemplatePolicies(d.Get("policy").([]interface{})),
+		Blocks: map[string]schema.Block{
+			"cluster_profile": schema.SetNestedBlock{
+				Description:   "Set of cluster profile references.",
+				PlanModifiers: []planmodifier.Set{carryStoredTemplateVariables{}},
+				NestedObject: schema.NestedBlockObject{
+					Attributes: map[string]schema.Attribute{
+						"id": schema.StringAttribute{
+							Required:    true,
+							Description: "ID of the cluster profile.",
+						},
+					},
+					Blocks: map[string]schema.Block{
+						"variables": schema.SetNestedBlock{
+							Description: "Set of profile variable values and assignment strategies stored on the template. " +
+								"When omitted, the variables already stored on the template are kept. " +
+								"Only the variables listed here are managed; other variables on the template (for example, ones added by Palette or the UI) are left untouched. " +
+								"Values are applied to attached clusters on the next cluster profile version upgrade; " +
+								"a variable whose definition is unchanged keeps the value already running on each cluster.",
+							NestedObject: schema.NestedBlockObject{
+								Attributes: map[string]schema.Attribute{
+									"name": schema.StringAttribute{
+										Required:    true,
+										Description: "Name of the variable.",
+									},
+									"value": schema.StringAttribute{
+										Optional:    true,
+										Description: "Value of the variable. Applied to every attached cluster when `assign_strategy` is `all`, or to each cluster in `cluster_ids` when `assign_strategy` is `cluster`.",
+									},
+									"assign_strategy": schema.StringAttribute{
+										Optional:    true,
+										Computed:    true,
+										Default:     stringdefault.StaticString(clusterTemplateAssignStrategyAll),
+										Validators:  []validator.String{stringvalidator.OneOf(clusterTemplateAssignStrategyAll, clusterTemplateAssignStrategyCluster)},
+										Description: "Assignment strategy for the variable. Allowed values are `all` or `cluster`. Default is `all`.",
+									},
+									"cluster_ids": schema.SetAttribute{
+										Optional:    true,
+										ElementType: types.StringType,
+										Description: "UIDs of the specific clusters `value` applies to when `assign_strategy` is `cluster`. Ignored when `assign_strategy` is `all` (the value applies to every cluster attached to the template).",
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			"policy": schema.ListNestedBlock{
+				Description: "List of policy references.",
+				Validators:  atMostOne(), // Only one policy is supported for now
+				NestedObject: schema.NestedBlockObject{
+					Attributes: map[string]schema.Attribute{
+						"id": schema.StringAttribute{
+							Required:    true,
+							Description: "ID of the policy.",
+						},
+						"kind": schema.StringAttribute{
+							Optional:    true,
+							Description: "Kind of the policy.",
+						},
+					},
+				},
+			},
+			"timeouts": timeouts.Block(ctx, timeouts.Opts{Create: true, Update: true, Delete: true}),
 		},
 	}
-
-	uid, err := c.CreateClusterConfigTemplate(template)
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	d.SetId(*uid.UID)
-	return resourceClusterConfigTemplateRead(ctx, d, m)
 }
 
-func resourceClusterConfigTemplateRead(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	c := getV1ClientWithResourceContext(m, d.Get("context").(string))
-	var diags diag.Diagnostics
-	uid := d.Id()
+// ModifyPlan keeps the computed attributes when nothing else changes. The
+// Framework marks them unknown as soon as the configuration differs from the
+// state, which is also the case when the attribute plan modifiers then carry
+// the stored variables over, and Terraform would report a pointless update.
+func (r *clusterConfigTemplateResource) ModifyPlan(ctx context.Context, req resource.ModifyPlanRequest, resp *resource.ModifyPlanResponse) {
+	if req.State.Raw.IsNull() || req.Plan.Raw.IsNull() {
+		return
+	}
+	var plan, state clusterConfigTemplateModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	if !plan.AttachedCluster.IsUnknown() && !plan.ExecutionState.IsUnknown() {
+		return
+	}
+	if !plan.Name.Equal(state.Name) || !plan.Context.Equal(state.Context) || !plan.Description.Equal(state.Description) ||
+		!plan.Tags.Equal(state.Tags) || !plan.CloudType.Equal(state.CloudType) || !plan.ClusterProfile.Equal(state.ClusterProfile) ||
+		!plan.Policy.Equal(state.Policy) || !plan.UpgradeNow.Equal(state.UpgradeNow) || !plan.Timeouts.Equal(state.Timeouts) {
+		return
+	}
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("attached_cluster"), state.AttachedCluster)...)
+	resp.Diagnostics.Append(resp.Plan.SetAttribute(ctx, path.Root("execution_state"), state.ExecutionState)...)
+}
 
-	template, err := c.GetClusterConfigTemplate(uid)
+func (r *clusterConfigTemplateResource) Configure(_ context.Context, req resource.ConfigureRequest, resp *resource.ConfigureResponse) {
+	r.configure(req, resp)
+}
+
+func (r *clusterConfigTemplateResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
+	var plan clusterConfigTemplateModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+	_, diags := plan.Timeouts.Create(ctx, clusterConfigTemplateOperationTimeout)
+	resp.Diagnostics.Append(diags...)
+
+	template, err := toClusterConfigTemplate(ctx, plan)
 	if err != nil {
-		return handleReadError(d, err, diags)
+		resp.Diagnostics.AddError(err.Error(), "")
+		return
 	}
-
-	if err := d.Set("name", template.Metadata.Name); err != nil {
-		return diag.FromErr(err)
+	c := r.client(plan.Context.ValueString())
+	uid, err := c.CreateClusterConfigTemplate(template)
+	if err != nil {
+		addAPIError(&resp.Diagnostics, err)
+		return
 	}
+	plan.ID = types.StringValue(*uid.UID)
+	r.save(ctx, plan.Context.ValueString(), &plan, &resp.Diagnostics, &resp.State, resp.Private)
+}
 
-	if err := d.Set("tags", flattenTags(template.Metadata.Labels)); err != nil {
-		return diag.FromErr(err)
-	}
-
-	// Get description from annotations if it exists
-	if template.Metadata.Annotations != nil {
-		if description, found := template.Metadata.Annotations["description"]; found {
-			if err := d.Set("description", description); err != nil {
-				return diag.FromErr(err)
-			}
+// save reads what Palette computes, and saves the state: apart from that the state is the plan, as the
+// Framework requires. An error in reading it still saves the template that was written.
+func (r *clusterConfigTemplateResource) save(ctx context.Context, templateContext string, plan *clusterConfigTemplateModel, diags *diag.Diagnostics, state stateSetter, private privateStateWriter) {
+	plan.AttachedCluster = types.ListValueMust(types.ObjectType{AttrTypes: clusterConfigTemplateAttachedAttrTypes}, []attr.Value{})
+	plan.ExecutionState = types.StringNull()
+	template, err := r.client(templateContext).GetClusterConfigTemplate(plan.ID.ValueString())
+	if err != nil {
+		addAPIError(diags, err)
+	} else if template != nil {
+		var d diag.Diagnostics
+		plan.AttachedCluster, d = flattenClusterConfigTemplateAttached(ctx, template)
+		diags.Append(d...)
+		if template.Status != nil {
+			plan.ExecutionState = types.StringValue(template.Status.State)
 		}
+	}
+	diags.Append(saveExplicitEmpty(ctx, private, plan.refreshedOptionals(ctx))...)
+	diags.Append(state.Set(ctx, plan)...)
+}
+
+func (r *clusterConfigTemplateResource) Read(ctx context.Context, req resource.ReadRequest, resp *resource.ReadResponse) {
+	var state clusterConfigTemplateModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+	c := r.client(state.Context.ValueString())
+	template, err := c.GetClusterConfigTemplate(state.ID.ValueString())
+	if err != nil {
+		resourceReadFailed(ctx, resp, err)
+		return
+	}
+	if template == nil || template.Metadata == nil {
+		resp.State.RemoveResource(ctx)
+		return
+	}
+	resp.Diagnostics.Append(r.flatten(ctx, c, &state, template, loadExplicitEmpty(ctx, req.Private))...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+}
+
+// flatten refreshes the state from the template.
+func (r *clusterConfigTemplateResource) flatten(ctx context.Context, c *client.V1Client, state *clusterConfigTemplateModel, template *models.V1ClusterTemplate, explicit explicitEmpty) diag.Diagnostics {
+	var diags diag.Diagnostics
+	state.Name = types.StringValue(template.Metadata.Name)
+	var d diag.Diagnostics
+	state.Tags, d = explicit.refreshStringSet(ctx, "tags", state.Tags, tagsOfLabels(template.Metadata.Labels))
+	diags.Append(d...)
+	// The description is kept in an annotation; one that is not there is not refreshed.
+	if description, found := template.Metadata.Annotations["description"]; found {
+		state.Description = explicit.refreshString("description", state.Description, description)
 	}
 
 	if template.Spec != nil {
-		if err := d.Set("cloud_type", template.Spec.CloudType); err != nil {
-			return diag.FromErr(err)
-		}
+		state.CloudType = types.StringValue(template.Spec.CloudType)
+		state.AttachedCluster, d = flattenClusterConfigTemplateAttached(ctx, template)
+		diags.Append(d...)
 
-		if err := d.Set("attached_cluster", flattenAttachedClusters(template.Spec.Clusters)); err != nil {
-			return diag.FromErr(err)
-		}
+		// Only the variables already managed in state are read back (all of them on import);
+		// "cluster"-strategy values come from the per-cluster assignments.
+		state.ClusterProfile, d = flattenClusterTemplateProfilesForState(ctx, c, state.ID.ValueString(), template.Spec.Profiles, state.ClusterProfile, explicit)
+		diags.Append(d...)
 
-		// Only the variables already managed in state are read back (all of
-		// them on import); "cluster"-strategy values come from the
-		// per-cluster assignments. See cluster_config_template_variables.go.
-		prior := templateProfilesFromSet(d.Get("cluster_profile"))
-		if err := d.Set("cluster_profile", flattenClusterTemplateProfilesForState(c, uid, template.Spec.Profiles, prior)); err != nil {
-			return diag.FromErr(err)
-		}
-
-		if err := d.Set("policy", flattenClusterTemplatePolicies(template.Spec.Policies)); err != nil {
-			return diag.FromErr(err)
-		}
+		state.Policy, d = flattenClusterConfigTemplatePolicies(ctx, template.Spec.Policies, state.Policy, explicit)
+		diags.Append(d...)
 	}
-
-	// Set execution state from status
 	if template.Status != nil {
-		if err := d.Set("execution_state", template.Status.State); err != nil {
-			return diag.FromErr(err)
-		}
+		state.ExecutionState = types.StringValue(template.Status.State)
 	}
-
-	return nil
+	return diags
 }
 
-func resourceClusterConfigTemplateUpdate(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	c := getV1ClientWithResourceContext(m, d.Get("context").(string))
+// tagsOfLabels is the tags of the labels of the API, as `key:value` or `key`.
+func tagsOfLabels(labels map[string]string) []string {
+	flat := flattenTags(labels)
+	out := make([]string, len(flat))
+	for i, t := range flat {
+		out[i] = t.(string)
+	}
+	return out
+}
+
+func flattenClusterConfigTemplateAttached(ctx context.Context, template *models.V1ClusterTemplate) (types.List, diag.Diagnostics) {
+	clusters := []clusterConfigTemplateAttachedModel{}
+	if template.Spec != nil {
+		for _, cluster := range template.Spec.Clusters {
+			clusters = append(clusters, clusterConfigTemplateAttachedModel{ClusterUID: types.StringValue(cluster.ClusterUID), Name: types.StringValue(cluster.Name)})
+		}
+	}
+	// The API returns a map: keep the order stable.
+	sort.Slice(clusters, func(i, j int) bool {
+		return clusters[i].ClusterUID.ValueString() < clusters[j].ClusterUID.ValueString()
+	})
+	return listOf(ctx, clusterConfigTemplateAttachedAttrTypes, clusters)
+}
+
+func flattenClusterConfigTemplatePolicies(ctx context.Context, policies []*models.V1PolicyRef, prior types.List, explicit explicitEmpty) (types.List, diag.Diagnostics) {
+	old, _ := decodeList[clusterConfigTemplatePolicyModel](ctx, prior)
+	out := make([]clusterConfigTemplatePolicyModel, 0, len(policies))
+	for i, policy := range policies {
+		if policy == nil {
+			continue
+		}
+		var priorKind types.String
+		if i < len(old) {
+			priorKind = old[i].Kind
+		}
+		out = append(out, clusterConfigTemplatePolicyModel{
+			ID:   types.StringValue(policy.UID),
+			Kind: explicit.refreshString(fmt.Sprintf("policy.%d.kind", i), priorKind, policy.Kind),
+		})
+	}
+	return listOf(ctx, clusterConfigTemplatePolicyAttrTypes, out)
+}
+
+// refreshedOptionals lists the optional attributes that Read refreshes, to remember in private
+// state which of them the configuration set to an empty value.
+func (m clusterConfigTemplateModel) refreshedOptionals(ctx context.Context) map[string]attr.Value {
+	values := map[string]attr.Value{
+		"description": m.Description,
+		"tags":        m.Tags,
+	}
+	policies, _ := decodeList[clusterConfigTemplatePolicyModel](ctx, m.Policy)
+	for i, p := range policies {
+		values[fmt.Sprintf("policy.%d.kind", i)] = p.Kind
+	}
+	profiles, _ := decodeSet[clusterTemplateProfileModel](ctx, m.ClusterProfile)
+	for _, p := range profiles {
+		variables, _ := decodeSet[clusterTemplateVariableModel](ctx, p.Variables)
+		for _, v := range variables {
+			key := "cluster_profile." + p.ID.ValueString() + ".variables." + v.Name.ValueString()
+			values[key+".value"] = v.Value
+			values[key+".cluster_ids"] = v.ClusterIDs
+		}
+	}
+	return values
+}
+
+func (r *clusterConfigTemplateResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
+	var plan, state clusterConfigTemplateModel
+	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
+	}
+	_, diags := plan.Timeouts.Update(ctx, clusterConfigTemplateOperationTimeout)
+	resp.Diagnostics.Append(diags...)
+	plan.ID = state.ID
+	uid := state.ID.ValueString()
+	c := r.client(plan.Context.ValueString())
 
 	// Handle metadata updates (name, tags, description)
-	if d.HasChanges("name", "tags", "description") {
-		metadataEntity := &models.V1ObjectMetaInputEntity{
-			Name:   d.Get("name").(string),
-			Labels: toTags(d),
+	if plan.Name.ValueString() != state.Name.ValueString() || plan.Description.ValueString() != state.Description.ValueString() || !sameStringSets(ctx, plan.Tags, state.Tags) {
+		labels, d := tagsFromSet(ctx, plan.Tags)
+		resp.Diagnostics.Append(d...)
+		if resp.Diagnostics.HasError() {
+			return
 		}
-
-		// Add description to annotations if provided
-		if description, ok := d.GetOk("description"); ok {
-			metadataEntity.Annotations = map[string]string{
-				"description": description.(string),
-			}
+		metadata := &models.V1ObjectMetaInputEntity{
+			Name:        plan.Name.ValueString(),
+			Labels:      labels,
+			Annotations: clusterConfigTemplateAnnotations(plan),
 		}
-
-		metadata := &models.V1ObjectMetaInputEntitySchema{
-			Metadata: metadataEntity,
-		}
-
-		err := c.UpdateClusterConfigTemplate(d.Id(), metadata)
-		if err != nil {
-			return diag.FromErr(err)
+		if err := c.UpdateClusterConfigTemplate(uid, &models.V1ObjectMetaInputEntitySchema{Metadata: metadata}); err != nil {
+			addAPIError(&resp.Diagnostics, err)
+			return
 		}
 	}
 
 	// Handle policy updates
-	if d.HasChange("policy") {
-		policies := d.Get("policy").([]interface{})
-		policiesEntity := &models.V1ClusterTemplatePoliciesUpdateEntity{
-			Policies: expandClusterTemplatePolicies(policies),
+	if !plan.Policy.Equal(state.Policy) {
+		policies, d := toClusterConfigTemplatePolicies(ctx, plan.Policy)
+		resp.Diagnostics.Append(d...)
+		if resp.Diagnostics.HasError() {
+			return
 		}
-
-		err := c.UpdateClusterConfigTemplatePolicies(d.Id(), policiesEntity)
-		if err != nil {
-			return diag.FromErr(err)
+		if err := c.UpdateClusterConfigTemplatePolicies(uid, &models.V1ClusterTemplatePoliciesUpdateEntity{Policies: policies}); err != nil {
+			addAPIError(&resp.Diagnostics, err)
+			return
 		}
 	}
 
-	// Structural changes go through the profiles PUT (merged with the
-	// variables Terraform does not manage); each changed "cluster"-strategy
-	// value goes through its own variables PATCH, as the UI does.
-	if d.HasChange("cluster_profile") {
-		if err := updateClusterConfigTemplateProfiles(c, d); err != nil {
-			return diag.FromErr(err)
+	// Structural changes go through the profiles PUT (merged with the variables Terraform does not
+	// manage); each changed "cluster"-strategy value goes through its own variables PATCH, as the UI does.
+	if !plan.ClusterProfile.Equal(state.ClusterProfile) {
+		if err := updateClusterConfigTemplateProfiles(ctx, c, uid, state.ClusterProfile, plan.ClusterProfile); err != nil {
+			addAPIError(&resp.Diagnostics, err)
+			return
 		}
 	}
 
 	// Handle upgrade trigger
-	if d.HasChange("upgrade_now") {
+	if plan.UpgradeNow.ValueString() != state.UpgradeNow.ValueString() {
 		// Trigger immediate upgrade for all clusters launched from this template
-		err := c.UpgradeClusterConfigTemplateClusters(d.Id())
-		if err != nil {
-			return diag.FromErr(err)
+		if err := c.UpgradeClusterConfigTemplateClusters(uid); err != nil {
+			addAPIError(&resp.Diagnostics, err)
+			return
 		}
 	}
-
-	return resourceClusterConfigTemplateRead(ctx, d, m)
+	r.save(ctx, plan.Context.ValueString(), &plan, &resp.Diagnostics, &resp.State, resp.Private)
 }
 
-func resourceClusterConfigTemplateDelete(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	c := getV1ClientWithResourceContext(m, d.Get("context").(string))
-
-	err := c.DeleteClusterConfigTemplate(d.Id())
-	if err != nil {
-		return diag.FromErr(err)
+func (r *clusterConfigTemplateResource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {
+	var state clusterConfigTemplateModel
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
+	if resp.Diagnostics.HasError() || !r.providerConfigured(&resp.Diagnostics) {
+		return
 	}
+	_, diags := state.Timeouts.Delete(ctx, clusterConfigTemplateOperationTimeout)
+	resp.Diagnostics.Append(diags...)
 
-	d.SetId("")
-
-	return nil
+	if err := r.client(state.Context.ValueString()).DeleteClusterConfigTemplate(state.ID.ValueString()); err != nil {
+		addAPIError(&resp.Diagnostics, err)
+	}
 }
 
-func resourceClusterConfigTemplateImport(ctx context.Context, d *schema.ResourceData, m interface{}) ([]*schema.ResourceData, error) {
-	// Import ID format: id_or_name:context (e.g. "test-tf-template:tenant" or "699d56ee625c44429c6c8b53:tenant")
-	scope, templateID, err := ParseResourceID(d)
-	if err != nil {
-		return nil, err
+// ImportState accepts `id_or_name:context`, the context being `project` or `tenant`.
+func (r *clusterConfigTemplateResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
+	if !r.providerConfigured(&resp.Diagnostics) {
+		return
 	}
-	c := getV1ClientWithResourceContext(m, scope)
+	scope, templateID, err := parseScopedID(req.ID)
+	if err != nil {
+		resp.Diagnostics.AddError(err.Error(), "")
+		return
+	}
+	c := r.client(scope)
 
+	uid := ""
 	// Try by UID first
 	template, err := c.GetClusterConfigTemplate(templateID)
-	if err == nil && template != nil {
-		d.SetId(template.Metadata.UID)
-		if err := d.Set("context", scope); err != nil {
-			return nil, err
-		}
-		diags := resourceClusterConfigTemplateRead(ctx, d, m)
-		if diags.HasError() {
-			return nil, diags[0].Validate()
-		}
-		return []*schema.ResourceData{d}, nil
-	}
-	if err != nil && !herr.IsNotFound(err) {
-		return nil, fmt.Errorf("unable to retrieve cluster config template '%s': %w", templateID, err)
+	if err == nil && template != nil && template.Metadata != nil {
+		uid = template.Metadata.UID
+	} else if err != nil && !herr.IsNotFound(err) {
+		resp.Diagnostics.AddError(fmt.Sprintf("unable to retrieve cluster config template '%s': %s", templateID, err), "")
+		return
 	}
 
-	// Try by name
-	templateSummary, nameErr := c.GetClusterConfigTemplateByName(templateID)
-	if nameErr != nil {
-		return nil, fmt.Errorf("unable to retrieve cluster config template by name or id '%s': %w", templateID, nameErr)
-	}
-	if templateSummary == nil || templateSummary.Metadata == nil {
-		return nil, fmt.Errorf("cluster config template '%s' not found in context %s", templateID, scope)
-	}
-	templateUID := templateSummary.Metadata.UID
-	if templateUID == "" {
-		return nil, fmt.Errorf("cluster config template with name '%s' has no UID", templateID)
+	if uid == "" {
+		// Try by name
+		summary, nameErr := c.GetClusterConfigTemplateByName(templateID)
+		if nameErr != nil {
+			resp.Diagnostics.AddError(fmt.Sprintf("unable to retrieve cluster config template by name or id '%s': %s", templateID, nameErr), "")
+			return
+		}
+		if summary == nil || summary.Metadata == nil {
+			resp.Diagnostics.AddError(fmt.Sprintf("cluster config template '%s' not found in context %s", templateID, scope), "")
+			return
+		}
+		uid = summary.Metadata.UID
+		if uid == "" {
+			resp.Diagnostics.AddError(fmt.Sprintf("cluster config template with name '%s' has no UID", templateID), "")
+			return
+		}
 	}
 
-	d.SetId(templateUID)
-	if err := d.Set("context", scope); err != nil {
-		return nil, err
-	}
-	diags := resourceClusterConfigTemplateRead(ctx, d, m)
-	if diags.HasError() {
-		return nil, diags[0].Validate()
-	}
-	return []*schema.ResourceData{d}, nil
+	// Terraform reads the template after this, to fill in the rest of the state.
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("id"), uid)...)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("context"), scope)...)
 }
 
-// Hash functions for sets
-
-func resourceClusterConfigTemplateProfileHash(v interface{}) int {
-	var buf strings.Builder
-	m := v.(map[string]interface{})
-
-	if id, ok := m["id"].(string); ok {
-		buf.WriteString(fmt.Sprintf("%s-", id))
+func clusterConfigTemplateAnnotations(m clusterConfigTemplateModel) map[string]string {
+	if m.Description.ValueString() == "" {
+		return nil
 	}
-	if variablesSet, ok := m["variables"].(*schema.Set); ok && variablesSet.Len() > 0 {
-		hashes := make([]int, 0, variablesSet.Len())
-		for _, v := range variablesSet.List() {
-			hashes = append(hashes, resourceClusterConfigTemplateVariableHash(v))
-		}
-		sort.Ints(hashes)
-		for _, h := range hashes {
-			buf.WriteString(fmt.Sprintf("%d-", h))
-		}
-	}
-
-	return schema.HashString(buf.String())
+	return map[string]string{"description": m.Description.ValueString()}
 }
 
-func resourceClusterConfigTemplateVariableHash(v interface{}) int {
-	var buf strings.Builder
-	m := v.(map[string]interface{})
-
-	if name, ok := m["name"].(string); ok {
-		buf.WriteString(fmt.Sprintf("%s-", name))
-	}
-	if value, ok := m["value"].(string); ok {
-		buf.WriteString(fmt.Sprintf("%s-", value))
-	}
-	if strategy, ok := m["assign_strategy"].(string); ok {
-		buf.WriteString(fmt.Sprintf("%s-", strategy))
-	}
-	if clusterIDs, ok := m["cluster_ids"].(*schema.Set); ok && clusterIDs.Len() > 0 {
-		ids := make([]string, 0, clusterIDs.Len())
-		for _, id := range clusterIDs.List() {
-			ids = append(ids, id.(string))
-		}
-		sort.Strings(ids)
-		buf.WriteString(fmt.Sprintf("%s-", strings.Join(ids, ",")))
-	}
-
-	return schema.HashString(buf.String())
-}
-
-// keepStoredClusterTemplateVariables makes cluster_profile.variables behave as
-// Optional+Computed. The profile set hash includes each profile's variables
-// (so variable edits are diffed at all), which means a profile written without
-// a variables block hashes differently from the stored one and would plan a
-// replace that wipes the template's variables. For every configured profile
-// with no variables, carry the stored variables of the same profile id
-// forward into the plan.
-func keepStoredClusterTemplateVariables(_ context.Context, diff *schema.ResourceDiff, _ interface{}) error {
-	if diff.Id() == "" || !diff.HasChange("cluster_profile") {
-		return nil
-	}
-
-	oldRaw, newRaw := diff.GetChange("cluster_profile")
-	oldProfiles, ok := oldRaw.(*schema.Set)
-	if !ok {
-		return nil
-	}
-	newProfiles, ok := newRaw.(*schema.Set)
-	if !ok {
-		return nil
-	}
-
-	storedVariables := make(map[string]*schema.Set, oldProfiles.Len())
-	for _, profile := range oldProfiles.List() {
-		p := profile.(map[string]interface{})
-		if variables, ok := p["variables"].(*schema.Set); ok && variables.Len() > 0 {
-			storedVariables[p["id"].(string)] = variables
-		}
-	}
-
-	merged := make([]interface{}, 0, newProfiles.Len())
-	carried := false
-	for _, profile := range newProfiles.List() {
-		p := profile.(map[string]interface{})
-		variables, _ := p["variables"].(*schema.Set)
-		if stored, found := storedVariables[p["id"].(string)]; found && (variables == nil || variables.Len() == 0) {
-			p = map[string]interface{}{
-				"id":        p["id"],
-				"variables": stored,
-			}
-			carried = true
-		}
-		merged = append(merged, p)
-	}
-
-	if !carried {
-		return nil
-	}
-	return diff.SetNew("cluster_profile", merged)
-}
-
-// Helper functions for expanding and flattening
-
-func expandClusterTemplateProfiles(profiles []interface{}) []*models.V1ClusterTemplateProfile {
-	if len(profiles) == 0 {
-		return nil
-	}
-
-	result := make([]*models.V1ClusterTemplateProfile, len(profiles))
-	for i, profile := range profiles {
-		p := profile.(map[string]interface{})
-		profileEntity := &models.V1ClusterTemplateProfile{
-			UID: p["id"].(string),
-		}
-
-		// Expand variables if present (now a set)
-		if variablesSet, ok := p["variables"].(*schema.Set); ok && variablesSet.Len() > 0 {
-			profileEntity.Variables = expandClusterTemplateProfileVariables(variablesSet.List())
-		}
-
-		result[i] = profileEntity
-	}
-
-	return result
-}
-
-func expandClusterTemplateProfileVariables(variables []interface{}) []*models.V1ClusterTemplateVariable {
-	if len(variables) == 0 {
-		return nil
-	}
-
-	result := make([]*models.V1ClusterTemplateVariable, len(variables))
-	for i, variable := range variables {
-		v := variable.(map[string]interface{})
-		varEntity := &models.V1ClusterTemplateVariable{
-			Name: v["name"].(string),
-		}
-
-		value, _ := v["value"].(string)
-		varEntity.Value = value
-
-		if assignStrategy, ok := v["assign_strategy"].(string); ok && assignStrategy != "" {
-			varEntity.AssignStrategy = assignStrategy
-		}
-
-		// For "cluster" strategy the template resolves each cluster's value
-		// from its stored clusters list, so cluster_ids is persisted there.
-		if varEntity.AssignStrategy == "cluster" {
-			if clusterIDs, ok := v["cluster_ids"].(*schema.Set); ok {
-				ids := make([]string, 0, clusterIDs.Len())
-				for _, id := range clusterIDs.List() {
-					ids = append(ids, id.(string))
-				}
-				sort.Strings(ids)
-				for _, id := range ids {
-					varEntity.Clusters = append(varEntity.Clusters, &models.V1ClusterVariableValue{
-						UID:   id,
-						Value: value,
-					})
-				}
-			}
-		}
-
-		result[i] = varEntity
-	}
-
-	return result
-}
-
-func expandClusterTemplatePolicies(policies []interface{}) []*models.V1PolicyRef {
+func toClusterConfigTemplatePolicies(ctx context.Context, list types.List) ([]*models.V1PolicyRef, diag.Diagnostics) {
+	policies, diags := decodeList[clusterConfigTemplatePolicyModel](ctx, list)
 	if len(policies) == 0 {
-		return nil
+		return nil, diags
 	}
-
-	result := make([]*models.V1PolicyRef, len(policies))
-	for i, policy := range policies {
-		p := policy.(map[string]interface{})
-		result[i] = &models.V1PolicyRef{
-			UID:  p["id"].(string),
-			Kind: p["kind"].(string),
-		}
+	out := make([]*models.V1PolicyRef, 0, len(policies))
+	for _, p := range policies {
+		out = append(out, &models.V1PolicyRef{UID: p.ID.ValueString(), Kind: p.Kind.ValueString()})
 	}
-
-	return result
+	return out, diags
 }
 
-func flattenClusterTemplateProfiles(profiles []*models.V1ClusterTemplateProfile) *schema.Set {
-	if profiles == nil {
-		return schema.NewSet(resourceClusterConfigTemplateProfileHash, []interface{}{})
+// toClusterConfigTemplate builds the request that creates the template.
+func toClusterConfigTemplate(ctx context.Context, plan clusterConfigTemplateModel) (*models.V1ClusterTemplateEntity, error) {
+	labels, diags := tagsFromSet(ctx, plan.Tags)
+	if diags.HasError() {
+		return nil, fmt.Errorf("cannot read the tags")
 	}
-
-	result := make([]interface{}, len(profiles))
-	for i, profile := range profiles {
-		profileMap := map[string]interface{}{
-			"id": profile.UID,
-		}
-
-		// Flatten variables if present (now returns a set)
-		if len(profile.Variables) > 0 {
-			profileMap["variables"] = flattenClusterTemplateProfileVariables(profile.Variables)
-		} else {
-			profileMap["variables"] = schema.NewSet(resourceClusterConfigTemplateVariableHash, []interface{}{})
-		}
-
-		result[i] = profileMap
+	profiles, diags := toClusterTemplateProfiles(ctx, plan.ClusterProfile)
+	if diags.HasError() {
+		return nil, fmt.Errorf("cannot read the cluster_profile")
 	}
-
-	return schema.NewSet(resourceClusterConfigTemplateProfileHash, result)
-}
-
-func flattenClusterTemplateProfileVariables(variables []*models.V1ClusterTemplateVariable) *schema.Set {
-	if variables == nil {
-		return schema.NewSet(resourceClusterConfigTemplateVariableHash, []interface{}{})
+	policies, diags := toClusterConfigTemplatePolicies(ctx, plan.Policy)
+	if diags.HasError() {
+		return nil, fmt.Errorf("cannot read the policy")
 	}
-
-	result := make([]interface{}, 0, len(variables))
-	for _, variable := range variables {
-		if variable == nil {
-			continue
-		}
-
-		// The backend treats an empty assign strategy as "cluster".
-		assignStrategy := variable.AssignStrategy
-		if assignStrategy == "" {
-			assignStrategy = "cluster"
-		}
-
-		value := variable.Value
-		clusterIDs := make([]interface{}, 0, len(variable.Clusters))
-		for _, cluster := range variable.Clusters {
-			if cluster == nil || cluster.UID == "" {
-				continue
-			}
-			clusterIDs = append(clusterIDs, cluster.UID)
-			if value == "" {
-				value = cluster.Value
-			}
-		}
-
-		result = append(result, map[string]interface{}{
-			"name":            variable.Name,
-			"value":           value,
-			"assign_strategy": assignStrategy,
-			"cluster_ids":     schema.NewSet(schema.HashString, clusterIDs),
-		})
-	}
-
-	return schema.NewSet(resourceClusterConfigTemplateVariableHash, result)
-}
-
-func flattenClusterTemplatePolicies(policies []*models.V1PolicyRef) []interface{} {
-	if policies == nil {
-		return []interface{}{}
-	}
-
-	result := make([]interface{}, len(policies))
-	for i, policy := range policies {
-		result[i] = map[string]interface{}{
-			"id":   policy.UID,
-			"kind": policy.Kind,
-		}
-	}
-
-	return result
-}
-
-func flattenAttachedClusters(clusters map[string]models.V1ClusterTemplateSpcRef) []interface{} {
-	if len(clusters) == 0 {
-		return []interface{}{}
-	}
-
-	result := make([]interface{}, 0, len(clusters))
-	for _, cluster := range clusters {
-		result = append(result, map[string]interface{}{
-			"cluster_uid": cluster.ClusterUID,
-			"name":        cluster.Name,
-		})
-	}
-
-	return result
+	return &models.V1ClusterTemplateEntity{
+		Metadata: &models.V1ObjectMetaInputEntity{
+			Name:        plan.Name.ValueString(),
+			Labels:      labels,
+			Annotations: clusterConfigTemplateAnnotations(plan),
+		},
+		Spec: &models.V1ClusterTemplateEntitySpec{
+			CloudType: plan.CloudType.ValueString(),
+			Profiles:  profiles,
+			Policies:  policies,
+		},
+	}, nil
 }

@@ -1,11 +1,15 @@
 package spectrocloud
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"sort"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-framework/attr"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
 	"github.com/spectrocloud/palette-sdk-go/client"
 )
@@ -20,6 +24,9 @@ import (
 //     (everything on import, or when state holds none for that profile).
 //   - "cluster"-strategy values are read from the per-cluster assignments
 //     (assignedValue), because the template document does not carry them.
+//   - A profile written without variables carries the variables stored for
+//     the same profile (plan modifier carryStoredTemplateVariables): in SDK v2
+//     the attribute was Optional+Computed, which a Framework block cannot be.
 //   - Structural changes go through the profiles PUT, merged with the
 //     unmanaged variables already on the template.
 //   - Each changed "cluster"-strategy value goes through its own variables
@@ -49,18 +56,42 @@ type clusterTemplateVariablePatch struct {
 	ClusterIDs []string
 }
 
-func templateVariableFromMap(v map[string]interface{}) templateVariable {
-	tv := templateVariable{}
-	tv.Name, _ = v["name"].(string)
-	tv.Value, _ = v["value"].(string)
-	tv.AssignStrategy, _ = v["assign_strategy"].(string)
+// clusterTemplateProfileModel is one cluster_profile block.
+type clusterTemplateProfileModel struct {
+	ID        types.String `tfsdk:"id"`
+	Variables types.Set    `tfsdk:"variables"`
+}
+
+// clusterTemplateVariableModel is one cluster_profile.variables block.
+type clusterTemplateVariableModel struct {
+	Name           types.String `tfsdk:"name"`
+	Value          types.String `tfsdk:"value"`
+	AssignStrategy types.String `tfsdk:"assign_strategy"`
+	ClusterIDs     types.Set    `tfsdk:"cluster_ids"`
+}
+
+var (
+	clusterTemplateVariableAttrTypes = map[string]attr.Type{
+		"name":            types.StringType,
+		"value":           types.StringType,
+		"assign_strategy": types.StringType,
+		"cluster_ids":     types.SetType{ElemType: types.StringType},
+	}
+	clusterTemplateProfileAttrTypes = map[string]attr.Type{
+		"id":        types.StringType,
+		"variables": types.SetType{ElemType: types.ObjectType{AttrTypes: clusterTemplateVariableAttrTypes}},
+	}
+)
+
+// templateVariableFromModel converts a variable block to its plain form.
+func templateVariableFromModel(ctx context.Context, m clusterTemplateVariableModel) templateVariable {
+	tv := templateVariable{Name: m.Name.ValueString(), Value: m.Value.ValueString(), AssignStrategy: m.AssignStrategy.ValueString()}
 	if tv.AssignStrategy == "" {
 		tv.AssignStrategy = clusterTemplateAssignStrategyAll
 	}
-	if ids, ok := v["cluster_ids"].(*schema.Set); ok {
-		for _, id := range ids.List() {
-			tv.ClusterIDs = append(tv.ClusterIDs, id.(string))
-		}
+	tv.ClusterIDs, _ = stringsFromSet(ctx, m.ClusterIDs)
+	if len(tv.ClusterIDs) == 0 {
+		tv.ClusterIDs = nil
 	}
 	sort.Strings(tv.ClusterIDs)
 	return tv
@@ -68,30 +99,104 @@ func templateVariableFromMap(v map[string]interface{}) templateVariable {
 
 // templateProfilesFromSet converts a cluster_profile set into templateProfiles.
 // Every profile id is present, even when it has no variables.
-func templateProfilesFromSet(raw interface{}) templateProfiles {
+func templateProfilesFromSet(ctx context.Context, set types.Set) (templateProfiles, diag.Diagnostics) {
 	out := templateProfiles{}
-	set, ok := raw.(*schema.Set)
-	if !ok || set == nil {
-		return out
+	profiles, diags := decodeSet[clusterTemplateProfileModel](ctx, set)
+	for _, p := range profiles {
+		vars := map[string]templateVariable{}
+		variables, d := decodeSet[clusterTemplateVariableModel](ctx, p.Variables)
+		diags.Append(d...)
+		for _, v := range variables {
+			tv := templateVariableFromModel(ctx, v)
+			vars[tv.Name] = tv
+		}
+		out[p.ID.ValueString()] = vars
 	}
-	for _, p := range set.List() {
-		pm, ok := p.(map[string]interface{})
-		if !ok {
+	return out, diags
+}
+
+// toClusterTemplateProfiles is the profiles of a create or update request, ordered by id.
+func toClusterTemplateProfiles(ctx context.Context, set types.Set) ([]*models.V1ClusterTemplateProfile, diag.Diagnostics) {
+	profiles, diags := templateProfilesFromSet(ctx, set)
+	if len(profiles) == 0 {
+		return nil, diags
+	}
+	ids := make([]string, 0, len(profiles))
+	for id := range profiles {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	out := make([]*models.V1ClusterTemplateProfile, 0, len(ids))
+	for _, id := range ids {
+		entity := &models.V1ClusterTemplateProfile{UID: id}
+		for _, name := range sortedKeys(profiles[id]) {
+			entity.Variables = append(entity.Variables, toClusterTemplateVariable(profiles[id][name]))
+		}
+		out = append(out, entity)
+	}
+	return out, diags
+}
+
+func toClusterTemplateVariable(tv templateVariable) *models.V1ClusterTemplateVariable {
+	entity := &models.V1ClusterTemplateVariable{Name: tv.Name, Value: tv.Value, AssignStrategy: tv.AssignStrategy}
+	// For "cluster" strategy the template resolves each cluster's value from its stored
+	// clusters list, so cluster_ids is persisted there.
+	if tv.AssignStrategy == clusterTemplateAssignStrategyCluster {
+		for _, id := range tv.ClusterIDs {
+			entity.Clusters = append(entity.Clusters, &models.V1ClusterVariableValue{UID: id, Value: tv.Value})
+		}
+	}
+	return entity
+}
+
+// carryStoredTemplateVariables keeps the variables stored on the template when a profile is
+// written without a variables block, as the Optional+Computed attribute of SDK v2 did. Without it
+// a profile written without variables would differ from the stored one and the update would wipe
+// the variables of the template. Terraform does not check the contents of a set block against
+// the configuration, only how many elements there are, so this does not change the count.
+type carryStoredTemplateVariables struct{}
+
+func (carryStoredTemplateVariables) Description(context.Context) string {
+	return "A profile without variables keeps the variables already stored on the template for it."
+}
+
+func (m carryStoredTemplateVariables) MarkdownDescription(ctx context.Context) string {
+	return m.Description(ctx)
+}
+
+func (carryStoredTemplateVariables) PlanModifySet(ctx context.Context, req planmodifier.SetRequest, resp *planmodifier.SetResponse) {
+	if req.StateValue.IsNull() || req.StateValue.IsUnknown() || req.PlanValue.IsNull() || req.PlanValue.IsUnknown() {
+		return
+	}
+	stored, d := decodeSet[clusterTemplateProfileModel](ctx, req.StateValue)
+	resp.Diagnostics.Append(d...)
+	planned, d := decodeSet[clusterTemplateProfileModel](ctx, req.PlanValue)
+	resp.Diagnostics.Append(d...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+	variablesOf := map[string]types.Set{}
+	for _, p := range stored {
+		if !p.ID.IsUnknown() && !p.Variables.IsNull() && !p.Variables.IsUnknown() && len(p.Variables.Elements()) > 0 {
+			variablesOf[p.ID.ValueString()] = p.Variables
+		}
+	}
+	carried := false
+	for i, p := range planned {
+		if p.ID.IsNull() || p.ID.IsUnknown() || p.Variables.IsUnknown() || len(p.Variables.Elements()) > 0 {
 			continue
 		}
-		id, _ := pm["id"].(string)
-		vars := map[string]templateVariable{}
-		if vs, ok := pm["variables"].(*schema.Set); ok {
-			for _, v := range vs.List() {
-				if vm, ok := v.(map[string]interface{}); ok {
-					tv := templateVariableFromMap(vm)
-					vars[tv.Name] = tv
-				}
-			}
+		if variables, found := variablesOf[p.ID.ValueString()]; found {
+			planned[i].Variables = variables
+			carried = true
 		}
-		out[id] = vars
 	}
-	return out
+	if !carried {
+		return
+	}
+	set, d := modelSet(ctx, clusterTemplateProfileAttrTypes, planned)
+	resp.Diagnostics.Append(d...)
+	resp.PlanValue = set
 }
 
 func sameStrings(a, b []string) bool {
@@ -230,29 +335,33 @@ func toClusterTemplateVariablePatchEntity(p clusterTemplateVariablePatch) *model
 // updateClusterConfigTemplateProfiles writes a cluster_profile change: one
 // PUT for structural changes (merged with unmanaged server variables), then
 // one PATCH per changed "cluster"-strategy variable.
-func updateClusterConfigTemplateProfiles(c *client.V1Client, d *schema.ResourceData) error {
-	oldRaw, newRaw := d.GetChange("cluster_profile")
-	oldProfiles := templateProfilesFromSet(oldRaw)
-	newProfiles := templateProfilesFromSet(newRaw)
+func updateClusterConfigTemplateProfiles(ctx context.Context, c *client.V1Client, uid string, oldSet, newSet types.Set) error {
+	oldProfiles, diags := templateProfilesFromSet(ctx, oldSet)
+	newProfiles, d := templateProfilesFromSet(ctx, newSet)
+	diags.Append(d...)
+	body, d := toClusterTemplateProfiles(ctx, newSet)
+	diags.Append(d...)
+	if diags.HasError() {
+		return fmt.Errorf("cannot read the cluster_profile")
+	}
 
 	needPut, patches := planClusterTemplateProfileUpdate(oldProfiles, newProfiles)
 
 	if needPut {
-		body := expandClusterTemplateProfiles(newRaw.(*schema.Set).List())
-		template, err := c.GetClusterConfigTemplate(d.Id())
+		template, err := c.GetClusterConfigTemplate(uid)
 		if err != nil {
-			return fmt.Errorf("reading cluster config template %s before updating profiles: %w", d.Id(), err)
+			return fmt.Errorf("reading cluster config template %s before updating profiles: %w", uid, err)
 		}
 		if template != nil && template.Spec != nil {
 			mergeUnmanagedTemplateVariables(body, template.Spec.Profiles, oldProfiles)
 		}
-		if err := c.UpdateClusterConfigTemplateProfiles(d.Id(), &models.V1ClusterTemplateProfilesUpdateEntity{Profiles: body}); err != nil {
+		if err := c.UpdateClusterConfigTemplateProfiles(uid, &models.V1ClusterTemplateProfilesUpdateEntity{Profiles: body}); err != nil {
 			return err
 		}
 	}
 
 	for _, p := range patches {
-		if err := c.UpdateClusterConfigTemplateProfilesVariables(d.Id(), toClusterTemplateVariablePatchEntity(p)); err != nil {
+		if err := c.UpdateClusterConfigTemplateProfilesVariables(uid, toClusterTemplateVariablePatchEntity(p)); err != nil {
 			return fmt.Errorf("updating variable %q of profile %s: %w", p.Name, p.ProfileUID, err)
 		}
 	}
@@ -310,17 +419,60 @@ func clusterTemplateAssignedValues(c *client.V1Client, templateUID, profileUID s
 	return out, nil
 }
 
+// templateVariablesFromAPI converts the variables of a profile of the template to their plain form.
+func templateVariablesFromAPI(variables []*models.V1ClusterTemplateVariable) []templateVariable {
+	out := make([]templateVariable, 0, len(variables))
+	for _, variable := range variables {
+		if variable == nil {
+			continue
+		}
+		// The backend treats an empty assign strategy as "cluster".
+		tv := templateVariable{Name: variable.Name, Value: variable.Value, AssignStrategy: variable.AssignStrategy}
+		if tv.AssignStrategy == "" {
+			tv.AssignStrategy = clusterTemplateAssignStrategyCluster
+		}
+		for _, cluster := range variable.Clusters {
+			if cluster == nil || cluster.UID == "" {
+				continue
+			}
+			tv.ClusterIDs = append(tv.ClusterIDs, cluster.UID)
+			if tv.Value == "" {
+				tv.Value = cluster.Value
+			}
+		}
+		sort.Strings(tv.ClusterIDs)
+		out = append(out, tv)
+	}
+	return out
+}
+
 // flattenClusterTemplateProfilesForState builds the cluster_profile set for
 // the resource state. For each profile it keeps only the variable names in
 // prior (all of them when prior holds none for that profile) and reads
-// "cluster"-strategy values from the per-cluster assignments.
-func flattenClusterTemplateProfilesForState(c *client.V1Client, templateUID string, profiles []*models.V1ClusterTemplateProfile, prior templateProfiles) *schema.Set {
-	result := make([]interface{}, 0, len(profiles))
+// "cluster"-strategy values from the per-cluster assignments. An empty value or
+// empty cluster_ids stays null, as SDK v2 stored them empty, unless the
+// configuration set them empty explicitly.
+func flattenClusterTemplateProfilesForState(ctx context.Context, c *client.V1Client, templateUID string, profiles []*models.V1ClusterTemplateProfile, prior types.Set, explicit explicitEmpty) (types.Set, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	priorModels, d := decodeSet[clusterTemplateProfileModel](ctx, prior)
+	diags.Append(d...)
+	priorVariables := map[string]map[string]clusterTemplateVariableModel{}
+	for _, p := range priorModels {
+		byName := map[string]clusterTemplateVariableModel{}
+		variables, d := decodeSet[clusterTemplateVariableModel](ctx, p.Variables)
+		diags.Append(d...)
+		for _, v := range variables {
+			byName[v.Name.ValueString()] = v
+		}
+		priorVariables[p.ID.ValueString()] = byName
+	}
+
+	result := make([]clusterTemplateProfileModel, 0, len(profiles))
 	for _, profile := range profiles {
 		if profile == nil {
 			continue
 		}
-		priorVars := prior[profile.UID]
+		priorVars := priorVariables[profile.UID]
 
 		kept := make([]*models.V1ClusterTemplateVariable, 0, len(profile.Variables))
 		for _, v := range profile.Variables {
@@ -335,14 +487,11 @@ func flattenClusterTemplateProfilesForState(c *client.V1Client, templateUID stri
 			kept = append(kept, v)
 		}
 
-		flat := flattenClusterTemplateProfileVariables(kept)
-
 		var assigned map[string]map[string]string
 		fetched := false
-		vars := make([]interface{}, 0, flat.Len())
-		for _, raw := range flat.List() {
-			vm := raw.(map[string]interface{})
-			tv := templateVariableFromMap(vm)
+		variables := make([]clusterTemplateVariableModel, 0, len(kept))
+		for _, tv := range templateVariablesFromAPI(kept) {
+			priorVar := priorVars[tv.Name]
 			if tv.AssignStrategy == clusterTemplateAssignStrategyCluster && len(tv.ClusterIDs) > 0 {
 				if !fetched {
 					fetched = true
@@ -352,15 +501,23 @@ func flattenClusterTemplateProfilesForState(c *client.V1Client, templateUID stri
 						log.Printf("[WARN] cluster config template %s: reading variable assignments of profile %s: %v", templateUID, profile.UID, err)
 					}
 				}
-				vm["value"] = clusterStrategyVariableReadValue(priorVars[tv.Name].Value, tv.Value, tv.ClusterIDs, assigned[tv.Name])
+				tv.Value = clusterStrategyVariableReadValue(priorVar.Value.ValueString(), tv.Value, tv.ClusterIDs, assigned[tv.Name])
 			}
-			vars = append(vars, vm)
+			key := "cluster_profile." + profile.UID + ".variables." + tv.Name
+			ids, d := explicit.refreshStringSet(ctx, key+".cluster_ids", priorVar.ClusterIDs, tv.ClusterIDs)
+			diags.Append(d...)
+			variables = append(variables, clusterTemplateVariableModel{
+				Name:           types.StringValue(tv.Name),
+				Value:          explicit.refreshString(key+".value", priorVar.Value, tv.Value),
+				AssignStrategy: types.StringValue(tv.AssignStrategy),
+				ClusterIDs:     ids,
+			})
 		}
-
-		result = append(result, map[string]interface{}{
-			"id":        profile.UID,
-			"variables": schema.NewSet(resourceClusterConfigTemplateVariableHash, vars),
-		})
+		set, d := modelSet(ctx, clusterTemplateVariableAttrTypes, variables)
+		diags.Append(d...)
+		result = append(result, clusterTemplateProfileModel{ID: types.StringValue(profile.UID), Variables: set})
 	}
-	return schema.NewSet(resourceClusterConfigTemplateProfileHash, result)
+	set, d := modelSet(ctx, clusterTemplateProfileAttrTypes, result)
+	diags.Append(d...)
+	return set, diags
 }

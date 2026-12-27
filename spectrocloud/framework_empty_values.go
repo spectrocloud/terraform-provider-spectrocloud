@@ -81,6 +81,8 @@ func isExplicitEmpty(v attr.Value) bool {
 		return len(t.Elements()) == 0
 	case types.Int64:
 		return t.ValueInt64() == 0
+	case types.Bool:
+		return !t.ValueBool()
 	}
 	return false
 }
@@ -129,4 +131,16 @@ func (e explicitEmpty) refreshInt64(name string, prior types.Int64, fromAPI int6
 		return prior
 	}
 	return types.Int64Null()
+}
+
+// refreshBool is refreshString for an optional bool: false stays null, unless the
+// configuration set the attribute to false explicitly.
+func (e explicitEmpty) refreshBool(name string, prior types.Bool, fromAPI bool) types.Bool {
+	if fromAPI {
+		return types.BoolValue(true)
+	}
+	if !prior.IsNull() && !prior.IsUnknown() && !prior.ValueBool() && e[name] {
+		return prior
+	}
+	return types.BoolNull()
 }

@@ -6,10 +6,7 @@ import (
 	"log"
 	"time"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/retry"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
-	"github.com/spectrocloud/palette-sdk-go/api/models"
 	"github.com/spectrocloud/palette-sdk-go/client"
 )
 
@@ -21,44 +18,39 @@ var resourceAddonDeploymentCreatePendingStates = []string{
 	"Profile:NotAttached",
 }
 
-func waitForAddonDeployment(ctx context.Context, d *schema.ResourceData, cl models.V1SpectroCluster, profile_uid string, diags diag.Diagnostics, c *client.V1Client, state string) (diag.Diagnostics, bool) {
-	cluster, err := c.GetCluster(cl.Metadata.UID)
+// waitForAddonDeploymentReady waits until the packs of the profile are installed on the cluster. It does
+// not wait for a cluster that cannot be read, and for a cluster that has the label skip_packs.
+func waitForAddonDeploymentReady(ctx context.Context, c *client.V1Client, clusterUID, profileUID string, timeout time.Duration) error {
+	cluster, err := c.GetCluster(clusterUID)
 	if err != nil {
-		return diags, true
+		log.Printf("[DEBUG] not waiting for the addon deployment, the cluster cannot be read: %v", err)
+		return nil
+	}
+	if cluster == nil {
+		return nil
 	}
 
 	if _, found := cluster.Metadata.Labels["skip_packs"]; found {
-		return diags, true
+		return nil
 	}
 
 	stateConf := &retry.StateChangeConf{
 		Pending:    resourceAddonDeploymentCreatePendingStates,
 		Target:     []string{"True"},
-		Refresh:    resourceAddonDeploymentStateRefreshFunc(c, *cluster, profile_uid),
-		Timeout:    d.Timeout(state) - 1*time.Minute,
+		Refresh:    resourceAddonDeploymentStateRefreshFunc(c, clusterUID, profileUID),
+		Timeout:    timeout,
 		MinTimeout: 10 * time.Second,
 		Delay:      resolveWaitDelay(30 * time.Second),
 	}
 
 	// Wait, catching any errors
 	_, err = stateConf.WaitForStateContext(ctx)
-	if err != nil {
-		return diag.FromErr(err), true
-	}
-	return nil, false
+	return err
 }
 
-func waitForAddonDeploymentCreation(ctx context.Context, d *schema.ResourceData, cluster models.V1SpectroCluster, profile_uid string, diags diag.Diagnostics, c *client.V1Client) (diag.Diagnostics, bool) {
-	return waitForAddonDeployment(ctx, d, cluster, profile_uid, diags, c, schema.TimeoutCreate)
-}
-
-func waitForAddonDeploymentUpdate(ctx context.Context, d *schema.ResourceData, cluster models.V1SpectroCluster, profile_uid string, diags diag.Diagnostics, c *client.V1Client) (diag.Diagnostics, bool) {
-	return waitForAddonDeployment(ctx, d, cluster, profile_uid, diags, c, schema.TimeoutUpdate)
-}
-
-func resourceAddonDeploymentStateRefreshFunc(c *client.V1Client, cluster models.V1SpectroCluster, profile_uid string) retry.StateRefreshFunc {
+func resourceAddonDeploymentStateRefreshFunc(c *client.V1Client, clusterUID, profileUID string) retry.StateRefreshFunc {
 	return func() (interface{}, string, error) {
-		cluster, err := c.GetCluster(cluster.Metadata.UID)
+		cluster, err := c.GetCluster(clusterUID)
 		if err != nil {
 			return nil, "", err
 		} else if cluster == nil {
@@ -76,7 +68,7 @@ func resourceAddonDeploymentStateRefreshFunc(c *client.V1Client, cluster models.
 		// wait for profile to attach
 		found := false
 		for _, pack_status := range cluster.Status.Packs {
-			if pack_status.ProfileUID == profile_uid {
+			if pack_status.ProfileUID == profileUID {
 				found = true
 			}
 		}
@@ -86,7 +78,7 @@ func resourceAddonDeploymentStateRefreshFunc(c *client.V1Client, cluster models.
 		}
 
 		for _, pack_status := range cluster.Status.Packs {
-			if pack_status.ProfileUID == profile_uid { // check only packs within this profile
+			if pack_status.ProfileUID == profileUID { // check only packs within this profile
 				log.Printf("Pack state (%s): %s, %s", cluster.Metadata.UID, pack_status.Name, *pack_status.Condition.Status)
 				if *pack_status.Condition.Type == "Error" {
 					return cluster, "Pack:Error", errors.New(pack_status.Condition.Message)
@@ -99,39 +91,4 @@ func resourceAddonDeploymentStateRefreshFunc(c *client.V1Client, cluster models.
 
 		return cluster, "True", nil
 	}
-}
-
-func resourceAddonDeploymentDelete(ctx context.Context, d *schema.ResourceData, m interface{}) diag.Diagnostics {
-	if addonDeploymentResourceDisabled() {
-		return diag.FromErr(addonDeploymentResourceDisabledError())
-	}
-
-	resourceContext := d.Get("context").(string)
-	c := getV1ClientWithResourceContext(m, resourceContext)
-
-	var diags diag.Diagnostics
-	clusterUid := d.Get("cluster_uid").(string)
-
-	cluster, err := c.GetCluster(clusterUid)
-	if err != nil {
-		return diag.FromErr(err)
-	} else if cluster == nil {
-		return diags
-	}
-
-	// Get single profile UID from the resource ID
-	profileId, err := getClusterProfileUID(d.Id())
-	if err != nil {
-		return diags
-	}
-
-	log.Printf("Deleting addon profile %s from cluster %s", profileId, clusterUid)
-	err = c.DeleteAddonDeployment(clusterUid, &models.V1SpectroClusterProfilesDeleteEntity{
-		ProfileUids: []string{profileId},
-	})
-	if err != nil {
-		return diag.FromErr(err)
-	}
-
-	return diags
 }

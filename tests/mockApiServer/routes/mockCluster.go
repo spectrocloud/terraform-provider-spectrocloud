@@ -508,6 +508,10 @@ func clusterConfigNamespacesHandler(w http.ResponseWriter, r *http.Request) {
 func getMockSpectroClusterWithAddonReady() *models.V1SpectroCluster {
 	c := getMockSpectroCluster()
 	c.Metadata.UID = "cluster-uid-addon-ready"
+	// The attached profiles carry the version of the published profile that the profile routes serve.
+	for _, t := range c.Spec.ClusterProfileTemplates {
+		t.ProfileVersion = "1.0.0"
+	}
 	tru := "True"
 	ready := "Ready"
 	c.Status.Conditions = []*models.V1ClusterCondition{

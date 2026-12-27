@@ -1,176 +1,243 @@
 package spectrocloud
 
 import (
-	"strings"
+	"context"
 
-	"github.com/hashicorp/terraform-plugin-sdk/v2/diag"
-	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
+	"github.com/hashicorp/terraform-plugin-framework/diag"
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/spectrocloud/palette-sdk-go/api/models"
 	"github.com/spectrocloud/palette-sdk-go/client"
-
-	"github.com/spectrocloud/terraform-provider-spectrocloud/spectrocloud/schemas"
-	"github.com/spectrocloud/terraform-provider-spectrocloud/types"
 )
 
-// readAddonDeployment reads a single addon profile from the cluster
-func readAddonDeployment(c *client.V1Client, d *schema.ResourceData, cluster *models.V1SpectroCluster) (diag.Diagnostics, bool) {
+// flattenAddonDeployment refreshes the profile of an addon deployment from the profile that is
+// attached to the cluster.
+func flattenAddonDeployment(ctx context.Context, c *client.V1Client, state *addonDeploymentModel, profile *models.V1ClusterProfileTemplate, explicit explicitEmpty) diag.Diagnostics {
 	var diags diag.Diagnostics
 
-	profileId, err := getClusterProfileUID(d.Id())
-	if err != nil {
-		return nil, false
-	}
-
-	clusterProfile, err := c.GetClusterProfile(profileId)
-	if err != nil {
-		return nil, false
-	}
-
-	for _, profile := range cluster.Spec.ClusterProfileTemplates {
-		if profile != nil && clusterProfile != nil {
-			if profile.Name == clusterProfile.Metadata.Name {
-				if profile.ProfileVersion == clusterProfile.Spec.Published.ProfileVersion {
-					diagnostics, done := flattenAddonDeployment(c, d, profile)
-					if done {
-						return diagnostics, true
-					}
-					return diags, true
-				}
-			}
-		}
-	}
-
-	d.SetId("") // deleted.
-	return diags, false
-}
-
-func flattenAddonDeployment(c *client.V1Client, d *schema.ResourceData, profile *models.V1ClusterProfileTemplate) (diag.Diagnostics, bool) {
-	var diags diag.Diagnostics
-
-	// Check if user has defined packs in their config
+	priorProfiles, d := decodeAddonProfiles(ctx, state.ClusterProfile)
+	diags.Append(d...)
+	var priorPacks []clusterProfilePackModel
+	var priorVariables types.Map
 	hasPacksInConfig := false
-	profiles := normalizeInterfaceSliceFromListOrSet(d.Get("cluster_profile"))
-	if len(profiles) > 0 {
-		for _, p := range profiles {
-			profileMap := p.(map[string]interface{})
-			if packs, ok := profileMap["pack"]; ok && packs != nil {
-				packsList := packs.([]interface{})
-				if len(packsList) > 0 {
-					hasPacksInConfig = true
-					break
-				}
-			}
+	for _, p := range priorProfiles {
+		packs, d := decodeClusterProfilePacks(ctx, p.Pack)
+		diags.Append(d...)
+		if len(packs) > 0 {
+			hasPacksInConfig = true
+			priorPacks = append(priorPacks, packs...)
+		}
+		if p.ID.ValueString() == profile.UID {
+			priorVariables = p.Variables
 		}
 	}
 
-	cluster_profiles := make([]interface{}, 0)
-	cluster_profile := make(map[string]interface{})
-	cluster_profile["id"] = profile.UID
+	element := addonClusterProfileModel{
+		ID:        types.StringValue(profile.UID),
+		Name:      types.StringNull(),
+		Variables: types.MapNull(types.StringType),
+	}
+	packList, d := encodeClusterProfilePacks(ctx, nil)
+	diags.Append(d...)
+	element.Pack = packList
 
 	// Only flatten packs if user has defined them in config
 	if hasPacksInConfig {
-		packManifests, d2, done2 := getPacksContent(profile.Packs, c, d)
-		if done2 {
-			return d2, false
+		packs, d := flattenAddonPacks(ctx, c, profile, priorPacks, explicit)
+		diags.Append(d...)
+		if diags.HasError() {
+			return diags
 		}
-
-		diagPacks, diagnostics, done := GetAddonDeploymentDiagPacks(d, nil)
-		if done {
-			return diagnostics, false
-		}
-
-		// Build registry maps to track which packs use registry_name or registry_uid
-		registryNameMap := buildPackRegistryNameMap(d)
-		registryUIDMap := buildPackRegistryUIDMap(d)
-		packs, err := flattenPacksWithRegistryMaps(c, diagPacks, profile.Packs, packManifests, registryNameMap, registryUIDMap)
-		if err != nil {
-			return diag.FromErr(err), false
-		}
-		cluster_profile["pack"] = packs
+		element.Pack = packs
 	}
 
 	// Flatten profile variables
-	clusterUID := d.Get("cluster_uid").(string)
-	if clusterUID != "" {
+	if clusterUID := state.ClusterUID.ValueString(); clusterUID != "" {
 		clusterVars, err := c.GetClusterVariables(clusterUID)
 		if err == nil {
 			// Find variables for this specific profile
 			for _, clusterVar := range clusterVars {
 				if clusterVar.ProfileUID != nil && *clusterVar.ProfileUID == profile.UID && clusterVar.Variables != nil {
-					vars := profileVariablesMapFromAPI(d, profile.UID, clusterVar.Variables)
-					if len(vars) > 0 {
-						cluster_profile["variables"] = vars
-					}
+					vars, d := addonVariablesFromAPI(ctx, priorVariables, clusterVar.Variables)
+					diags.Append(d...)
+					element.Variables = vars
 					break
 				}
 			}
 		}
 	}
 
-	cluster_profiles = append(cluster_profiles, cluster_profile)
-
-	if err := d.Set("cluster_profile", cluster_profiles); err != nil {
-		return diag.FromErr(err), false
-	}
-
-	return diags, true
+	set, d := encodeAddonProfiles(ctx, []addonClusterProfileModel{element})
+	diags.Append(d...)
+	state.ClusterProfile = set
+	return diags
 }
 
-func GetAddonDeploymentDiagPacks(d *schema.ResourceData, err error) ([]*models.V1PackManifestEntity, diag.Diagnostics, bool) {
-	diagPacks := make([]*models.V1PackManifestEntity, 0)
-	profiles := normalizeInterfaceSliceFromListOrSet(d.Get("cluster_profile"))
-	if len(profiles) > 0 {
-		for _, profile := range profiles {
-			p := profile.(map[string]interface{})
-			for _, pack := range p["pack"].([]interface{}) {
-				if p, e := toAddonDeploymentPackCreate(pack); e != nil {
-					return nil, diag.FromErr(err), true
-				} else {
-					diagPacks = append(diagPacks, p)
+func flattenAddonPacks(ctx context.Context, c *client.V1Client, profile *models.V1ClusterProfileTemplate, priorPacks []clusterProfilePackModel, explicit explicitEmpty) (types.List, diag.Diagnostics) {
+	var diags diag.Diagnostics
+	manifestContent := make(map[string]map[string]string)
+	for _, p := range profile.Packs {
+		if p == nil || p.Name == nil || len(p.Manifests) == 0 {
+			continue
+		}
+		content, err := c.GetClusterProfileManifestPack(profile.UID, *p.Name)
+		if err != nil {
+			addAPIError(&diags, err)
+			return types.ListNull(types.ObjectType{AttrTypes: clusterProfilePackAttrTypes}), diags
+		}
+		if len(content) > 0 {
+			byName := make(map[string]string)
+			for _, co := range content {
+				byName[co.Metadata.Name] = co.Spec.Published.Content
+			}
+			manifestContent[p.PackUID] = byName
+		}
+	}
+
+	if !clusterProfilePacksRefreshable(priorPacks) {
+		// SDK v2 skipped the refresh of the packs, and only that, when it could not convert
+		// them to a request: see clusterProfilePacksRefreshable.
+		list, d := nullEmptyClusterProfilePackValues(ctx, priorPacks, explicit)
+		diags.Append(d...)
+		return list, diags
+	}
+	priorByName := map[string]clusterProfilePackModel{}
+	for _, p := range priorPacks {
+		priorByName[p.Name.ValueString()] = p
+	}
+	packs := make([]clusterProfilePackModel, 0, len(profile.Packs))
+	for _, ref := range profile.Packs {
+		if ref == nil || ref.Name == nil {
+			continue
+		}
+		p, d := flattenClusterProfilePack(ctx, c, ref, manifestContent, priorByName, explicit)
+		diags.Append(d...)
+		packs = append(packs, p)
+	}
+	list, d := encodeClusterProfilePacks(ctx, packs)
+	diags.Append(d...)
+	return list, diags
+}
+
+// addonVariablesFromAPI builds the variables for the state from the cluster variables API response.
+func addonVariablesFromAPI(ctx context.Context, prior types.Map, apiVars []*models.V1SpectroClusterVariableResponse) (types.Map, diag.Diagnostics) {
+	priorVars := map[string]string{}
+	if !prior.IsNull() && !prior.IsUnknown() {
+		_ = prior.ElementsAs(ctx, &priorVars, false)
+	}
+	vars := make(map[string]string)
+	for _, v := range apiVars {
+		if v.Name == nil {
+			continue
+		}
+		name := *v.Name
+		resolved := resolveProfileVariableValue(priorVars[name], v.Value, v.IsSensitive)
+		if resolved != "" {
+			vars[name] = resolved
+			continue
+		}
+		// Import / first read: sensitive values are masked in the API and cannot be returned in cleartext.
+		// Still record the variable name so import populates state; set the real value in Terraform config.
+		if v.IsSensitive && priorVars[name] == "" && v.Value != "" {
+			vars[name] = ""
+		}
+	}
+	if len(vars) == 0 {
+		// Nothing to report: an empty map stays empty if the configuration set it so.
+		if !prior.IsNull() && !prior.IsUnknown() && len(prior.Elements()) == 0 {
+			return prior, nil
+		}
+		return types.MapNull(types.StringType), nil
+	}
+	return types.MapValueFrom(ctx, types.StringType, vars)
+}
+
+// resolveAddonComputed fills in what Palette assigns and is still unknown after the profile was
+// attached: the name, and the uids of the packs and manifests. What cannot be found becomes null.
+func resolveAddonComputed(ctx context.Context, c *client.V1Client, plan *addonDeploymentModel) diag.Diagnostics {
+	var diags diag.Diagnostics
+	profiles, d := decodeAddonProfiles(ctx, plan.ClusterProfile)
+	diags.Append(d...)
+	if diags.HasError() {
+		return diags
+	}
+
+	needed := false
+	packsOf := make([][]clusterProfilePackModel, len(profiles))
+	manifestsOf := make([][][]clusterProfileManifestModel, len(profiles))
+	for i, profile := range profiles {
+		packsOf[i], d = decodeClusterProfilePacks(ctx, profile.Pack)
+		diags.Append(d...)
+		manifestsOf[i] = make([][]clusterProfileManifestModel, len(packsOf[i]))
+		for j, p := range packsOf[i] {
+			if p.UID.IsUnknown() {
+				needed = true
+			}
+			manifestsOf[i][j], d = decodeClusterProfileManifests(ctx, p.Manifest)
+			diags.Append(d...)
+			for _, m := range manifestsOf[i][j] {
+				if m.UID.IsUnknown() {
+					needed = true
 				}
 			}
 		}
 	}
-
-	return diagPacks, nil, false
-}
-
-func toAddonDeploymentPackCreate(pSrc interface{}) (*models.V1PackManifestEntity, error) {
-	p := pSrc.(map[string]interface{})
-
-	pName := p["name"].(string)
-	pTag := p["tag"].(string)
-	pRegistryUID := ""
-	if p["registry_uid"] != nil {
-		pRegistryUID = p["registry_uid"].(string)
-	}
-	pType := models.V1PackType(p["type"].(string))
-
-	// Validate pack fields (validates both registry_uid and registry_name)
-	if err := schemas.ValidatePackUIDOrResolutionFields(p); err != nil {
-		return nil, err
+	if diags.HasError() {
+		return diags
 	}
 
-	pack := &models.V1PackManifestEntity{
-		Name:        types.Ptr(pName),
-		Tag:         pTag,
-		RegistryUID: pRegistryUID,
-		Type:        &pType,
-		// UI strips a single newline, so we should do the same
-		Values: strings.TrimSpace(p["values"].(string)),
-	}
-
-	manifests := make([]*models.V1ManifestInputEntity, 0)
-	if len(p["manifest"].([]interface{})) > 0 {
-		for _, manifest := range p["manifest"].([]interface{}) {
-			m := manifest.(map[string]interface{})
-			manifests = append(manifests, &models.V1ManifestInputEntity{
-				Content: strings.TrimSpace(m["content"].(string)),
-				Name:    m["name"].(string),
-			})
+	var templates []*models.V1ClusterProfileTemplate
+	if needed {
+		cluster, err := c.GetCluster(plan.ClusterUID.ValueString())
+		if err != nil || cluster == nil || cluster.Spec == nil {
+			msg := "the cluster was not found"
+			if err != nil {
+				msg = err.Error()
+			}
+			diags.AddWarning("Unable to read the uids of the packs of the addon deployment", msg)
+		} else {
+			templates = cluster.Spec.ClusterProfileTemplates
 		}
 	}
-	pack.Manifests = manifests
 
-	return pack, nil
+	for i := range profiles {
+		profiles[i].Name = types.StringNull()
+		var refs []*models.V1PackRef
+		for _, t := range templates {
+			if t != nil && t.UID == profiles[i].ID.ValueString() {
+				refs = t.Packs
+				break
+			}
+		}
+		for j := range packsOf[i] {
+			ref := findPackRef(refs, packsOf[i][j].Name.ValueString(), "")
+			if packsOf[i][j].UID.IsUnknown() {
+				packsOf[i][j].UID = types.StringNull()
+				if ref != nil {
+					packsOf[i][j].UID = types.StringValue(ref.PackUID)
+				}
+			}
+			for k := range manifestsOf[i][j] {
+				if !manifestsOf[i][j][k].UID.IsUnknown() {
+					continue
+				}
+				manifestsOf[i][j][k].UID = types.StringNull()
+				if ref == nil {
+					continue
+				}
+				for _, m := range ref.Manifests {
+					if m != nil && m.Name == manifestsOf[i][j][k].Name.ValueString() {
+						manifestsOf[i][j][k].UID = types.StringValue(m.UID)
+						break
+					}
+				}
+			}
+			packsOf[i][j].Manifest, d = listOf(ctx, clusterProfileManifestAttrTypes, manifestsOf[i][j])
+			diags.Append(d...)
+		}
+		profiles[i].Pack, d = encodeClusterProfilePacks(ctx, packsOf[i])
+		diags.Append(d...)
+	}
+	plan.ClusterProfile, d = encodeAddonProfiles(ctx, profiles)
+	diags.Append(d...)
+	return diags
 }

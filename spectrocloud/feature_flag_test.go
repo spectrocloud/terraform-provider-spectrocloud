@@ -1,12 +1,10 @@
 package spectrocloud
 
 import (
-	"context"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-sdk/v2/helper/schema"
 	"github.com/stretchr/testify/assert"
-	"github.com/stretchr/testify/require"
 )
 
 func TestConfigureFeatureFlags(t *testing.T) {
@@ -42,28 +40,6 @@ func TestConfigureFeatureFlags(t *testing.T) {
 		configureFeatureFlags(d)
 		assert.False(t, disableAddonDeploymentResource)
 	})
-}
-
-func TestAddonDeploymentBlockedByFeatureFlag(t *testing.T) {
-	t.Cleanup(func() {
-		disableAddonDeploymentResource = false
-	})
-	disableAddonDeploymentResource = true
-
-	d := prepareAddonDeploymentTestData("cluster-123_profile-1")
-	require.NotNil(t, d)
-
-	err := resourceAddonDeploymentCustomizeDiff(context.Background(), nil, nil)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), featureFlagDisableAddonDeploymentResource)
-
-	diags := resourceAddonDeploymentRead(context.Background(), d, unitTestMockAPIClient)
-	assert.NotEmpty(t, diags)
-	assert.Contains(t, diags[0].Summary+diags[0].Detail, featureFlagDisableAddonDeploymentResource)
-
-	diags = resourceAddonDeploymentDelete(context.Background(), d, unitTestMockAPIClient)
-	assert.NotEmpty(t, diags)
-	assert.Contains(t, diags[0].Summary+diags[0].Detail, featureFlagDisableAddonDeploymentResource)
 }
 
 func prepareProviderConfigWithFeatureFlags(flags map[string]interface{}) *schema.ResourceData {

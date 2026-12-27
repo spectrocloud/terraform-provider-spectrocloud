@@ -25,20 +25,6 @@ func TestResourceClusterApacheCloudStackImport_InvalidID(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestResourceClusterConfigPolicyImport_InvalidID(t *testing.T) {
-	d := resourceClusterConfigPolicy().TestResourceData()
-	d.SetId("no-colon")
-	_, err := resourceClusterConfigPolicyImport(context.Background(), d, unitTestMockAPIClient)
-	require.Error(t, err)
-}
-
-func TestResourceClusterConfigTemplateImport_InvalidID(t *testing.T) {
-	d := resourceClusterConfigTemplate().TestResourceData()
-	d.SetId("no-colon")
-	_, err := resourceClusterConfigTemplateImport(context.Background(), d, unitTestMockAPIClient)
-	require.Error(t, err)
-}
-
 func TestResourceClusterBrownfieldImport_InvalidID(t *testing.T) {
 	// Brownfield uses ParseResourceCustomCloudImportID → needs 3 parts.
 	d := resourceClusterBrownfield().TestResourceData()
@@ -50,18 +36,6 @@ func TestResourceClusterBrownfieldImport_InvalidID(t *testing.T) {
 // ---------------------------------------------------------------------------
 // Pure helpers
 // ---------------------------------------------------------------------------
-
-// TestValidateEmail — pins the mail.ParseAddress wrapper.
-func TestValidateEmail(t *testing.T) {
-	// Valid → no errors.
-	warns, errs := validateEmail("good@example.com", "email")
-	assert.Empty(t, warns)
-	assert.Empty(t, errs)
-
-	// Invalid → one error.
-	_, errs = validateEmail("not-an-email", "email")
-	assert.NotEmpty(t, errs)
-}
 
 // TestFlattenClusterConfigPolicySchedulesForDataSource — pure flatten
 // helper. Covers nil, empty, and populated schedule slices.
