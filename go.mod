@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	github.com/Masterminds/semver/v3 v3.5.0
-	github.com/go-openapi/strfmt v0.28.1
+	github.com/go-openapi/strfmt v0.28.2
 	github.com/google/go-cmp v0.7.0
 	github.com/gorilla/mux v1.8.1
 	github.com/hashicorp/go-cty v1.5.0
